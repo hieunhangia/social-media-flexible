@@ -17,10 +17,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     tokio::fs::create_dir_all(&cfg.download_dir).await?;
 
-    let state = flexible_social_dl::api::state::AppState {
-        config: cfg.clone(),
-        store,
-    };
+    let state = flexible_social_dl::api::state::AppState::new(cfg.clone(), store)?;
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;

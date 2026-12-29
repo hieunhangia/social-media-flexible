@@ -25,8 +25,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 fn test_state(token: &str) -> AppState {
-    AppState {
-        config: AppConfig {
+    AppState::new(
+        AppConfig {
             host: "127.0.0.1".to_string(),
             port: 8787,
             api_token: token.to_string(),
@@ -35,8 +35,9 @@ fn test_state(token: &str) -> AppState {
             ytdlp_path: "definitely-missing-yt-dlp-binary".to_string(),
             ffmpeg_path: "definitely-missing-ffmpeg-binary".to_string(),
         },
-        store: SqliteStore::open_in_memory().expect("in-memory sqlite"),
-    }
+        SqliteStore::open_in_memory().expect("in-memory sqlite"),
+    )
+    .expect("app state")
 }
 
 fn new_job(url: &str) -> NewJobRecord {

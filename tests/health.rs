@@ -10,8 +10,8 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 fn test_state() -> AppState {
-    AppState {
-        config: AppConfig {
+    AppState::new(
+        AppConfig {
             host: "127.0.0.1".to_string(),
             port: 8787,
             api_token: "test-token".to_string(),
@@ -20,8 +20,9 @@ fn test_state() -> AppState {
             ytdlp_path: "nonexistent-yt-dlp".to_string(),
             ffmpeg_path: "nonexistent-ffmpeg".to_string(),
         },
-        store: SqliteStore::open_in_memory().expect("in-memory sqlite"),
-    }
+        SqliteStore::open_in_memory().expect("in-memory sqlite"),
+    )
+    .expect("app state")
 }
 
 #[tokio::test]

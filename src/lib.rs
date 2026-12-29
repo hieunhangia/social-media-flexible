@@ -14,6 +14,7 @@ use axum::middleware;
 use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::routing::get;
+use axum::routing::post;
 use rust_embed::RustEmbed;
 use serde::Serialize;
 use tower_http::trace::TraceLayer;
@@ -55,6 +56,18 @@ fn serve_asset(path: &str) -> Response {
 pub fn build_router(state: AppState) -> Router {
     let protected_api = Router::new()
         .route("/api/system/status", get(api::system::system_status))
+        .route("/api/system/update-ytdlp", post(api::system::update_ytdlp))
+        .route(
+            "/api/jobs",
+            post(api::jobs::create_job).get(api::jobs::list_jobs),
+        )
+        .route(
+            "/api/jobs/{id}",
+            get(api::jobs::get_job).delete(api::jobs::delete_job),
+        )
+        .route("/api/jobs/{id}/cancel", post(api::jobs::cancel_job))
+        .route("/api/jobs/{id}/retry", post(api::jobs::retry_job))
+        .route("/api/ws", get(api::ws::ws_handler))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             api::auth::require_api_token,
