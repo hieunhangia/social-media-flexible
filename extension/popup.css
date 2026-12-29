@@ -1,0 +1,22 @@
+body {
+  margin: 0;
+  width: 280px;
+  font-family: system-ui, -apple-system, sans-serif;
+  background: #0f1115;
+  color: #e6eaf2;
+}
+
+.popup {
+  padding: 14px;
+}
+
+h1 {
+  margin: 0 0 8px;
+  font-size: 1rem;
+}
+
+p {
+  margin: 0;
+  font-size: 0.85rem;
+  color: #9aa4b2;
+}

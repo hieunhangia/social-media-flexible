@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "flexible-social-dl Companion",
+  "version": "0.1.0",
+  "description": "Send public & authorized private media from Facebook, Instagram, TikTok to local flexible-social-dl server.",
+  "permissions": ["activeTab", "cookies", "storage"],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://*.facebook.com/*",
+    "https://*.instagram.com/*",
+    "https://*.tiktok.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "flexible-social-dl@local.dev",
+      "strict_min_version": "128.0"
+    }
+  }
+}

@@ -1,0 +1,18 @@
+# Rust
+/target/
+
+# Env & local runtime data
+.env
+data/
+downloads/
+bin/
+*.db
+*.db-wal
+*.db-shm
+
+# Diff / OS / IDE
+git.diff
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
