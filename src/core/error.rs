@@ -15,6 +15,12 @@ pub enum AppError {
     #[error("{0}")]
     Storage(String),
     #[error("{0}")]
+    Canceled(String),
+    #[error("{0}")]
+    Download(String),
+    #[error("{0}")]
+    ExternalTool(String),
+    #[error("{0}")]
     Internal(String),
 }
 
@@ -36,6 +42,9 @@ impl AppError {
             Self::BadRequest(_) => "bad_request",
             Self::Unauthorized(_) => "unauthorized",
             Self::Storage(_) => "storage",
+            Self::Canceled(_) => "canceled",
+            Self::Download(_) => "download",
+            Self::ExternalTool(_) => "external_tool",
             Self::Internal(_) => "internal",
         }
     }
@@ -45,6 +54,8 @@ impl AppError {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Canceled(_) => StatusCode::CONFLICT,
+            Self::Download(_) | Self::ExternalTool(_) => StatusCode::BAD_GATEWAY,
             Self::Storage(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
