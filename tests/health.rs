@@ -1,12 +1,32 @@
+use std::path::PathBuf;
+
 use axum::body::Body;
 use axum::http::Request;
 use axum::http::StatusCode;
+use flexible_social_dl::api::state::AppState;
+use flexible_social_dl::config::AppConfig;
+use flexible_social_dl::storage::SqliteStore;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+fn test_state() -> AppState {
+    AppState {
+        config: AppConfig {
+            host: "127.0.0.1".to_string(),
+            port: 8787,
+            api_token: "test-token".to_string(),
+            download_dir: PathBuf::from("downloads"),
+            db_path: PathBuf::from(":memory:"),
+            ytdlp_path: "nonexistent-yt-dlp".to_string(),
+            ffmpeg_path: "nonexistent-ffmpeg".to_string(),
+        },
+        store: SqliteStore::open_in_memory().expect("in-memory sqlite"),
+    }
+}
+
 #[tokio::test]
 async fn health_returns_ok() {
-    let app = flexible_social_dl::build_router();
+    let app = flexible_social_dl::build_router(test_state());
     let response = app
         .oneshot(
             Request::builder()
@@ -29,7 +49,7 @@ async fn health_returns_ok() {
 
 #[tokio::test]
 async fn index_serves_embedded_html() {
-    let app = flexible_social_dl::build_router();
+    let app = flexible_social_dl::build_router(test_state());
     let response = app
         .oneshot(
             Request::builder()
