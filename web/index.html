@@ -7,15 +7,160 @@
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body>
-    <main class="container">
+    <div class="container">
       <header class="header">
-        <h1>flexible-social-dl</h1>
-        <span id="server-status" class="badge">Đang kiểm tra...</span>
+        <div class="header-brand">
+          <h1>flexible-social-dl</h1>
+          <div class="status-group">
+            <span id="ws-status" class="badge">Đang kết nối...</span>
+            <span id="ytdlp-status" class="badge">yt-dlp: —</span>
+            <span id="ffmpeg-status" class="badge">ffmpeg: —</span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="btn-update-ytdlp" type="button" class="btn btn-secondary">
+            Cập nhật yt-dlp
+          </button>
+          <button
+            id="btn-settings"
+            type="button"
+            class="btn btn-secondary"
+            aria-expanded="false"
+            aria-controls="settings-panel"
+          >
+            Cài đặt
+          </button>
+        </div>
       </header>
-      <section class="card">
-        <p>Scaffold Rust single-binary đã sẵn sàng. Chờ triển khai các bước tiếp theo.</p>
+
+      <section id="settings-panel" class="card settings-panel" hidden>
+        <div class="settings-header">
+          <h2>Cài đặt kết nối</h2>
+          <p id="settings-alert" class="inline-error" role="alert" hidden></p>
+        </div>
+        <div class="settings-grid">
+          <div class="field field-token">
+            <label for="input-token">API Token</label>
+            <div class="token-row">
+              <input
+                id="input-token"
+                type="password"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Nhập API token..."
+              />
+              <button
+                id="btn-toggle-token"
+                type="button"
+                class="btn btn-ghost"
+                aria-label="Hiện hoặc ẩn token"
+              >
+                Hiện
+              </button>
+              <button id="btn-save-token" type="button" class="btn btn-primary">
+                Lưu &amp; Kết nối lại
+              </button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="download-dir-value">Thư mục tải xuống</label>
+            <input id="download-dir-value" type="text" readonly value="—" />
+          </div>
+          <div class="field">
+            <label for="server-version">Phiên bản máy chủ</label>
+            <input id="server-version" type="text" readonly value="—" />
+          </div>
+        </div>
       </section>
-    </main>
+
+      <section class="card" aria-labelledby="quick-download-heading">
+        <div class="section-heading-row">
+          <h2 id="quick-download-heading">Tải nhanh</h2>
+          <span id="detected-platform" class="badge platform-unknown">unknown</span>
+        </div>
+        <form id="download-form" class="download-form" novalidate>
+          <div class="form-grid">
+            <div class="field field-url">
+              <label for="input-url">URL video / bài viết</label>
+              <input
+                id="input-url"
+                name="source_url"
+                type="url"
+                required
+                placeholder="https://www.tiktok.com/... hoặc Facebook / Instagram"
+                autocomplete="off"
+              />
+            </div>
+            <div class="field field-title">
+              <label for="input-title">Tiêu đề (tuỳ chọn)</label>
+              <input
+                id="input-title"
+                name="title"
+                type="text"
+                placeholder="Đặt tên gợi nhớ..."
+                autocomplete="off"
+              />
+            </div>
+          </div>
+          <div class="form-actions">
+            <p id="form-error" class="inline-error" role="alert" hidden></p>
+            <button id="btn-submit" type="submit" class="btn btn-primary">Tải xuống</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card jobs-section" aria-labelledby="jobs-heading">
+        <div class="jobs-toolbar">
+          <div class="jobs-toolbar-left">
+            <h2 id="jobs-heading">Danh sách tác vụ</h2>
+            <div class="filter-tabs" role="tablist" aria-label="Lọc tác vụ">
+              <button
+                type="button"
+                class="tab active"
+                data-filter="all"
+                role="tab"
+                aria-selected="true"
+              >
+                Tất cả <span class="tab-count" data-count="all">0</span>
+              </button>
+              <button
+                type="button"
+                class="tab"
+                data-filter="active"
+                role="tab"
+                aria-selected="false"
+              >
+                Đang chạy <span class="tab-count" data-count="active">0</span>
+              </button>
+              <button
+                type="button"
+                class="tab"
+                data-filter="completed"
+                role="tab"
+                aria-selected="false"
+              >
+                Hoàn thành <span class="tab-count" data-count="completed">0</span>
+              </button>
+              <button
+                type="button"
+                class="tab"
+                data-filter="failed"
+                role="tab"
+                aria-selected="false"
+              >
+                Lỗi / Đã hủy <span class="tab-count" data-count="failed">0</span>
+              </button>
+            </div>
+          </div>
+          <button id="btn-refresh" type="button" class="btn btn-secondary">Làm mới</button>
+        </div>
+
+        <div id="jobs-list" class="jobs-list" aria-live="polite"></div>
+        <div id="jobs-empty" class="empty-state" hidden></div>
+      </section>
+    </div>
+
+    <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
     <script type="module" src="/static/app.js"></script>
   </body>
 </html>

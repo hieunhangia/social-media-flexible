@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use axum::body::Body;
 use axum::http::Request;
 use axum::http::StatusCode;
+use axum::http::header;
 use flexible_social_dl::api::state::AppState;
 use flexible_social_dl::config::AppConfig;
 use flexible_social_dl::storage::SqliteStore;
@@ -70,4 +71,61 @@ async fn index_serves_embedded_html() {
         .to_bytes();
     let html = std::str::from_utf8(&body).expect("utf8");
     assert!(html.contains("flexible-social-dl"));
+    assert!(html.contains("id=\"download-form\""));
+    assert!(html.contains("id=\"jobs-list\""));
+    assert!(html.contains("id=\"settings-panel\""));
+}
+
+#[tokio::test]
+async fn static_assets_serve_with_expected_content_types() {
+    let cases = [
+        ("/static/styles.css", "text/css"),
+        ("/static/app.js", "javascript"),
+        ("/static/api.js", "javascript"),
+        ("/static/format.js", "javascript"),
+    ];
+
+    for (uri, expected_mime_part) in cases {
+        let app = flexible_social_dl::build_router(test_state());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "unexpected status for {uri}"
+        );
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            content_type.contains(expected_mime_part),
+            "expected content-type containing '{expected_mime_part}' for {uri}, got '{content_type}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_static_asset_returns_not_found() {
+    let app = flexible_social_dl::build_router(test_state());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/static/missing.js")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
