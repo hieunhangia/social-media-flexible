@@ -43,6 +43,8 @@ use crate::storage::SqliteStore;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const BROADCAST_INTERVAL: Duration = Duration::from_millis(250);
 const PERSIST_INTERVAL: Duration = Duration::from_secs(1);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -69,27 +71,35 @@ pub struct JobManager {
     inner: Arc<JobManagerInner>,
 }
 
+struct ActiveRun {
+    run_id: Uuid,
+    cancel: CancelHandle,
+}
+
 struct JobManagerInner {
     config: AppConfig,
     store: SqliteStore,
     downloader: SegmentedDownloader,
     semaphore: Arc<Semaphore>,
-    active_cancels: Arc<Mutex<HashMap<Uuid, CancelHandle>>>,
+    active_runs: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
     events_tx: broadcast::Sender<JobEvent>,
 }
 
 struct ActiveCancelGuard {
     job_id: Uuid,
-    active_cancels: Arc<Mutex<HashMap<Uuid, CancelHandle>>>,
+    run_id: Uuid,
+    active_runs: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
 }
 
 impl Drop for ActiveCancelGuard {
     fn drop(&mut self) {
-        let mut guard = self
-            .active_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.remove(&self.job_id);
+        let mut guard = self.active_runs.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&self.job_id)
+            .is_some_and(|entry| entry.run_id == self.run_id)
+        {
+            guard.remove(&self.job_id);
+        }
     }
 }
 
@@ -136,7 +146,7 @@ impl JobManager {
                 store,
                 downloader,
                 semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
-                active_cancels: Arc::new(Mutex::new(HashMap::new())),
+                active_runs: Arc::new(Mutex::new(HashMap::new())),
                 events_tx,
             }),
         }
@@ -195,15 +205,16 @@ impl JobManager {
         };
 
         let job = self.inner.store.insert_job(record).await?;
+        let run_id = Uuid::new_v4();
         let (handle, token) = cancel_pair();
-        self.register_cancel(job.id, handle);
+        self.register_run(job.id, run_id, handle);
         self.broadcast(JobEvent::JobCreated { job: job.clone() });
 
         let cookies = input.cookies;
         let inner = Arc::clone(&self.inner);
         let job_snapshot = job.clone();
         tokio::spawn(async move {
-            run_job(inner, job_snapshot, pre_extracted, cookies, token).await;
+            run_job(inner, job_snapshot, pre_extracted, cookies, run_id, token).await;
         });
 
         Ok(job)
@@ -266,8 +277,11 @@ impl JobManager {
             )
             .await?;
 
+        let run_id = Uuid::new_v4();
         let (handle, token) = cancel_pair();
-        self.register_cancel(id, handle);
+        if let Some(prev) = self.register_run(id, run_id, handle) {
+            prev.cancel.cancel();
+        }
         self.broadcast(JobEvent::JobUpdated {
             job: updated.clone(),
         });
@@ -275,7 +289,7 @@ impl JobManager {
         let inner = Arc::clone(&self.inner);
         let job_snapshot = updated.clone();
         tokio::spawn(async move {
-            run_job(inner, job_snapshot, None, None, token).await;
+            run_job(inner, job_snapshot, None, None, run_id, token).await;
         });
 
         Ok(updated)
@@ -284,8 +298,8 @@ impl JobManager {
     pub async fn delete_job(&self, id: Uuid, delete_files: bool) -> Result<(), AppError> {
         let job = self.get_job(id).await?;
 
-        if let Some(handle) = self.remove_cancel(id) {
-            handle.cancel();
+        if let Some(run) = self.remove_run(id) {
+            run.cancel.cancel();
         }
 
         if delete_files {
@@ -297,30 +311,73 @@ impl JobManager {
         Ok(())
     }
 
-    fn register_cancel(&self, id: Uuid, handle: CancelHandle) {
+    pub async fn shutdown(&self) {
+        {
+            let guard = self
+                .inner
+                .active_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for entry in guard.values() {
+                entry.cancel.cancel();
+            }
+        }
+
+        let deadline = Instant::now() + SHUTDOWN_WAIT_TIMEOUT;
+        while Instant::now() < deadline {
+            let empty = {
+                let guard = self
+                    .inner
+                    .active_runs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.is_empty()
+            };
+            if empty {
+                break;
+            }
+            tokio::time::sleep(SHUTDOWN_POLL_INTERVAL).await;
+        }
+
+        let leftover: Vec<ActiveRun> = {
+            let mut guard = self
+                .inner
+                .active_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, run)| run).collect()
+        };
+        for run in leftover {
+            run.cancel.cancel();
+        }
+
+        cleanup_temp_artifacts(&self.inner.config.download_dir).await;
+    }
+
+    fn register_run(&self, id: Uuid, run_id: Uuid, cancel: CancelHandle) -> Option<ActiveRun> {
         let mut guard = self
             .inner
-            .active_cancels
+            .active_runs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.insert(id, handle);
+        guard.insert(id, ActiveRun { run_id, cancel })
     }
 
     fn trigger_cancel(&self, id: Uuid) {
         let guard = self
             .inner
-            .active_cancels
+            .active_runs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(handle) = guard.get(&id) {
-            handle.cancel();
+        if let Some(entry) = guard.get(&id) {
+            entry.cancel.cancel();
         }
     }
 
-    fn remove_cancel(&self, id: Uuid) -> Option<CancelHandle> {
+    fn remove_run(&self, id: Uuid) -> Option<ActiveRun> {
         let mut guard = self
             .inner
-            .active_cancels
+            .active_runs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.remove(&id)
@@ -331,40 +388,50 @@ impl JobManager {
     }
 }
 
+fn is_current_run(inner: &JobManagerInner, job_id: Uuid, run_id: Uuid) -> bool {
+    let guard = inner.active_runs.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(&job_id)
+        .is_some_and(|entry| entry.run_id == run_id)
+}
+
 async fn run_job(
     inner: Arc<JobManagerInner>,
     mut job: Job,
     pre_extracted: Option<ExtractionResult>,
     cookies: Option<Vec<CookieItem>>,
+    run_id: Uuid,
     cancel: CancelToken,
 ) {
     let _guard = ActiveCancelGuard {
         job_id: job.id,
-        active_cancels: Arc::clone(&inner.active_cancels),
+        run_id,
+        active_runs: Arc::clone(&inner.active_runs),
     };
 
     let _permit = tokio::select! {
         _ = cancel.cancelled() => {
-            mark_canceled(&inner, job.id).await;
+            mark_canceled(&inner, job.id, run_id).await;
             return;
         }
         permit = Arc::clone(&inner.semaphore).acquire_owned() => match permit {
             Ok(permit) => permit,
             Err(_) => {
-                mark_failed(&inner, job.id, "worker queue semaphore closed".to_owned()).await;
+                mark_failed(&inner, job.id, run_id, "worker queue semaphore closed".to_owned()).await;
                 return;
             }
         },
     };
 
     if cancel.is_canceled() {
-        mark_canceled(&inner, job.id).await;
+        mark_canceled(&inner, job.id, run_id).await;
         return;
     }
 
     if let Some(updated) = update_and_broadcast(
         &inner,
         job.id,
+        run_id,
         JobPatch {
             status: Some(JobStatus::Extracting),
             speed_bps: Some(0),
@@ -397,13 +464,13 @@ async fn run_job(
     let extracted = match extracted_res {
         Ok(res) => res,
         Err(err) => {
-            handle_job_error(&inner, job.id, &cancel, err).await;
+            handle_job_error(&inner, job.id, run_id, &cancel, err).await;
             return;
         }
     };
 
     if cancel.is_canceled() {
-        mark_canceled(&inner, job.id).await;
+        mark_canceled(&inner, job.id, run_id).await;
         return;
     }
 
@@ -411,6 +478,7 @@ async fn run_job(
     if let Some(updated) = update_and_broadcast(
         &inner,
         job.id,
+        run_id,
         JobPatch {
             status: Some(JobStatus::Downloading),
             media_kind: Some(extracted.media_kind),
@@ -431,6 +499,7 @@ async fn run_job(
         mark_failed(
             &inner,
             job.id,
+            run_id,
             format!("failed to create download directory: {err}"),
         )
         .await;
@@ -443,8 +512,27 @@ async fn run_job(
 
     for (idx, item) in extracted.items.into_iter().enumerate() {
         if cancel.is_canceled() {
-            mark_canceled(&inner, job.id).await;
+            mark_canceled(&inner, job.id, run_id).await;
             return;
+        }
+
+        if job.status != JobStatus::Downloading {
+            if let Some(updated) = update_and_broadcast(
+                &inner,
+                job.id,
+                run_id,
+                JobPatch {
+                    status: Some(JobStatus::Downloading),
+                    speed_bps: Some(0),
+                    ..JobPatch::default()
+                },
+            )
+            .await
+            {
+                job = updated;
+            } else {
+                return;
+            }
         }
 
         let final_path = unique_file_path(&target_dir, &item.filename_stem, &item.output_ext);
@@ -453,6 +541,7 @@ async fn run_job(
             download_and_remux_item(
                 &inner,
                 &mut job,
+                run_id,
                 &target_dir,
                 &short_id,
                 idx,
@@ -463,11 +552,21 @@ async fn run_job(
             )
             .await
         } else {
-            download_single_item(&inner, &job, idx, total_items, item, &final_path, &cancel).await
+            download_single_item(
+                &inner,
+                &job,
+                run_id,
+                idx,
+                total_items,
+                item,
+                &final_path,
+                &cancel,
+            )
+            .await
         };
 
         if let Err(err) = result {
-            handle_job_error(&inner, job.id, &cancel, err).await;
+            handle_job_error(&inner, job.id, run_id, &cancel, err).await;
             return;
         }
 
@@ -475,13 +574,14 @@ async fn run_job(
     }
 
     if cancel.is_canceled() {
-        mark_canceled(&inner, job.id).await;
+        mark_canceled(&inner, job.id, run_id).await;
         return;
     }
 
     let _ = update_and_broadcast(
         &inner,
         job.id,
+        run_id,
         JobPatch {
             status: Some(JobStatus::Completed),
             progress_percent: Some(100.0),
@@ -498,6 +598,7 @@ async fn run_job(
 async fn download_and_remux_item(
     inner: &Arc<JobManagerInner>,
     job: &mut Job,
+    run_id: Uuid,
     target_dir: &Path,
     short_id: &str,
     idx: usize,
@@ -521,6 +622,7 @@ async fn download_and_remux_item(
     let emitter = spawn_progress_emitter(
         Arc::clone(inner),
         job.clone(),
+        run_id,
         idx,
         total_items,
         Arc::clone(&v_atomics),
@@ -565,6 +667,7 @@ async fn download_and_remux_item(
     if let Some(updated) = update_and_broadcast(
         inner,
         job.id,
+        run_id,
         JobPatch {
             status: Some(JobStatus::Remuxing),
             speed_bps: Some(0),
@@ -601,9 +704,11 @@ async fn download_and_remux_item(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_single_item(
     inner: &Arc<JobManagerInner>,
     job: &Job,
+    run_id: Uuid,
     idx: usize,
     total_items: usize,
     item: ExtractedMedia,
@@ -614,6 +719,7 @@ async fn download_single_item(
     let emitter = spawn_progress_emitter(
         Arc::clone(inner),
         job.clone(),
+        run_id,
         idx,
         total_items,
         Arc::clone(&atomics),
@@ -640,6 +746,7 @@ async fn download_single_item(
 fn spawn_progress_emitter(
     inner: Arc<JobManagerInner>,
     mut base_job: Job,
+    run_id: Uuid,
     item_idx: usize,
     total_items: usize,
     primary: Arc<TrackProgressAtomics>,
@@ -652,6 +759,10 @@ fn spawn_progress_emitter(
 
         loop {
             ticker.tick().await;
+
+            if !is_current_run(&inner, base_job.id, run_id) {
+                break;
+            }
 
             let p_dl = primary.downloaded.load(Ordering::Relaxed);
             let p_tot = primary.total.load(Ordering::Relaxed);
@@ -694,6 +805,9 @@ fn spawn_progress_emitter(
 
             if last_persist.elapsed() >= PERSIST_INTERVAL {
                 last_persist = Instant::now();
+                if !is_current_run(&inner, base_job.id, run_id) {
+                    break;
+                }
                 if let Ok(updated) = inner
                     .store
                     .update_job(
@@ -712,6 +826,9 @@ fn spawn_progress_emitter(
                 }
             }
 
+            if !is_current_run(&inner, base_job.id, run_id) {
+                break;
+            }
             let _ = inner.events_tx.send(JobEvent::JobUpdated {
                 job: base_job.clone(),
             });
@@ -722,10 +839,17 @@ fn spawn_progress_emitter(
 async fn update_and_broadcast(
     inner: &JobManagerInner,
     job_id: Uuid,
+    run_id: Uuid,
     patch: JobPatch,
 ) -> Option<Job> {
+    if !is_current_run(inner, job_id, run_id) {
+        return None;
+    }
     match inner.store.update_job(job_id, patch).await {
         Ok(updated) => {
+            if !is_current_run(inner, job_id, run_id) {
+                return None;
+            }
             let _ = inner.events_tx.send(JobEvent::JobUpdated {
                 job: updated.clone(),
             });
@@ -738,20 +862,25 @@ async fn update_and_broadcast(
 async fn handle_job_error(
     inner: &JobManagerInner,
     job_id: Uuid,
+    run_id: Uuid,
     cancel: &CancelToken,
     err: AppError,
 ) {
+    if !is_current_run(inner, job_id, run_id) {
+        return;
+    }
     if cancel.is_canceled() || matches!(err, AppError::Canceled(_)) {
-        mark_canceled(inner, job_id).await;
+        mark_canceled(inner, job_id, run_id).await;
     } else {
-        mark_failed(inner, job_id, err.to_string()).await;
+        mark_failed(inner, job_id, run_id, err.to_string()).await;
     }
 }
 
-async fn mark_canceled(inner: &JobManagerInner, job_id: Uuid) {
+async fn mark_canceled(inner: &JobManagerInner, job_id: Uuid, run_id: Uuid) {
     let _ = update_and_broadcast(
         inner,
         job_id,
+        run_id,
         JobPatch {
             status: Some(JobStatus::Canceled),
             speed_bps: Some(0),
@@ -762,10 +891,11 @@ async fn mark_canceled(inner: &JobManagerInner, job_id: Uuid) {
     .await;
 }
 
-async fn mark_failed(inner: &JobManagerInner, job_id: Uuid, message: String) {
+async fn mark_failed(inner: &JobManagerInner, job_id: Uuid, run_id: Uuid, message: String) {
     let _ = update_and_broadcast(
         inner,
         job_id,
+        run_id,
         JobPatch {
             status: Some(JobStatus::Failed),
             speed_bps: Some(0),
@@ -827,6 +957,50 @@ async fn remove_file_if_exists(path: &Path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => {}
     }
+}
+
+pub async fn cleanup_temp_artifacts(download_dir: &Path) -> usize {
+    let Ok(mut entries) = tokio::fs::read_dir(download_dir).await else {
+        return 0;
+    };
+
+    let mut removed = 0usize;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Ok(ft) = entry.file_type().await else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_file() {
+            if is_temp_artifact_name(&entry.file_name().to_string_lossy())
+                && tokio::fs::remove_file(&path).await.is_ok()
+            {
+                removed = removed.saturating_add(1);
+            }
+        } else if ft.is_dir() {
+            let Ok(mut sub_entries) = tokio::fs::read_dir(&path).await else {
+                continue;
+            };
+            while let Ok(Some(sub_entry)) = sub_entries.next_entry().await {
+                let Ok(sub_ft) = sub_entry.file_type().await else {
+                    continue;
+                };
+                if sub_ft.is_file()
+                    && is_temp_artifact_name(&sub_entry.file_name().to_string_lossy())
+                    && tokio::fs::remove_file(sub_entry.path()).await.is_ok()
+                {
+                    removed = removed.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    removed
+}
+
+fn is_temp_artifact_name(name: &str) -> bool {
+    name.ends_with(".part")
+        || name.contains(".remuxing.")
+        || (name.starts_with('.') && (name.contains("_v.") || name.contains("_a.")))
 }
 
 async fn delete_job_files(download_dir: &Path, output_paths: &[String]) {
