@@ -26,6 +26,7 @@ pub struct OpenedFile {
     pub content_length: u64,
     pub content_range: Option<String>,
     pub is_partial: bool,
+    pub etag: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

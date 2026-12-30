@@ -228,11 +228,18 @@ impl FileStorage for LocalFileStorage {
                 }
             })?;
 
-            let total_len = file
+            let meta = file
                 .metadata()
                 .await
-                .map_err(|e| AppError::Storage(format!("failed to stat stored file '{key}': {e}")))?
-                .len();
+                .map_err(|e| AppError::Storage(format!("failed to stat stored file '{key}': {e}")))?;
+            let total_len = meta.len();
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
+            let etag = Some(format!("\"{total_len}-{modified_ms}\""));
 
             if let Some(range_header) = range {
                 let (start, end_inclusive) = parse_byte_range(&range_header, total_len)?;
@@ -246,6 +253,7 @@ impl FileStorage for LocalFileStorage {
                     content_length: len,
                     content_range: Some(format!("bytes {start}-{end_inclusive}/{total_len}")),
                     is_partial: true,
+                    etag,
                 });
             }
 
@@ -255,6 +263,7 @@ impl FileStorage for LocalFileStorage {
                 content_length: total_len,
                 content_range: None,
                 is_partial: false,
+                etag,
             })
         })
     }

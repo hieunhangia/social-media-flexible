@@ -232,6 +232,11 @@ pub async fn download_signed_file(
             .headers_mut()
             .insert(header::CONTENT_RANGE, cr_header);
     }
+    if let Some(ref etag_val) = opened.etag
+        && let Ok(etag_header) = HeaderValue::from_str(etag_val)
+    {
+        response.headers_mut().insert(header::ETAG, etag_header);
+    }
     response
         .headers_mut()
         .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));

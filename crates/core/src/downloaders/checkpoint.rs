@@ -93,13 +93,19 @@ impl DownloadCheckpoint {
         etag: Option<&str>,
         last_modified: Option<&str>,
     ) -> bool {
-        if self.url_hash != hash_url_128(url) || self.total_bytes != total_bytes {
+        if self.total_bytes != total_bytes {
             return false;
         }
-        match (self.etag.as_deref(), etag) {
+        let strong_etag_match = match (self.etag.as_deref(), etag) {
             (Some(saved), Some(remote)) if saved != remote => return false,
+            (Some(saved), Some(_)) if !saved.is_empty() && !saved.starts_with("W/") => true,
             (Some(_), None) => return false,
-            _ => {}
+            _ => false,
+        };
+        // Signed CDN URLs often rotate query tokens across retries; a matching strong
+        // ETag + exact total length safely validates identity even if url_hash changed.
+        if !strong_etag_match && self.url_hash != hash_url_128(url) {
+            return false;
         }
         match (self.last_modified.as_deref(), last_modified) {
             (Some(saved), Some(remote)) if saved != remote => return false,

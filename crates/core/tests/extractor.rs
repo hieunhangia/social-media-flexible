@@ -842,3 +842,70 @@ async fn extract_with_ytdlp_precanceled_and_missing_binary() {
     .unwrap_err();
     assert!(matches!(err, AppError::ExternalTool(_)));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn extract_with_ytdlp_caches_impersonate_hint_across_calls() {
+    use smf_core::downloaders::{TransportConfig, TransportPool};
+    use smf_core::extractors::extract_with_ytdlp_with_hints;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("smf-ytdlp-hint-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let log_file = dir.join("calls.log");
+    let script_path = dir.join("mock-yt-dlp-hint.sh");
+
+    let script = format!(
+        "#!/usr/bin/env bash\n\
+         echo \"$*\" >> '{log}'\n\
+         if [[ \"$*\" != *\"--impersonate\"* ]]; then\n\
+           echo 'ERROR: HTTP Error 403: Forbidden' >&2\n\
+           exit 1\n\
+         fi\n\
+         printf '%s' '{{\"title\":\"hint_ok\",\"ext\":\"mp4\",\"url\":\"https://cdn.example.com/ok.mp4\"}}'\n",
+        log = log_file.display(),
+    );
+    std::fs::write(&script_path, script).expect("write mock");
+    let mut perms = std::fs::metadata(&script_path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).expect("chmod");
+
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport");
+    assert!(!transport.host_needs_impersonate("www.tiktok.com"));
+
+    // Call 1: fails Attempt 1 without impersonate, succeeds Attempt 2, caches hint.
+    let (_h1, t1) = cancel_pair();
+    extract_with_ytdlp_with_hints(
+        script_path.to_str().expect("utf8"),
+        "deno",
+        "https://www.tiktok.com/@a/video/1",
+        None,
+        Some(&transport),
+        t1,
+    )
+    .await
+    .expect("call 1 should succeed on attempt 2");
+    assert!(transport.host_needs_impersonate("www.tiktok.com"));
+
+    // Call 2: jumps straight to --impersonate chrome on Attempt 1 (only 1 call added).
+    let (_h2, t2) = cancel_pair();
+    extract_with_ytdlp_with_hints(
+        script_path.to_str().expect("utf8"),
+        "deno",
+        "https://www.tiktok.com/@a/video/2",
+        None,
+        Some(&transport),
+        t2,
+    )
+    .await
+    .expect("call 2 should succeed on attempt 1");
+
+    let log_text = std::fs::read_to_string(&log_file).expect("read log");
+    let calls: Vec<&str> = log_text.lines().collect();
+    assert_eq!(calls.len(), 3, "expected 2 + 1 = 3 total invocations, got: {calls:?}");
+    assert!(!calls[0].contains("--impersonate"));
+    assert!(calls[1].contains("--impersonate chrome"));
+    assert!(calls[2].contains("--impersonate chrome"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

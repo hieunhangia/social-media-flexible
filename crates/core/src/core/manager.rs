@@ -32,10 +32,11 @@ use crate::core::models::now_epoch_ms;
 use crate::core::zip_store::compute_file_size_and_crc32;
 use crate::downloaders::DownloadRequest;
 use crate::downloaders::ManifestDownloadRequest;
+use crate::downloaders::ManifestRunnerConfig;
 use crate::downloaders::ProgressCallback;
 use crate::downloaders::RemuxRequest;
 use crate::downloaders::SegmentedDownloader;
-use crate::downloaders::download_manifest_with_transport;
+use crate::downloaders::download_manifest_with_config;
 use crate::downloaders::remux_lossless;
 use crate::extractors::CookieItem;
 use crate::extractors::ExtractedMedia;
@@ -45,7 +46,7 @@ use crate::extractors::TrackDelivery;
 use crate::extractors::build_cookie_header_for_url;
 use crate::extractors::extract_direct;
 use crate::extractors::extract_with_gallery_dl;
-use crate::extractors::extract_with_ytdlp;
+use crate::extractors::extract_with_ytdlp_with_hints;
 use crate::storage::FileStorage;
 use crate::storage::SqliteStore;
 
@@ -54,6 +55,8 @@ const BROADCAST_INTERVAL: Duration = Duration::from_millis(250);
 const PERSIST_INTERVAL: Duration = Duration::from_secs(1);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const GLOBAL_CONNECTION_BUDGET: usize = 24;
+const ALBUM_ITEM_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -111,36 +114,23 @@ struct JobManagerInner {
     store: SqliteStore,
     file_storage: Arc<dyn FileStorage>,
     downloader: SegmentedDownloader,
+    global_permits: Arc<Semaphore>,
     semaphore: Arc<Semaphore>,
     active_runs: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
+    job_work_locks: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
     events_tx: broadcast::Sender<JobEvent>,
-}
-
-struct ActiveCancelGuard {
-    job_id: Uuid,
-    run_id: Uuid,
-    active_runs: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
-}
-
-impl Drop for ActiveCancelGuard {
-    fn drop(&mut self) {
-        let mut guard = self.active_runs.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .get(&self.job_id)
-            .is_some_and(|entry| entry.run_id == self.run_id)
-        {
-            guard.remove(&self.job_id);
-        }
-    }
 }
 
 struct ScratchDirGuard {
     path: PathBuf,
+    preserve: bool,
 }
 
 impl Drop for ScratchDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if !self.preserve {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -182,14 +172,18 @@ impl JobManager {
         max_concurrent: usize,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let global_permits = Arc::new(Semaphore::new(GLOBAL_CONNECTION_BUDGET));
+        let downloader = downloader.with_global_permits(Arc::clone(&global_permits));
         Self {
             inner: Arc::new(JobManagerInner {
                 config,
                 store,
                 file_storage,
                 downloader,
+                global_permits,
                 semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
                 active_runs: Arc::new(Mutex::new(HashMap::new())),
+                job_work_locks: Arc::new(Mutex::new(HashMap::new())),
                 events_tx,
             }),
         }
@@ -398,6 +392,14 @@ impl JobManager {
             }
         }
 
+        let work_dir = self.inner.config.temp_dir.join(format!("job_{}", short_uuid(id)));
+        let _ = tokio::fs::remove_dir_all(&work_dir).await;
+        self.inner
+            .job_work_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+
         self.inner.store.delete_job(id).await?;
         self.broadcast(JobEvent::JobDeleted { id });
         Ok(())
@@ -408,6 +410,13 @@ impl JobManager {
         if let Some(run) = self.remove_run(id) {
             run.cancel.cancel();
         }
+        let work_dir = self.inner.config.temp_dir.join(format!("job_{}", short_uuid(id)));
+        let _ = tokio::fs::remove_dir_all(&work_dir).await;
+        self.inner
+            .job_work_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         self.inner.store.delete_job(id).await?;
         self.broadcast(JobEvent::JobDeleted { id });
         Ok(())
@@ -509,6 +518,33 @@ async fn rollback_committed_files(inner: &JobManagerInner, keys: &[String]) {
     }
 }
 
+struct ActiveCancelGuard {
+    job_id: Uuid,
+    run_id: Uuid,
+    active_runs: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        let mut guard = self.active_runs.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&self.job_id)
+            .is_some_and(|entry| entry.run_id == self.run_id)
+        {
+            guard.remove(&self.job_id);
+        }
+    }
+}
+
+fn job_work_lock(inner: &JobManagerInner, job_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    let mut guard = inner.job_work_locks.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(job_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
 async fn run_job(
     inner: Arc<JobManagerInner>,
     mut job: Job,
@@ -569,11 +605,12 @@ async fn run_job(
             Ok(res)
         }
         None => {
-            let res = match extract_with_ytdlp(
+            let res = match extract_with_ytdlp_with_hints(
                 &inner.config.ytdlp_path,
                 &inner.config.deno_path,
                 &job.source_url,
                 cookies.as_deref(),
+                Some(inner.downloader.transport()),
                 cancel.clone(),
             )
             .await
@@ -645,10 +682,33 @@ async fn run_job(
 
     let short_id = short_uuid(job.id);
     let short_run = short_uuid(run_id);
-    let work_dir = inner
-        .config
-        .temp_dir
-        .join(format!("run_{short_id}_{short_run}"));
+    let resumable = job.lane == JobLane::Server;
+    let work_dir = if resumable {
+        inner.config.temp_dir.join(format!("job_{short_id}"))
+    } else {
+        inner
+            .config
+            .temp_dir
+            .join(format!("run_{short_id}_{short_run}"))
+    };
+    let dir_lock = if resumable {
+        Some(job_work_lock(&inner, job.id))
+    } else {
+        None
+    };
+    let _dir_guard = match dir_lock {
+        Some(ref lock) => Some(
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    mark_canceled(&inner, job.id, run_id).await;
+                    return;
+                }
+                g = lock.lock() => g,
+            },
+        ),
+        None => None,
+    };
+
     if let Err(err) = tokio::fs::create_dir_all(&work_dir).await {
         mark_failed(
             &inner,
@@ -659,171 +719,162 @@ async fn run_job(
         .await;
         return;
     }
-    let scratch_guard = ScratchDirGuard {
+    let mut scratch_guard = ScratchDirGuard {
         path: work_dir.clone(),
+        preserve: false,
     };
 
-    let total_items = extracted.items.len().max(1);
-    let mut output_files = Vec::with_capacity(extracted.items.len());
-    let mut committed_keys: Vec<String> = Vec::with_capacity(extracted.items.len());
-    let mut total_stored_bytes: u64 = 0;
+    let items = extracted.items;
+    let total_items = items.len().max(1);
+    let want_inline_crc = inner.config.compute_album_crc32 && total_items > 1;
+    let job_title = job.title.clone();
 
-    for (idx, item) in extracted.items.into_iter().enumerate() {
-        if cancel.is_canceled() {
-            rollback_committed_files(&inner, &committed_keys).await;
-            mark_canceled(&inner, job.id, run_id).await;
-            return;
-        }
+    let mut progress_slots: Vec<Arc<TrackProgressAtomics>> = Vec::with_capacity(total_items);
+    for _ in 0..total_items {
+        progress_slots.push(Arc::new(TrackProgressAtomics::new()));
+    }
+    let progress_slots = Arc::new(progress_slots);
+    let remux_notify = Arc::new(tokio::sync::Notify::new());
+    let emitter = spawn_job_progress_emitter(
+        Arc::clone(&inner),
+        job.clone(),
+        run_id,
+        Arc::clone(&progress_slots),
+        Some(Arc::clone(&remux_notify)),
+    );
 
-        if job.status != JobStatus::Downloading {
-            if let Some(updated) = update_and_broadcast(
-                &inner,
+    let mut finished_files: Vec<(usize, StoredFile)> = Vec::with_capacity(items.len());
+    let committed_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::with_capacity(items.len())));
+    let mut first_err: Option<(AppError, bool)> = None;
+
+    if items.len() <= 1 {
+        if let Some((idx, item)) = items.into_iter().enumerate().next() {
+            match process_and_commit_item(
+                Arc::clone(&inner),
                 job.id,
-                run_id,
-                JobPatch {
-                    status: Some(JobStatus::Downloading),
-                    speed_bps: Some(0),
-                    ..JobPatch::default()
-                },
+                job_title.clone(),
+                short_id.clone(),
+                work_dir.clone(),
+                idx,
+                total_items,
+                item,
+                want_inline_crc,
+                resumable,
+                Arc::clone(&progress_slots[idx]),
+                Arc::clone(&remux_notify),
+                Arc::clone(&committed_keys),
+                cancel.clone(),
             )
             .await
             {
-                job = updated;
-            } else {
-                rollback_committed_files(&inner, &committed_keys).await;
-                return;
+                Ok(stored) => finished_files.push((idx, stored)),
+                Err(pair) => first_err = Some(pair),
             }
         }
+    } else {
+        let mut join_set: tokio::task::JoinSet<Result<(usize, StoredFile), (AppError, bool)>> =
+            tokio::task::JoinSet::new();
+        let mut iter = items.into_iter().enumerate();
 
-        let display_filename = build_display_filename(&item.filename_stem, &item.output_ext);
-        let local_path = work_dir.join(format!("item_{idx:03}_{display_filename}"));
+        loop {
+            while join_set.len() < ALBUM_ITEM_CONCURRENCY
+                && let Some((idx, item)) = iter.next()
+            {
+                let inner_c = Arc::clone(&inner);
+                let job_id = job.id;
+                let title_c = job_title.clone();
+                let short_c = short_id.clone();
+                let work_c = work_dir.clone();
+                let slot_c = Arc::clone(&progress_slots[idx]);
+                let remux_c = Arc::clone(&remux_notify);
+                let keys_c = Arc::clone(&committed_keys);
+                let cancel_c = cancel.clone();
 
-        let result = if item.audio.is_some() {
-            download_and_remux_item(
-                &inner,
-                &mut job,
-                run_id,
-                &work_dir,
-                &short_id,
-                idx,
-                total_items,
-                item,
-                &local_path,
-                &cancel,
-            )
-            .await
-        } else {
-            download_single_item(
-                &inner,
-                &job,
-                run_id,
-                idx,
-                total_items,
-                item,
-                &local_path,
-                &cancel,
-            )
-            .await
-        };
+                join_set.spawn(async move {
+                    let stored = process_and_commit_item(
+                        inner_c,
+                        job_id,
+                        title_c,
+                        short_c,
+                        work_c,
+                        idx,
+                        total_items,
+                        item,
+                        want_inline_crc,
+                        resumable,
+                        slot_c,
+                        remux_c,
+                        keys_c,
+                        cancel_c,
+                    )
+                    .await?;
+                    Ok((idx, stored))
+                });
+            }
 
-        if let Err(err) = result {
-            rollback_committed_files(&inner, &committed_keys).await;
-            handle_job_error(&inner, job.id, run_id, &cancel, err).await;
-            return;
-        }
-
-        if cancel.is_canceled() {
-            remove_file_if_exists(&local_path).await;
-            rollback_committed_files(&inner, &committed_keys).await;
-            mark_canceled(&inner, job.id, run_id).await;
-            return;
-        }
-
-        // Only compute CRC32 eagerly when configured (server mode for multi-file ZIP).
-        // Single-file jobs and desktop mode skip reading the file back from disk.
-        let crc32 = if inner.config.compute_album_crc32 && total_items > 1 {
-            match compute_file_size_and_crc32(&local_path).await {
-                Ok((_, crc)) => Some(crc),
-                Err(err) => {
-                    remove_file_if_exists(&local_path).await;
-                    rollback_committed_files(&inner, &committed_keys).await;
-                    handle_job_error(&inner, job.id, run_id, &cancel, err).await;
-                    return;
+            let Some(joined) = join_set.join_next().await else {
+                break;
+            };
+            match joined {
+                Ok(Ok(pair)) => finished_files.push(pair),
+                Ok(Err(err_pair)) => {
+                    first_err = Some(err_pair);
+                    break;
+                }
+                Err(join_err) => {
+                    first_err = Some((
+                        AppError::Internal(format!("album item task failed: {join_err}")),
+                        false,
+                    ));
+                    break;
                 }
             }
-        } else {
-            None
-        };
+        }
 
-        let content_type = mime_guess::from_path(&display_filename)
-            .first_or_octet_stream()
-            .as_ref()
-            .to_owned();
+        if first_err.is_some() {
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+        }
+    }
 
-        let commit_res: Result<(String, u64), AppError> = match inner.config.storage_layout {
-            StorageLayout::JobScoped => {
-                let safe_key_name = sanitize_storage_key_segment(&display_filename);
-                let storage_key = format!("{}/{idx:03}_{safe_key_name}", job.id);
-                inner
-                    .file_storage
-                    .commit_file(&storage_key, &local_path)
-                    .await
-                    .map(|size| (storage_key, size))
-            }
-            StorageLayout::DirectSave => {
-                let preferred_key = if total_items == 1 {
-                    sanitize_windows_safe_filename(&display_filename)
-                } else {
-                    let folder_raw = job
-                        .title
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| format!("album_{short_id}"));
-                    let folder = sanitize_windows_safe_filename(&folder_raw);
-                    format!(
-                        "{folder}/{:02}_{}",
-                        idx + 1,
-                        sanitize_windows_safe_filename(&display_filename)
-                    )
-                };
-                inner
-                    .file_storage
-                    .commit_file_unique(&preferred_key, &local_path)
-                    .await
-            }
-        };
+    emitter.abort();
+    let _ = emitter.await;
 
-        let (storage_key, size_bytes) = match commit_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                remove_file_if_exists(&local_path).await;
-                rollback_committed_files(&inner, &committed_keys).await;
-                handle_job_error(&inner, job.id, run_id, &cancel, err).await;
-                return;
-            }
-        };
+    let keys_snapshot: Vec<String> = committed_keys
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
 
-        total_stored_bytes = total_stored_bytes.saturating_add(size_bytes);
-        committed_keys.push(storage_key.clone());
-        output_files.push(StoredFile {
-            storage_key,
-            filename: display_filename,
-            content_type,
-            size_bytes,
-            crc32,
-        });
+    if let Some((err, is_commit_failure)) = first_err {
+        // CRITICAL CLEANUP INVARIANT: preserve checkpoints ONLY on non-canceled
+        // resumable transfer failures; wipe completely on commit failure or cancel!
+        let keep_checkpoint = resumable
+            && !is_commit_failure
+            && !cancel.is_canceled()
+            && !matches!(err, AppError::Canceled(_) | AppError::BadRequest(_));
+        scratch_guard.preserve = keep_checkpoint;
+        rollback_committed_files(&inner, &keys_snapshot).await;
+        drop(scratch_guard);
+        handle_job_error(&inner, job.id, run_id, &cancel, err).await;
+        return;
+    }
+
+    if cancel.is_canceled() {
+        rollback_committed_files(&inner, &keys_snapshot).await;
+        mark_canceled(&inner, job.id, run_id).await;
+        return;
+    }
+
+    finished_files.sort_by_key(|(idx, _)| *idx);
+    let mut total_stored_bytes = 0u64;
+    let mut output_files = Vec::with_capacity(finished_files.len());
+    for (_, sf) in finished_files {
+        total_stored_bytes = total_stored_bytes.saturating_add(sf.size_bytes);
+        output_files.push(sf);
     }
 
     drop(scratch_guard);
     let _ = tokio::fs::remove_dir_all(&work_dir).await;
-
-    if cancel.is_canceled() {
-        rollback_committed_files(&inner, &committed_keys).await;
-        mark_canceled(&inner, job.id, run_id).await;
-        return;
-    }
 
     let expires_at_ms = inner.config.file_ttl_seconds.map(|secs| {
         let ttl_ms = i64::try_from(secs).unwrap_or(3600).saturating_mul(1000);
@@ -849,21 +900,161 @@ async fn run_job(
     .await;
 
     if updated.is_none() {
-        rollback_committed_files(&inner, &committed_keys).await;
+        rollback_committed_files(&inner, &keys_snapshot).await;
     }
+}
+
+/// Downloads and commits a single media item. Error tuple is `(error, is_commit_failure)`
+/// so callers preserve `.part`/`.meta` checkpoints only on retryable transfer errors.
+#[allow(clippy::too_many_arguments)]
+async fn process_and_commit_item(
+    inner: Arc<JobManagerInner>,
+    job_id: Uuid,
+    job_title: Option<String>,
+    short_id: String,
+    work_dir: PathBuf,
+    idx: usize,
+    total_items: usize,
+    item: ExtractedMedia,
+    want_inline_crc: bool,
+    resumable: bool,
+    atomics: Arc<TrackProgressAtomics>,
+    remux_notify: Arc<tokio::sync::Notify>,
+    committed_keys: Arc<Mutex<Vec<String>>>,
+    cancel: CancelToken,
+) -> Result<StoredFile, (AppError, bool)> {
+    if cancel.is_canceled() {
+        return Err((AppError::Canceled("download canceled".to_owned()), false));
+    }
+
+    let display_filename = build_display_filename(&item.filename_stem, &item.output_ext);
+    let local_path = work_dir.join(format!("item_{idx:03}_{display_filename}"));
+
+    let inline_crc: Option<u32> = if item.audio.is_some() {
+        download_and_remux_item(
+            &inner,
+            &work_dir,
+            &short_id,
+            idx,
+            item,
+            &local_path,
+            resumable,
+            Arc::clone(&atomics),
+            Arc::clone(&remux_notify),
+            &cancel,
+        )
+        .await
+        .map_err(|e| (e, false))?;
+        None
+    } else {
+        download_single_item(
+            &inner,
+            item,
+            &local_path,
+            want_inline_crc,
+            resumable,
+            Arc::clone(&atomics),
+            Arc::clone(&remux_notify),
+            &cancel,
+        )
+        .await
+        .map_err(|e| (e, false))?
+    };
+
+    if cancel.is_canceled() {
+        remove_file_if_exists(&local_path).await;
+        return Err((AppError::Canceled("download canceled".to_owned()), false));
+    }
+
+    // Use inline parallel CRC32 when available (zero extra disk reads!).
+    // Fall back to disk read only for remuxed/manifest/resumed album items.
+    let crc32 = if want_inline_crc {
+        match inline_crc {
+            Some(c) => Some(c),
+            None => match compute_file_size_and_crc32(&local_path).await {
+                Ok((_, crc)) => Some(crc),
+                Err(err) => {
+                    remove_file_if_exists(&local_path).await;
+                    return Err((err, true));
+                }
+            },
+        }
+    } else {
+        None
+    };
+
+    let content_type = mime_guess::from_path(&display_filename)
+        .first_or_octet_stream()
+        .as_ref()
+        .to_owned();
+
+    let commit_res: Result<(String, u64), AppError> = match inner.config.storage_layout {
+        StorageLayout::JobScoped => {
+            let safe_key_name = sanitize_storage_key_segment(&display_filename);
+            let storage_key = format!("{job_id}/{idx:03}_{safe_key_name}");
+            inner
+                .file_storage
+                .commit_file(&storage_key, &local_path)
+                .await
+                .map(|size| (storage_key, size))
+        }
+        StorageLayout::DirectSave => {
+            let preferred_key = if total_items == 1 {
+                sanitize_windows_safe_filename(&display_filename)
+            } else {
+                let folder_raw = job_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("album_{short_id}"));
+                let folder = sanitize_windows_safe_filename(&folder_raw);
+                format!(
+                    "{folder}/{:02}_{}",
+                    idx + 1,
+                    sanitize_windows_safe_filename(&display_filename)
+                )
+            };
+            inner
+                .file_storage
+                .commit_file_unique(&preferred_key, &local_path)
+                .await
+        }
+    };
+
+    let (storage_key, size_bytes) = match commit_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            remove_file_if_exists(&local_path).await;
+            return Err((err, true));
+        }
+    };
+
+    committed_keys
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(storage_key.clone());
+
+    Ok(StoredFile {
+        storage_key,
+        filename: display_filename,
+        content_type,
+        size_bytes,
+        crc32,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn download_and_remux_item(
     inner: &Arc<JobManagerInner>,
-    job: &mut Job,
-    run_id: Uuid,
     target_dir: &Path,
     short_id: &str,
     idx: usize,
-    total_items: usize,
     item: ExtractedMedia,
     final_path: &Path,
+    resumable: bool,
+    atomics: Arc<TrackProgressAtomics>,
+    remux_notify: Arc<tokio::sync::Notify>,
     cancel: &CancelToken,
 ) -> Result<(), AppError> {
     let Some(audio_track) = item.audio else {
@@ -875,18 +1066,59 @@ async fn download_and_remux_item(
     let video_temp = target_dir.join(format!(".{short_id}_{idx}_v.{}", item.primary.ext));
     let audio_temp = target_dir.join(format!(".{short_id}_{idx}_a.{}", audio_track.ext));
 
-    let v_atomics = Arc::new(TrackProgressAtomics::new());
-    let a_atomics = Arc::new(TrackProgressAtomics::new());
+    let v_dl = Arc::new(AtomicU64::new(0));
+    let a_dl = Arc::new(AtomicU64::new(0));
+    let v_tot = Arc::new(AtomicU64::new(0));
+    let a_tot = Arc::new(AtomicU64::new(0));
+    let v_spd = Arc::new(AtomicU64::new(0));
+    let a_spd = Arc::new(AtomicU64::new(0));
 
-    let emitter = spawn_progress_emitter(
-        Arc::clone(inner),
-        job.clone(),
-        run_id,
-        idx,
-        total_items,
-        Arc::clone(&v_atomics),
-        Some(Arc::clone(&a_atomics)),
-        None,
+    let make_cb = |my_dl: Arc<AtomicU64>,
+                   my_tot: Arc<AtomicU64>,
+                   my_spd: Arc<AtomicU64>,
+                   other_dl: Arc<AtomicU64>,
+                   other_tot: Arc<AtomicU64>,
+                   other_spd: Arc<AtomicU64>,
+                   agg: Arc<TrackProgressAtomics>|
+     -> ProgressCallback {
+        Arc::new(move |p| {
+            my_dl.store(p.downloaded_bytes, Ordering::Relaxed);
+            if let Some(t) = p.total_bytes {
+                my_tot.store(t, Ordering::Relaxed);
+            }
+            my_spd.store(p.speed_bps, Ordering::Relaxed);
+
+            let dl_sum = p
+                .downloaded_bytes
+                .saturating_add(other_dl.load(Ordering::Relaxed));
+            agg.downloaded.store(dl_sum, Ordering::Relaxed);
+            let t1 = my_tot.load(Ordering::Relaxed);
+            let t2 = other_tot.load(Ordering::Relaxed);
+            if t1 > 0 && t2 > 0 {
+                agg.total.store(t1.saturating_add(t2), Ordering::Relaxed);
+            }
+            let spd_sum = p.speed_bps.saturating_add(other_spd.load(Ordering::Relaxed));
+            agg.speed.store(spd_sum, Ordering::Relaxed);
+        })
+    };
+
+    let v_cb = make_cb(
+        Arc::clone(&v_dl),
+        Arc::clone(&v_tot),
+        Arc::clone(&v_spd),
+        Arc::clone(&a_dl),
+        Arc::clone(&a_tot),
+        Arc::clone(&a_spd),
+        Arc::clone(&atomics),
+    );
+    let a_cb = make_cb(
+        Arc::clone(&a_dl),
+        Arc::clone(&a_tot),
+        Arc::clone(&a_spd),
+        Arc::clone(&v_dl),
+        Arc::clone(&v_tot),
+        Arc::clone(&v_spd),
+        Arc::clone(&atomics),
     );
 
     let v_req = DownloadRequest {
@@ -894,31 +1126,26 @@ async fn download_and_remux_item(
         dest_path: video_temp.clone(),
         headers: item.primary.headers,
         compute_crc32: false,
-        resume: false,
+        resume: resumable,
     };
     let a_req = DownloadRequest {
         url: audio_track.url,
         dest_path: audio_temp.clone(),
         headers: audio_track.headers,
         compute_crc32: false,
-        resume: false,
+        resume: resumable,
     };
 
     let dl_res = tokio::try_join!(
-        inner
-            .downloader
-            .download(v_req, cancel.clone(), Some(v_atomics.callback())),
-        inner
-            .downloader
-            .download(a_req, cancel.clone(), Some(a_atomics.callback())),
+        inner.downloader.download(v_req, cancel.clone(), Some(v_cb)),
+        inner.downloader.download(a_req, cancel.clone(), Some(a_cb)),
     );
 
-    emitter.abort();
-    let _ = emitter.await;
-
     if let Err(err) = dl_res {
-        remove_temp_with_part(&video_temp).await;
-        remove_temp_with_part(&audio_temp).await;
+        if !resumable || cancel.is_canceled() || matches!(err, AppError::Canceled(_)) {
+            remove_temp_with_part(&video_temp).await;
+            remove_temp_with_part(&audio_temp).await;
+        }
         return Err(err);
     }
 
@@ -928,24 +1155,7 @@ async fn download_and_remux_item(
         return Err(AppError::Canceled("download canceled".to_owned()));
     }
 
-    if let Some(updated) = update_and_broadcast(
-        inner,
-        job.id,
-        run_id,
-        JobPatch {
-            status: Some(JobStatus::Remuxing),
-            speed_bps: Some(0),
-            ..JobPatch::default()
-        },
-    )
-    .await
-    {
-        *job = updated;
-    } else {
-        remove_temp_with_part(&video_temp).await;
-        remove_temp_with_part(&audio_temp).await;
-        return Err(AppError::NotFound("job deleted during remux".to_owned()));
-    }
+    remux_notify.notify_one();
 
     let remux_res = remux_lossless(
         &inner.config.ffmpeg_path,
@@ -971,31 +1181,23 @@ async fn download_and_remux_item(
 #[allow(clippy::too_many_arguments)]
 async fn download_single_item(
     inner: &Arc<JobManagerInner>,
-    job: &Job,
-    run_id: Uuid,
-    idx: usize,
-    total_items: usize,
     item: ExtractedMedia,
     final_path: &Path,
+    compute_crc32: bool,
+    resumable: bool,
+    atomics: Arc<TrackProgressAtomics>,
+    remux_notify: Arc<tokio::sync::Notify>,
     cancel: &CancelToken,
-) -> Result<(), AppError> {
-    let atomics = Arc::new(TrackProgressAtomics::new());
-    let remux_notify = Arc::new(tokio::sync::Notify::new());
-    let emitter = spawn_progress_emitter(
-        Arc::clone(inner),
-        job.clone(),
-        run_id,
-        idx,
-        total_items,
-        Arc::clone(&atomics),
-        None,
-        Some(Arc::clone(&remux_notify)),
-    );
-
-    let dl_res = if item.primary.delivery == TrackDelivery::ManifestFfmpeg {
+) -> Result<Option<u32>, AppError> {
+    if item.primary.delivery == TrackDelivery::ManifestFfmpeg {
+        let runner_cfg = ManifestRunnerConfig {
+            global_permits: Some(Arc::clone(&inner.global_permits)),
+            ..Default::default()
+        };
         let notify = Arc::clone(&remux_notify);
-        download_manifest_with_transport(
+        download_manifest_with_config(
             inner.downloader.transport(),
+            &runner_cfg,
             &inner.config.ffmpeg_path,
             ManifestDownloadRequest {
                 url: item.primary.url,
@@ -1009,27 +1211,22 @@ async fn download_single_item(
             })),
         )
         .await
-        .map(|_| ())
+        .map(|_| None)
     } else {
         let req = DownloadRequest {
             url: item.primary.url,
             dest_path: final_path.to_path_buf(),
             headers: item.primary.headers,
-            compute_crc32: false,
-            resume: false,
+            compute_crc32,
+            resume: resumable,
         };
 
         inner
             .downloader
             .download(req, cancel.clone(), Some(atomics.callback()))
             .await
-            .map(|_| ())
-    };
-
-    emitter.abort();
-    let _ = emitter.await;
-
-    dl_res
+            .map(|res| res.crc32)
+    }
 }
 
 fn attach_cookies_to_extraction(res: &mut ExtractionResult, cookies: &[CookieItem]) {
@@ -1057,27 +1254,26 @@ fn attach_cookie_header_to_track(track: &mut ExtractedTrack, cookies: &[CookieIt
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_progress_emitter(
+fn spawn_job_progress_emitter(
     inner: Arc<JobManagerInner>,
     mut base_job: Job,
     run_id: Uuid,
-    item_idx: usize,
-    total_items: usize,
-    primary: Arc<TrackProgressAtomics>,
-    secondary: Option<Arc<TrackProgressAtomics>>,
+    slots: Arc<Vec<Arc<TrackProgressAtomics>>>,
     remux_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> tokio::task::JoinHandle<()> {
+    let total_items = slots.len().max(1);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(BROADCAST_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_persist = Instant::now();
+        let mut remux_announced = false;
 
         loop {
             match &remux_notify {
-                Some(notify) => {
+                Some(notify) if !remux_announced => {
                     tokio::select! {
                         _ = notify.notified() => {
+                            remux_announced = true;
                             let _ = update_and_broadcast(
                                 &inner,
                                 base_job.id,
@@ -1090,12 +1286,12 @@ fn spawn_progress_emitter(
                                 },
                             )
                             .await;
-                            break;
+                            continue;
                         }
                         _ = ticker.tick() => {}
                     }
                 }
-                None => {
+                _ => {
                     ticker.tick().await;
                 }
             }
@@ -1104,39 +1300,32 @@ fn spawn_progress_emitter(
                 break;
             }
 
-            let p_dl = primary.downloaded.load(Ordering::Relaxed);
-            let p_tot = primary.total.load(Ordering::Relaxed);
-            let p_spd = primary.speed.load(Ordering::Relaxed);
+            let mut downloaded = 0u64;
+            let mut total_sum = 0u64;
+            let mut all_known = true;
+            let mut speed = 0u64;
+            let mut frac_sum = 0.0f32;
 
-            let (downloaded, total_opt, speed) = match &secondary {
-                Some(sec) => {
-                    let s_dl = sec.downloaded.load(Ordering::Relaxed);
-                    let s_tot = sec.total.load(Ordering::Relaxed);
-                    let s_spd = sec.speed.load(Ordering::Relaxed);
-                    let total = if p_tot > 0 && s_tot > 0 {
-                        Some(p_tot.saturating_add(s_tot))
-                    } else {
-                        None
-                    };
-                    (
-                        p_dl.saturating_add(s_dl),
-                        total,
-                        p_spd.saturating_add(s_spd),
-                    )
+            for slot in slots.iter() {
+                let d = slot.downloaded.load(Ordering::Relaxed);
+                let t = slot.total.load(Ordering::Relaxed);
+                let s = slot.speed.load(Ordering::Relaxed);
+                downloaded = downloaded.saturating_add(d);
+                speed = speed.saturating_add(s);
+                if t > 0 {
+                    total_sum = total_sum.saturating_add(t);
+                    frac_sum += (d as f32 / t as f32).clamp(0.0, 1.0);
+                } else {
+                    all_known = false;
                 }
-                None => {
-                    let total = if p_tot > 0 { Some(p_tot) } else { None };
-                    (p_dl, total, p_spd)
-                }
-            };
+            }
 
-            let item_fraction = match total_opt {
-                Some(tot) if tot > 0 => (downloaded as f32 / tot as f32).clamp(0.0, 1.0),
-                _ => 0.0,
+            let total_opt = if all_known && total_sum > 0 {
+                Some(total_sum)
+            } else {
+                None
             };
-            let progress_percent =
-                (((item_idx as f32 + item_fraction) / total_items.max(1) as f32) * 100.0)
-                    .clamp(0.0, 100.0);
+            let progress_percent = ((frac_sum / total_items as f32) * 100.0).clamp(0.0, 100.0);
 
             base_job.downloaded_bytes = downloaded;
             base_job.total_bytes = total_opt;
@@ -1326,7 +1515,9 @@ async fn remove_temp_with_part(path: &Path) {
     remove_file_if_exists(path).await;
     let mut part: OsString = path.as_os_str().to_os_string();
     part.push(".part");
-    remove_file_if_exists(Path::new(&part)).await;
+    let part_path = Path::new(&part);
+    remove_file_if_exists(part_path).await;
+    crate::downloaders::checkpoint::remove_checkpoint_if_exists(part_path).await;
 }
 
 async fn remove_file_if_exists(path: &Path) {

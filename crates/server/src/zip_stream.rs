@@ -1,25 +1,41 @@
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use axum::body::Body;
+use bytes::Bytes;
+use futures_core::Stream;
 use smf_core::core::zip_store::CENTRAL_DIR_HEADER_SIG;
 use smf_core::core::zip_store::COMPRESSION_STORE;
 use smf_core::core::zip_store::END_OF_CENTRAL_DIR_SIG;
 use smf_core::core::zip_store::LOCAL_FILE_HEADER_SIG;
 use smf_core::core::zip_store::UTF8_FLAG;
-use smf_core::core::zip_store::ZIP_CHUNK_SIZE;
 use smf_core::core::zip_store::ZIP_VERSION_20;
 use smf_core::core::zip_store::ZipEntrySpec;
 use smf_core::storage::FileStorage;
-use tokio::io::AsyncReadExt;
-use tokio::io::AsyncWriteExt;
-use tokio_util::io::ReaderStream;
-use tokio_util::io::StreamReader;
+use tokio::sync::mpsc;
 
+const ZIP_CHANNEL_CAPACITY: usize = 8;
+
+struct ChannelStream {
+    rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
+}
+
+impl Stream for ChannelStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+/// Streams an uncompressed ZIP archive directly from storage `Bytes` chunks without
+/// `tokio::io::duplex` or intermediate 256 KiB copy buffers.
 pub fn stream_zip_archive_from_storage(
     storage: Arc<dyn FileStorage>,
     entries: Vec<ZipEntrySpec>,
 ) -> Body {
-    let (mut writer, reader) = tokio::io::duplex(ZIP_CHUNK_SIZE);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(ZIP_CHANNEL_CAPACITY);
 
     tokio::spawn(async move {
         let mut central_records: Vec<(ZipEntrySpec, u32)> = Vec::with_capacity(entries.len());
@@ -34,7 +50,7 @@ pub fn stream_zip_archive_from_storage(
                 return;
             };
 
-            let opened = match storage.open_file(&entry.storage_key, None).await {
+            let mut opened = match storage.open_file(&entry.storage_key, None).await {
                 Ok(file) => file,
                 Err(err) => {
                     tracing::warn!(
@@ -59,27 +75,32 @@ pub fn stream_zip_archive_from_storage(
             header.extend_from_slice(&0u16.to_le_bytes());
             header.extend_from_slice(name_bytes);
 
-            if writer.write_all(&header).await.is_err() {
+            let header_len = header.len() as u64;
+            if tx.send(Ok(Bytes::from(header))).await.is_err() {
                 return;
             }
-            offset = offset.saturating_add(header.len() as u64);
+            offset = offset.saturating_add(header_len);
 
-            let mut stream_reader = StreamReader::new(opened.stream);
-            let mut buf = vec![0u8; ZIP_CHUNK_SIZE];
             let mut remaining = u64::from(entry.size);
             while remaining > 0 {
-                let to_read = remaining.min(ZIP_CHUNK_SIZE as u64) as usize;
-                let Ok(n) = stream_reader.read(&mut buf[..to_read]).await else {
+                let next_chunk = std::future::poll_fn(|cx| opened.stream.as_mut().poll_next(cx)).await;
+                let Some(Ok(chunk)) = next_chunk else {
                     return;
                 };
-                if n == 0 {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let take = (chunk.len() as u64).min(remaining) as usize;
+                let frame = if take == chunk.len() {
+                    chunk
+                } else {
+                    chunk.slice(..take)
+                };
+                if tx.send(Ok(frame)).await.is_err() {
                     return;
                 }
-                if writer.write_all(&buf[..n]).await.is_err() {
-                    return;
-                }
-                remaining = remaining.saturating_sub(n as u64);
-                offset = offset.saturating_add(n as u64);
+                remaining = remaining.saturating_sub(take as u64);
+                offset = offset.saturating_add(take as u64);
             }
 
             central_records.push((entry, local_offset));
@@ -116,10 +137,11 @@ pub fn stream_zip_archive_from_storage(
             cd.extend_from_slice(&local_offset.to_le_bytes());
             cd.extend_from_slice(name_bytes);
 
-            if writer.write_all(&cd).await.is_err() {
+            let cd_len = cd.len() as u64;
+            if tx.send(Ok(Bytes::from(cd))).await.is_err() {
                 return;
             }
-            central_dir_size = central_dir_size.saturating_add(cd.len() as u64);
+            central_dir_size = central_dir_size.saturating_add(cd_len);
         }
 
         let Ok(entry_count) = u16::try_from(central_records.len()) else {
@@ -139,11 +161,8 @@ pub fn stream_zip_archive_from_storage(
         eocd[16..20].copy_from_slice(&central_dir_offset.to_le_bytes());
         eocd[20..22].copy_from_slice(&0u16.to_le_bytes());
 
-        if writer.write_all(&eocd).await.is_err() {
-            return;
-        }
-        let _ = writer.shutdown().await;
+        let _ = tx.send(Ok(Bytes::copy_from_slice(&eocd))).await;
     });
 
-    Body::from_stream(ReaderStream::new(reader))
+    Body::from_stream(ChannelStream { rx })
 }

@@ -15,6 +15,8 @@ use crate::core::models::JobLane;
 use crate::core::models::MediaKind;
 use crate::core::models::Platform;
 use crate::core::models::detect_platform;
+use crate::downloaders::safe_url_host;
+use crate::downloaders::transport::TransportPool;
 use crate::extractors::cookies::EphemeralCookieFile;
 use crate::extractors::types::CookieItem;
 use crate::extractors::types::ExtractedMedia;
@@ -147,6 +149,17 @@ pub async fn extract_with_ytdlp(
     cookies: Option<&[CookieItem]>,
     cancel: CancelToken,
 ) -> Result<ExtractionResult, AppError> {
+    extract_with_ytdlp_with_hints(ytdlp_path, deno_path, source_url, cookies, None, cancel).await
+}
+
+pub async fn extract_with_ytdlp_with_hints(
+    ytdlp_path: &str,
+    deno_path: &str,
+    source_url: &str,
+    cookies: Option<&[CookieItem]>,
+    transport: Option<&TransportPool>,
+    cancel: CancelToken,
+) -> Result<ExtractionResult, AppError> {
     if !is_http_url(source_url) {
         return Err(AppError::BadRequest(format!(
             "invalid source URL: {source_url}"
@@ -157,6 +170,8 @@ pub async fn extract_with_ytdlp(
         return Err(AppError::Canceled("yt-dlp extraction canceled".to_owned()));
     }
 
+    let host = safe_url_host(source_url);
+    let hint_impersonate = transport.is_some_and(|t| t.host_needs_impersonate(host));
     let has_cookies = cookies.is_some_and(|c| !c.is_empty());
     let cookie_file = match cookies {
         Some(list) if !list.is_empty() => Some(EphemeralCookieFile::create(list)?),
@@ -164,13 +179,13 @@ pub async fn extract_with_ytdlp(
     };
     let cookie_path = cookie_file.as_ref().map(EphemeralCookieFile::path);
 
-    // Attempt 1: standard extraction with provided cookies.
+    // Attempt 1: use cached impersonate hint immediately if this host previously required it.
     let mut last_err = match run_ytdlp_once(
         ytdlp_path,
         deno_path,
         source_url,
         cookie_path,
-        false,
+        hint_impersonate,
         &cancel,
     )
     .await
@@ -180,7 +195,8 @@ pub async fn extract_with_ytdlp(
     };
 
     // Attempt 2: retry with --impersonate chrome on bot-block / 403 / 429 style errors.
-    if let AppError::ExternalTool(ref msg) = last_err
+    if !hint_impersonate
+        && let AppError::ExternalTool(ref msg) = last_err
         && !cancel.is_canceled()
         && should_retry_with_impersonate(msg)
     {
@@ -194,7 +210,12 @@ pub async fn extract_with_ytdlp(
         )
         .await
         {
-            Ok(res) => return Ok(res),
+            Ok(res) => {
+                if let Some(t) = transport {
+                    t.mark_host_needs_impersonate(host);
+                }
+                return Ok(res);
+            }
             Err(err) => last_err = err,
         }
     }
@@ -206,7 +227,11 @@ pub async fn extract_with_ytdlp(
         && has_cookies
         && should_retry_without_cookies(msg)
     {
-        return run_ytdlp_once(ytdlp_path, deno_path, source_url, None, true, &cancel).await;
+        let res = run_ytdlp_once(ytdlp_path, deno_path, source_url, None, true, &cancel).await?;
+        if let Some(t) = transport {
+            t.mark_host_needs_impersonate(host);
+        }
+        return Ok(res);
     }
 
     Err(last_err)

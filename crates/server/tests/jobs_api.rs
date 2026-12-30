@@ -581,6 +581,13 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
             .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
+    assert!(
+        res.headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|e| e.starts_with('"') && e.ends_with('"')),
+        "expected ETag header on /dl/file/ response"
+    );
     let body = res.into_body().collect().await.expect("body").to_bytes();
     assert_eq!(&body[..], &media_bytes[..]);
 
@@ -1240,5 +1247,243 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_commits() {
     assert!(std::fs::read_dir(&temp_dir).expect("read").next().is_none());
 
     server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn parallel_album_downloads_concurrently_and_preserves_order() {
+    let payloads: Vec<Vec<u8>> = (0..4)
+        .map(|i| vec![(i + 1) as u8 * 17; 1024])
+        .collect();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let p_srv = Arc::new(payloads.clone());
+    let router = Router::new().route(
+        "/img/{idx}",
+        get(move |axum::extract::Path(idx): axum::extract::Path<usize>| {
+            let p = Arc::clone(&p_srv);
+            async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "image/jpeg")],
+                    p[idx].clone(),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let env = TestEnv::new();
+    let items: Vec<Value> = (0..4)
+        .map(|i| {
+            json!({
+                "url": format!("http://{addr}/img/{i}"),
+                "audio_url": null,
+                "filename_hint": format!("pic_{i}.jpg"),
+                "media_kind": "image",
+                "headers": {}
+            })
+        })
+        .collect();
+
+    let started = tokio::time::Instant::now();
+    let (status, json) = send_json(
+        &env.app,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({
+            "source_url": "https://www.instagram.com/p/parallel/",
+            "title": "Parallel Album",
+            "direct_items": items
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Job = serde_json::from_value(json).expect("created");
+    let done = poll_until_terminal(&env.app, created.id).await;
+    let elapsed = started.elapsed();
+    server.abort();
+
+    assert_eq!(done.status, JobStatus::Completed);
+    assert_eq!(done.output_files.len(), 4);
+    for (i, expected) in payloads.iter().enumerate() {
+        let file = &done.output_files[i];
+        assert_eq!(file.filename, format!("pic_{i}.jpg"));
+        assert_eq!(file.crc32, Some(crc32_ieee(expected, 0)));
+        assert_eq!(env.storage.get_bytes(&file.storage_key), Some(expected.clone()));
+    }
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "expected 4-way parallel album download (<750ms vs >=800ms sequential), took {elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_failed_server_job_resumes_from_checkpoint() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
+
+    let total = 512 * 1024usize;
+    let payload: Arc<Vec<u8>> = Arc::new((0..total).map(|i| ((i * 29 + 7) % 251) as u8).collect());
+    let fail_upper = Arc::new(AtomicBool::new(true));
+    let retry_low_hits = Arc::new(AtomicUsize::new(0));
+    let in_retry = Arc::new(AtomicBool::new(false));
+
+    let p_srv = Arc::clone(&payload);
+    let f_srv = Arc::clone(&fail_upper);
+    let low_hits_srv = Arc::clone(&retry_low_hits);
+    let in_retry_srv = Arc::clone(&in_retry);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let router = Router::new().route(
+        "/video.mp4",
+        get(move |headers: axum::http::HeaderMap| {
+            let data = Arc::clone(&p_srv);
+            let fail = f_srv.load(Ordering::SeqCst);
+            let retry_phase = in_retry_srv.load(Ordering::SeqCst);
+            let low_hits = Arc::clone(&low_hits_srv);
+            async move {
+                let raw_range = headers
+                    .get(header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let spec = raw_range.strip_prefix("bytes=").unwrap_or("0-");
+                let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
+                let start: usize = s_str.parse().unwrap_or(0);
+                let end: usize = if e_str.is_empty() {
+                    data.len() - 1
+                } else {
+                    e_str.parse::<usize>().unwrap_or(data.len() - 1).min(data.len() - 1)
+                };
+
+                // Run 1: let first 256 KiB succeed so checkpoint is durably saved, fail everything >= 256 KiB.
+                if fail && start >= 256 * 1024 {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                if retry_phase && start < 256 * 1024 {
+                    low_hits.fetch_add(1, Ordering::SeqCst);
+                }
+
+                let slice = data[start..=end].to_vec();
+                axum::response::Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::ETAG, "\"resume-v1\"")
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{}", data.len()),
+                    )
+                    .header(header::CONTENT_LENGTH, slice.len().to_string())
+                    .body(Body::from(slice))
+                    .unwrap()
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!("smf-retry-resume-{}", Uuid::new_v4()));
+    let temp_dir = dir.join("work");
+    let storage_dir = dir.join("files");
+    std::fs::create_dir_all(&temp_dir).expect("create temp");
+    std::fs::create_dir_all(&storage_dir).expect("create storage");
+
+    let counter_file = dir.join("counter.txt");
+    let ytdlp_script = dir.join("mock-yt-dlp-rotate.sh");
+    // Rotate query `?sig=<n>` on retry to verify strong-ETag checkpoint resume works across signed URLs!
+    let script = format!(
+        "#!/usr/bin/env bash\n\
+         n=0\n\
+         if [ -f '{counter}' ]; then n=$(cat '{counter}'); fi\n\
+         n=$((n+1))\n\
+         echo \"$n\" > '{counter}'\n\
+         printf '%s' '{{\"title\":\"resumed\",\"ext\":\"mp4\",\"url\":\"http://{addr}/video.mp4?sig='\"$n\"'\"}}'\n",
+        counter = counter_file.display(),
+        addr = addr,
+    );
+    std::fs::write(&ytdlp_script, script).expect("write mock ytdlp");
+    let mut perms = std::fs::metadata(&ytdlp_script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&ytdlp_script, perms).expect("chmod");
+
+    let storage = Arc::new(TestStorage::new(storage_dir.clone()));
+    let config = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        api_token: TEST_TOKEN.to_string(),
+        temp_dir: temp_dir.clone(),
+        storage_dir,
+        db_path: PathBuf::from(":memory:"),
+        ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
+        gallery_dl_path: "definitely-missing-gallery-dl".to_string(),
+        ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
+        deno_path: "definitely-missing-deno".to_string(),
+        allowed_origins: Vec::new(),
+        public_base_url: None,
+        file_ttl_seconds: 3600,
+        cleanup_interval_seconds: 60,
+        max_storage_mb: 20480,
+    };
+    let store = SqliteStore::open_in_memory().expect("sqlite");
+    let state = AppState::new(config, store, storage.clone()).expect("state");
+    let app = smf_server::build_router(state);
+
+    let (status, json) = send_json(
+        &app,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({ "source_url": "https://www.tiktok.com/@u/video/resume1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Job = serde_json::from_value(json).expect("created");
+
+    let failed = poll_until_terminal(&app, created.id).await;
+    assert_eq!(failed.status, JobStatus::Failed);
+
+    let short_id: String = created.id.simple().to_string().chars().take(8).collect();
+    let job_dir = temp_dir.join(format!("job_{short_id}"));
+    assert!(job_dir.exists(), "expected resumable job dir to be preserved on transfer failure");
+
+    // Flip server healthy and retry!
+    fail_upper.store(false, Ordering::SeqCst);
+    in_retry.store(true, Ordering::SeqCst);
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/jobs/{}/retry", created.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let done = poll_until_terminal(&app, created.id).await;
+    server.abort();
+
+    assert_eq!(done.status, JobStatus::Completed);
+    assert_eq!(done.output_files.len(), 1);
+    assert_eq!(
+        storage.get_bytes(&done.output_files[0].storage_key),
+        Some((*payload).clone())
+    );
+    assert_eq!(
+        retry_low_hits.load(Ordering::SeqCst),
+        0,
+        "expected retry to resume past already-completed first 256 KiB"
+    );
+    assert!(
+        std::fs::read_dir(&temp_dir).expect("read temp").next().is_none(),
+        "expected temp_dir to be completely cleaned after completed retry"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
