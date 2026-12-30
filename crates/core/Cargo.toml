@@ -10,11 +10,16 @@ bytes = { workspace = true }
 cbc = { workspace = true }
 crc32fast = { workspace = true }
 futures-core = { workspace = true }
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
+http = { workspace = true }
 httpdate = { workspace = true }
 mime_guess = { workspace = true }
+quinn = { workspace = true }
 reqwest = { workspace = true }
 roxmltree = { workspace = true }
 rusqlite = { workspace = true }
+rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -22,6 +27,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+webpki-roots = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

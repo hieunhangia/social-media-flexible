@@ -449,6 +449,7 @@ impl SegmentedDownloader {
             };
 
             let status = resp.status();
+            self.transport.observe_alt_svc(host, resp.headers());
             // Handle 0-byte files or Range-intolerant origins with a single plain GET fallback.
             if status == StatusCode::RANGE_NOT_SATISFIABLE && send_range && start == 0 {
                 send_range = false;

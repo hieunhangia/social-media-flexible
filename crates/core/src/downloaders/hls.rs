@@ -455,6 +455,7 @@ async fn fetch_playlist_text(
     };
 
     let status = resp.status();
+    transport.observe_alt_svc(host, resp.headers());
     if matches!(
         status,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE

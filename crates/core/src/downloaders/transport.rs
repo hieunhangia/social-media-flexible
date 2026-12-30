@@ -7,6 +7,7 @@ use reqwest::header::{HeaderMap, RETRY_AFTER};
 use crate::core::cancel::CancelToken;
 use crate::core::error::AppError;
 use crate::downloaders::dns::{CachedMultiIpResolver, DEFAULT_DNS_CACHE_TTL};
+use crate::downloaders::http3::{AltSvcDirective, Http3Pool, parse_alt_svc_h3};
 
 pub const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
@@ -19,6 +20,8 @@ pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 const H2_DEMOTION_THRESHOLD: u32 = 2;
 const H2_DEMOTION_TTL: Duration = Duration::from_secs(600);
+const H3_FAILURE_THRESHOLD: u32 = 2;
+const H3_BLOCK_TTL: Duration = Duration::from_secs(600);
 const MAX_BACKOFF: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone)]
@@ -42,11 +45,16 @@ impl Default for TransportConfig {
 struct HostStats {
     h2_failures: u32,
     h2_demoted_until: Option<Instant>,
+    h3_port: Option<u16>,
+    h3_expires_at: Option<Instant>,
+    h3_failures: u32,
+    h3_blocked_until: Option<Instant>,
     needs_impersonate: bool,
 }
 
 struct TransportPoolInner {
     dns_resolver: Arc<CachedMultiIpResolver>,
+    http3: Option<Arc<Http3Pool>>,
     bulk_http1: reqwest::Client,
     h2_shards: Vec<reqwest::Client>,
     retry_http1: reqwest::Client,
@@ -102,9 +110,18 @@ impl TransportPool {
             h2_shards.push(client);
         }
 
+        let http3 = match Http3Pool::new(Arc::clone(&dns_resolver)) {
+            Ok(pool) => Some(Arc::new(pool)),
+            Err(err) => {
+                tracing::debug!(%err, "HTTP/3 UDP pool disabled; falling back to TCP/H2");
+                None
+            }
+        };
+
         Ok(Self {
             inner: Arc::new(TransportPoolInner {
                 dns_resolver,
+                http3,
                 bulk_http1,
                 h2_shards,
                 retry_http1,
@@ -115,6 +132,10 @@ impl TransportPool {
 
     pub fn dns_resolver(&self) -> &Arc<CachedMultiIpResolver> {
         &self.inner.dns_resolver
+    }
+
+    pub fn http3_pool(&self) -> Option<&Arc<Http3Pool>> {
+        self.inner.http3.as_ref()
     }
 
     pub fn bulk_client(&self) -> &reqwest::Client {
@@ -176,6 +197,76 @@ impl TransportPool {
         if let Some(stats) = guard.get_mut(&key) {
             stats.h2_failures = 0;
             stats.h2_demoted_until = None;
+        }
+    }
+
+    pub fn observe_alt_svc(&self, host: &str, headers: &HeaderMap) {
+        let Some(directive) = parse_alt_svc_h3(headers) else {
+            return;
+        };
+        let key = normalize_host(host);
+        let mut guard = self
+            .inner
+            .host_telemetry
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let stats = guard.entry(key).or_default();
+        match directive {
+            AltSvcDirective::Advertise { port, max_age } => {
+                stats.h3_port = Some(port);
+                stats.h3_expires_at = Some(Instant::now() + max_age);
+            }
+            AltSvcDirective::Clear => {
+                stats.h3_port = None;
+                stats.h3_expires_at = None;
+            }
+        }
+    }
+
+    pub fn h3_port_for(&self, host: &str) -> Option<u16> {
+        self.inner.http3.as_ref()?;
+        let key = normalize_host(host);
+        let guard = self
+            .inner
+            .host_telemetry
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let stats = guard.get(&key)?;
+        let now = Instant::now();
+        if stats.h3_blocked_until.is_some_and(|until| now < until) {
+            return None;
+        }
+        let port = stats.h3_port?;
+        stats
+            .h3_expires_at
+            .is_some_and(|exp| now < exp)
+            .then_some(port)
+    }
+
+    pub fn record_h3_failure(&self, host: &str) {
+        let key = normalize_host(host);
+        let mut guard = self
+            .inner
+            .host_telemetry
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let stats = guard.entry(key).or_default();
+        stats.h3_failures = stats.h3_failures.saturating_add(1);
+        if stats.h3_failures >= H3_FAILURE_THRESHOLD {
+            stats.h3_blocked_until = Some(Instant::now() + H3_BLOCK_TTL);
+        }
+    }
+
+    pub fn record_h3_success(&self, host: &str) {
+        let key = normalize_host(host);
+        let mut guard = self
+            .inner
+            .host_telemetry
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(stats) = guard.get_mut(&key) {
+            stats.h3_failures = 0;
+            stats.h3_blocked_until = None;
         }
     }
 

@@ -17,6 +17,7 @@ use crate::core::cancel::CancelToken;
 use crate::core::error::AppError;
 use crate::downloaders::aes128::{decrypt_aes128_cbc_in_place, iv_from_media_sequence};
 use crate::downloaders::disk::{CoalescedDiskWriter, DiskWriteHandle, WRITE_COALESCE_SIZE};
+use crate::downloaders::http3::H3FetchOutcome;
 use crate::downloaders::remux::{RemuxRequest, remux_lossless};
 use crate::downloaders::speed::SpeedEstimator;
 use crate::downloaders::transport::{TransportPool, parse_retry_after, sleep_retry_backoff};
@@ -1224,6 +1225,57 @@ async fn fetch_raw_segment(
             }
         }
 
+        if !use_retry_client
+            && spec.url.starts_with("https://")
+            && let (Some(h3_port), Some(h3)) = (transport.h3_port_for(host), transport.http3_pool())
+        {
+            match h3
+                .fetch_get(
+                    &spec.url,
+                    h3_port,
+                    &req_headers,
+                    shard_hint,
+                    spec.byte_range.map(|b| b.length),
+                    FETCH_READ_TIMEOUT,
+                    SEGMENT_BODY_MAX_DURATION,
+                    cancel,
+                    live_bytes,
+                )
+                .await?
+            {
+                H3FetchOutcome::Body { bytes, headers } => {
+                    transport.observe_alt_svc(host, &headers);
+                    transport.record_h3_success(host);
+                    return Ok(bytes);
+                }
+                H3FetchOutcome::RetryableStatus {
+                    status,
+                    retry_after,
+                } => {
+                    pending_retry_after = retry_after;
+                    last_err = format!("segment HTTP/3 {status}");
+                    tracing::warn!(host, attempt = attempt + 1, %status, "manifest segment retryable HTTP/3 status");
+                    continue;
+                }
+                H3FetchOutcome::FatalStatus { status } => {
+                    if spec.byte_range.is_some() && status != StatusCode::PARTIAL_CONTENT {
+                        return Err(AppError::Download(format!(
+                            "expected HTTP 206 for byte-range manifest segment, got {status}"
+                        )));
+                    }
+                    return Err(AppError::Download(format!(
+                        "manifest segment returned HTTP {status}"
+                    )));
+                }
+                H3FetchOutcome::FallbackToTcp(reason) => {
+                    if reason != "redirect" {
+                        transport.record_h3_failure(host);
+                    }
+                    tracing::debug!(host, %reason, "HTTP/3 fell back to TCP/H2");
+                }
+            }
+        }
+
         let client = if use_retry_client {
             transport.retry_client()
         } else {
@@ -1258,6 +1310,7 @@ async fn fetch_raw_segment(
 
         let status = resp.status();
         let version = resp.version();
+        transport.observe_alt_svc(host, resp.headers());
         if status == StatusCode::REQUEST_TIMEOUT
             || status == StatusCode::TOO_MANY_REQUESTS
             || status.is_server_error()

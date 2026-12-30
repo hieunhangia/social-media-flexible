@@ -5,6 +5,7 @@ pub mod disk;
 pub mod dns;
 pub mod hls;
 pub mod http;
+pub mod http3;
 pub mod manifest_runner;
 pub mod remux;
 pub mod speed;
@@ -33,6 +34,7 @@ pub use http::{
     DownloadConfig, DownloadProgress, DownloadRequest, DownloadResult, ProgressCallback,
     SegmentedDownloader,
 };
+pub use http3::{AltSvcDirective, Http3Pool, parse_alt_svc_h3};
 pub use manifest_runner::{
     Aes128KeySpec, ByteRangeSpec, ManifestRunnerConfig, PhaseCallback, SegmentSpec, TrackPlan,
 };
