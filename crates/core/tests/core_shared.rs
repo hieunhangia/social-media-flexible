@@ -35,8 +35,8 @@ fn build_job_input_from_url_detects_hls_direct_extraction_and_capture_payload() 
         }]
     });
     let encoded = URL_SAFE_NO_PAD.encode(raw_json.to_string().as_bytes());
-    let capture_url = format!("https://social-media-flexible.hieunhangia.dpdns.org/capture#payload={encoded}");
-    let decoded = build_job_input_from_url(&capture_url, None).expect("capture");
+    let capture_code = format!("smf1:{encoded}");
+    let decoded = build_job_input_from_url(&capture_code, None).expect("capture code");
     assert_eq!(decoded.title.as_deref(), Some("Video từ extension"));
     let items = decoded.direct_items.expect("capture items");
     assert_eq!(items.len(), 1);
@@ -44,6 +44,30 @@ fn build_job_input_from_url_detects_hls_direct_extraction_and_capture_payload() 
     assert_eq!(
         items[0].headers.get("Referer").map(String::as_str),
         Some("https://example.com/watch")
+    );
+
+    let legacy_capture_url =
+        format!("https://social-media-flexible.hieunhangia.dpdns.org/capture#payload={encoded}");
+    let legacy = build_job_input_from_url(&legacy_capture_url, None).expect("treated as normal url");
+    assert!(legacy.direct_items.is_none());
+    assert_eq!(legacy.source_url, legacy_capture_url);
+
+    let no_referer_json = serde_json::json!({
+        "source_url": "https://example.com/page",
+        "items": [{
+            "url": "https://cdn.example.com/video.mp4"
+        }]
+    });
+    let no_referer_code = format!(
+        "smf1:{}",
+        URL_SAFE_NO_PAD.encode(no_referer_json.to_string().as_bytes())
+    );
+    let no_referer_decoded =
+        build_job_input_from_url(&no_referer_code, None).expect("capture code without referer");
+    let nr_items = no_referer_decoded.direct_items.expect("items");
+    assert_eq!(
+        nr_items[0].headers.get("Referer").map(String::as_str),
+        Some("https://example.com/page")
     );
 }
 

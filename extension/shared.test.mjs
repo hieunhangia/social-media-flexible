@@ -12,10 +12,12 @@ import {
 } from "../web/capture-payload.js";
 import {
   CAPTURE_BASE_URL,
+  DESKTOP_CODE_PREFIX,
   MAX_REDIRECT_ITEMS,
   WEB_APP_ORIGIN,
   buildCapturePayload,
   buildCaptureRedirectUrl,
+  buildDesktopCaptureCode,
   computeRouteKey,
   decodeBase64Url,
   detectPlatform,
@@ -185,6 +187,38 @@ test("end-to-end interop: buildCaptureRedirectUrl -> decodeCaptureHash -> summar
   assert.equal(tamperedRes.payload.platform, "unknown");
   assert.equal(decodeCaptureHash("").ok, false);
   assert.equal(decodeCaptureHash("#payload=!!!").ok, false);
+});
+
+test("buildDesktopCaptureCode outputs smf1:<base64url> payload for binary app", () => {
+  const code = buildDesktopCaptureCode({
+    sourceUrl: "https://www.facebook.com/reel/999",
+    title: "Video tiếng Việt từ extension",
+    items: [
+      {
+        url: "https://cdn.example.com/live/master.m3u8",
+        media_kind: "video",
+        referer: "https://www.facebook.com/reel/999",
+        origin: "https://www.facebook.com",
+      },
+    ],
+  });
+
+  assert.equal(DESKTOP_CODE_PREFIX, "smf1:");
+  assert.ok(code.startsWith(DESKTOP_CODE_PREFIX));
+  const encoded = code.slice(DESKTOP_CODE_PREFIX.length);
+  assert.ok(/^[A-Za-z0-9\-_]+$/.test(encoded));
+
+  const parsed = JSON.parse(decodeBase64Url(encoded));
+  assert.equal(parsed.source_url, "https://www.facebook.com/reel/999");
+  assert.equal(parsed.title, "Video tiếng Việt từ extension");
+  assert.equal(parsed.platform, "facebook");
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.items[0].url, "https://cdn.example.com/live/master.m3u8");
+  assert.equal(parsed.items[0].delivery, "manifest_ffmpeg");
+  assert.equal(parsed.items[0].referer, "https://www.facebook.com/reel/999");
+  assert.equal(parsed.items[0].origin, "https://www.facebook.com");
+
+  assert.throws(() => buildDesktopCaptureCode({ sourceUrl: "javascript:alert(1)" }));
 });
 
 test("manifest.json satisfies MV3 IDM sniffer schema with zero legacy permissions", () => {

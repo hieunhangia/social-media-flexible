@@ -1,6 +1,7 @@
 export const WEB_APP_ORIGIN = "https://social-media-flexible.hieunhangia.dpdns.org";
 export const CAPTURE_ROUTE_PATH = "/capture";
 export const CAPTURE_BASE_URL = `${WEB_APP_ORIGIN}${CAPTURE_ROUTE_PATH}`;
+export const DESKTOP_CODE_PREFIX = "smf1:";
 export const MAX_REDIRECT_ITEMS = 50;
 
 const MAX_TITLE_CHARS = 300;
@@ -247,4 +248,48 @@ export function buildCaptureRedirectUrl({ sourceUrl, title = null, items = [] } 
   const payload = buildCapturePayload({ sourceUrl, title, items });
   const encoded = encodeBase64Url(JSON.stringify(payload));
   return `${CAPTURE_BASE_URL}#payload=${encoded}`;
+}
+
+export function buildDesktopCaptureCode({ sourceUrl, title = null, items = [] } = {}) {
+  const payload = buildCapturePayload({ sourceUrl, title, items });
+  const encoded = encodeBase64Url(JSON.stringify(payload));
+  return `${DESKTOP_CODE_PREFIX}${encoded}`;
+}
+
+export async function copyTextToClipboard(text) {
+  const value = String(text ?? "");
+  if (!value) {
+    return false;
+  }
+  if (globalThis.navigator?.clipboard?.writeText) {
+    try {
+      await globalThis.navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      // Fallback for non-secure contexts or blocked Permissions-Policy.
+    }
+  }
+  if (typeof document === "undefined" || !document.createElement || !document.execCommand) {
+    return false;
+  }
+  const textarea = document.createElement("textarea");
+  textarea.value = value;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.top = "-9999px";
+  textarea.style.left = "-9999px";
+  textarea.style.opacity = "0";
+  const parent = document.body || document.documentElement;
+  parent.appendChild(textarea);
+  textarea.select();
+  textarea.setSelectionRange(0, value.length);
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  } finally {
+    textarea.remove();
+  }
+  return ok;
 }

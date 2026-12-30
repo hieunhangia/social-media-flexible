@@ -2,14 +2,14 @@
 
 Công cụ tải video và ảnh tốc độ cao từ Facebook, Instagram, TikTok và các luồng HLS/DASH. Mã nguồn được tổ chức thành **Cargo workspace 3 crate dùng chung 100% engine tải lõi**:
 
-- **`crates/core` (`smf-core`)**: Toàn bộ engine dùng chung — HLS 12-luồng pipe trực tiếp vào `ffmpeg` (không `.segments.ts`, không pass 2 `+faststart`), bộ tải đa luồng 8 kết nối, trình trích xuất `yt-dlp` / `gallery-dl` / `deno`, giải mã `/capture#payload=...`, SQLite, và `LocalFileStorage` atomic `rename()`. Không chứa mã xác thực, HTTP server hay GUI.
+- **`crates/core` (`smf-core`)**: Toàn bộ engine dùng chung — HLS 12-luồng pipe trực tiếp vào `ffmpeg` (không `.segments.ts`, không pass 2 `+faststart`), bộ tải đa luồng 8 kết nối, trình trích xuất `yt-dlp` / `gallery-dl` / `deno`, giải mã mã `smf1:...` từ extension, SQLite, và `LocalFileStorage` atomic `rename()`. Không chứa mã xác thực, HTTP server hay GUI.
 - **`crates/server` (`smf-server`, bin `social-media-flexible`)**: Bản triển khai Docker Compose / VPS (1 container duy nhất), có xác thực `API_TOKEN`, CORS, link tải ký số HMAC hết hạn 1 giờ, Web UI nhúng sẵn (`web/`).
 - **`crates/desktop` (`smf-desktop`, bin `social-media-flexible`)**: Ứng dụng cửa sổ native siêu nhẹ cho **Linux (Wayland & X11)** và **Windows**, dựng bằng `iced 0.14` (`tiny-skia` software renderer, không cần GPU driver / WebView nặng). **Không có logic API key hay bảo mật** — mở file là dùng ngay, tải trực tiếp từ CDN về thư mục `Downloads/social-media-flexible` (0 độ trễ chặng VPS).
 
 ## Ứng dụng Desktop native (`social-media-flexible` — Wayland / X11 / Windows)
 
 - **Không cần API token, không cần cấu hình:** Tải thẳng vào `Downloads/social-media-flexible` (Linux tuân thủ `XDG_DOWNLOAD_DIR` / `user-dirs.dirs`, Windows dùng `%USERPROFILE%\Downloads\social-media-flexible`), file được giữ vĩnh viễn (không hết hạn) và tự động đổi tên `video (2).mp4` nếu trùng tên.
-- **Nhận mọi dạng link:** Dán URL Facebook / Instagram / TikTok / web (qua `yt-dlp`/`gallery-dl`), link `.m3u8`/`.mpd` (pipe thẳng vào `ffmpeg` đa luồng), link file trực tiếp `.mp4`/`.jpg`/... (8 kết nối), hoặc nguyên link `/capture#payload=...` từ extension.
+- **Nhận mọi dạng link & mã từ extension:** Dán URL Facebook / Instagram / TikTok / web (qua `yt-dlp`/`gallery-dl`), link `.m3u8`/`.mpd` (pipe thẳng vào `ffmpeg` đa luồng), link file trực tiếp `.mp4`/`.jpg`/... (8 kết nối), hoặc mã `smf1:...` sao chép từ nút **Copy mã để tải tại app trên máy** trên extension.
 - **Tự tìm công cụ sidecar:** Tự động tìm `ffmpeg`, `yt-dlp`, `gallery-dl`, `deno` theo thứ tự: đường dẫn tùy chỉnh trong Cài đặt → `./bin/` cạnh file chạy → cùng thư mục với file chạy → `PATH` hệ thống. Trên Windows không hiện cửa sổ console đen (`CREATE_NO_WINDOW`).
 
 ### Build binary Desktop

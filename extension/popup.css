@@ -11,6 +11,8 @@
   --primary-hover: #2563eb;
   --info: #38bdf8;
   --info-bg: rgba(56, 189, 248, 0.14);
+  --ok: #34d399;
+  --ok-bg: rgba(16, 185, 129, 0.14);
   --err: #ef4444;
   --err-bg: rgba(239, 68, 68, 0.14);
   --radius: 10px;
@@ -166,6 +168,12 @@ h2 {
   width: 100%;
 }
 
+.action-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .btn-sm {
   padding: 3px 8px;
   font-size: 11px;
@@ -194,12 +202,14 @@ h2 {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .section-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
 }
 
@@ -216,13 +226,13 @@ h2 {
 
 .media-item {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
   background: var(--surface-elevated);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  padding: 7px 8px;
+  padding: 8px;
 }
 
 .media-meta {
@@ -298,6 +308,12 @@ h2 {
   color: var(--info);
   background: var(--info-bg);
   border-color: rgba(56, 189, 248, 0.35);
+}
+
+.feedback.ok {
+  color: var(--ok);
+  background: var(--ok-bg);
+  border-color: rgba(16, 185, 129, 0.35);
 }
 
 .feedback.err {

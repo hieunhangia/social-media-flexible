@@ -1,6 +1,8 @@
 import { ext, getActiveTab } from "./browser-api.js";
 import {
   buildCaptureRedirectUrl,
+  buildDesktopCaptureCode,
+  copyTextToClipboard,
   detectPlatform,
   formatBytesCompact,
   isHttpUrl,
@@ -13,13 +15,37 @@ const els = {
   tabPlatform: document.getElementById("tab-platform"),
   tabUrl: document.getElementById("tab-url"),
   btnOpenPage: document.getElementById("btn-open-page"),
+  btnCopyPage: document.getElementById("btn-copy-page"),
   actionFeedback: document.getElementById("action-feedback"),
   mediaSection: document.getElementById("media-section"),
   mediaHeading: document.getElementById("media-heading"),
   btnOpenAllImages: document.getElementById("btn-open-all-images"),
+  btnCopyAllImages: document.getElementById("btn-copy-all-images"),
   btnClearMedia: document.getElementById("btn-clear-media"),
   mediaList: document.getElementById("media-list"),
 };
+
+const copyTimers = new WeakMap();
+
+function flashCopied(btn, copiedLabel = "Đã chép ✓") {
+  if (!btn) {
+    return;
+  }
+  if (!btn.dataset.smfOrigLabel) {
+    btn.dataset.smfOrigLabel = btn.textContent;
+  }
+  btn.textContent = copiedLabel;
+  const prev = copyTimers.get(btn);
+  if (prev) {
+    clearTimeout(prev);
+  }
+  const timer = setTimeout(() => {
+    btn.textContent = btn.dataset.smfOrigLabel || btn.textContent;
+    delete btn.dataset.smfOrigLabel;
+    copyTimers.delete(btn);
+  }, 1800);
+  copyTimers.set(btn, timer);
+}
 
 let activeTab = null;
 let tabItems = [];
@@ -97,6 +123,31 @@ async function openCapture(items = []) {
   }
 }
 
+async function copyCaptureCode(items = [], triggerBtn = null) {
+  if (!activeTab || !isHttpUrl(activeTab.url)) {
+    return;
+  }
+  let code;
+  try {
+    code = buildDesktopCaptureCode({
+      sourceUrl: activeTab.url,
+      title: activeTab.title || null,
+      items,
+    });
+  } catch (err) {
+    showFeedback(err?.message || "Không thể tạo mã cho app binary.", "err");
+    return;
+  }
+
+  const ok = await copyTextToClipboard(code);
+  if (ok) {
+    flashCopied(triggerBtn);
+    showFeedback("Đã sao chép mã — dán vào app trên máy để tải.", "ok");
+  } else {
+    showFeedback("Không thể sao chép vào clipboard.", "err");
+  }
+}
+
 function renderActiveTab(tab) {
   const url = typeof tab?.url === "string" ? tab.url : "";
   const isHttp = isHttpUrl(url);
@@ -122,16 +173,17 @@ function renderActiveTab(tab) {
 
   const canOpen = isHttp && !isOwn;
   els.btnOpenPage.disabled = !canOpen;
+  els.btnCopyPage.disabled = !canOpen;
   if (isOwn) {
     showFeedback("Bạn đang ở trang social-media-flexible.", "info");
   } else if (!isHttp && url) {
     showFeedback("Chỉ hỗ trợ các trang web http:// hoặc https://.", "info");
   } else if (youtubeDetected || isYoutubeUrl(url)) {
-    showFeedback("Phát hiện YouTube — mở trang tải để VPS trích xuất bằng yt-dlp.", "info");
-    els.btnOpenPage.textContent = "Tải video YouTube (yt-dlp) ↗";
+    showFeedback("Phát hiện YouTube — copy mã cho app trên máy hoặc tải trên web.", "info");
+    els.btnOpenPage.textContent = "Tải ngay trên web";
   } else {
     showFeedback("");
-    els.btnOpenPage.textContent = "Mở trang tải cho trang này ↗";
+    els.btnOpenPage.textContent = "Tải ngay trên web";
   }
 }
 
@@ -148,9 +200,11 @@ function renderMediaList() {
   const images = tabItems.filter((item) => item.media_kind === "image");
   if (images.length >= 2) {
     els.btnOpenAllImages.hidden = false;
-    els.btnOpenAllImages.textContent = `Tất cả ảnh (${images.length}) ↗`;
+    els.btnOpenAllImages.textContent = `Tất cả ảnh (${images.length})`;
+    els.btnCopyAllImages.hidden = false;
   } else {
     els.btnOpenAllImages.hidden = true;
+    els.btnCopyAllImages.hidden = true;
   }
 
   for (const item of tabItems.slice(0, 30)) {
@@ -183,15 +237,24 @@ function renderMediaList() {
 
     meta.append(top, sub);
 
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn btn-ghost btn-block";
+    copyBtn.textContent = "Copy mã để tải tại app trên máy";
+    copyBtn.title = "Sao chép mã đã encode để dán vào app trên máy";
+    copyBtn.addEventListener("click", () => {
+      void copyCaptureCode([item], copyBtn);
+    });
+
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "btn btn-primary btn-sm";
-    btn.textContent = "Tải ↗";
+    btn.className = "btn btn-primary btn-block";
+    btn.textContent = "Tải ngay trên web";
     btn.addEventListener("click", () => {
       void openCapture([item]);
     });
 
-    li.append(meta, btn);
+    li.append(meta, copyBtn, btn);
     els.mediaList.appendChild(li);
   }
 }
@@ -206,10 +269,21 @@ async function init() {
     void openCapture([]);
   });
 
+  els.btnCopyPage.addEventListener("click", () => {
+    void copyCaptureCode([], els.btnCopyPage);
+  });
+
   els.btnOpenAllImages.addEventListener("click", () => {
     const images = tabItems.filter((item) => item.media_kind === "image");
     if (images.length > 0) {
       void openCapture(images);
+    }
+  });
+
+  els.btnCopyAllImages.addEventListener("click", () => {
+    const images = tabItems.filter((item) => item.media_kind === "image");
+    if (images.length > 0) {
+      void copyCaptureCode(images, els.btnCopyAllImages);
     }
   });
 

@@ -75,6 +75,21 @@
     .smf-video-bar-btn.smf-yt:hover {
       background: rgba(220, 38, 38, 0.85);
     }
+    .smf-video-bar-copy {
+      border: none;
+      border-left: 1px solid rgba(148, 163, 184, 0.25);
+      background: transparent;
+      color: #e2e8f0;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 0 9px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .smf-video-bar-copy:hover {
+      background: rgba(16, 185, 129, 0.8);
+      color: #ffffff;
+    }
     .smf-video-bar-dismiss {
       border: none;
       border-left: 1px solid rgba(148, 163, 184, 0.25);
@@ -103,24 +118,24 @@
       flex-direction: column;
       gap: 4px;
     }
-    .smf-menu-item {
-      width: 100%;
+    .smf-menu-row {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 5px;
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 8px;
+      background: #1e293b;
+      padding: 7px 9px;
+    }
+    .smf-menu-info {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      border: 1px solid rgba(148, 163, 184, 0.16);
-      border-radius: 7px;
-      background: #1e293b;
-      color: #f1f5f9;
-      padding: 7px 9px;
+      min-width: 0;
       font-size: 12px;
-      cursor: pointer;
-      text-align: left;
-    }
-    .smf-menu-item:hover {
-      background: #2563eb;
-      border-color: #60a5fa;
+      color: #f1f5f9;
     }
     .smf-menu-left {
       min-width: 0;
@@ -180,6 +195,22 @@
     }
     .smf-pill:hover {
       background: rgba(37, 99, 235, 0.85);
+    }
+    .smf-pill-copy {
+      pointer-events: auto;
+      border: none;
+      border-left: 1px solid rgba(148, 163, 184, 0.28);
+      background: transparent;
+      color: #e2e8f0;
+      font-size: 11px;
+      font-weight: 650;
+      padding: 0 10px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .smf-pill-copy:hover {
+      background: rgba(16, 185, 129, 0.8);
+      color: #ffffff;
     }
     .smf-pill-toggle {
       pointer-events: auto;
@@ -253,6 +284,10 @@
     .smf-btn:hover {
       background: #334155;
     }
+    .smf-btn-block {
+      width: 100%;
+      text-align: center;
+    }
     .smf-btn-primary {
       background: #2563eb;
       border-color: #3b82f6;
@@ -270,10 +305,10 @@
     }
     .smf-item {
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 7px 9px;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 6px;
+      padding: 8px 9px;
       border-radius: 8px;
       background: #1e293b;
       border: 1px solid rgba(148, 163, 184, 0.16);
@@ -373,7 +408,9 @@
 
     const {
       buildCaptureRedirectUrl,
+      buildDesktopCaptureCode,
       computeRouteKey,
+      copyTextToClipboard,
       detectPlatform,
       formatBytesCompact,
       isHttpUrl,
@@ -400,6 +437,42 @@
     let hoveredImgEl = null;
     let hoverRafPending = false;
     let pendingPoint = null;
+
+    const copyTimers = new WeakMap();
+
+    function flashCopied(btn, copiedLabel = "Đã chép ✓") {
+      if (!btn) {
+        return;
+      }
+      if (!btn.dataset.smfOrigLabel) {
+        btn.dataset.smfOrigLabel = btn.textContent;
+      }
+      btn.textContent = copiedLabel;
+      const prev = copyTimers.get(btn);
+      if (prev) {
+        clearTimeout(prev);
+      }
+      const timer = window.setTimeout(() => {
+        btn.textContent = btn.dataset.smfOrigLabel || btn.textContent;
+        delete btn.dataset.smfOrigLabel;
+        copyTimers.delete(btn);
+      }, 1800);
+      copyTimers.set(btn, timer);
+    }
+
+    async function copyCaptureCode(
+      { sourceUrl = location.href, title = document.title, items = [] } = {},
+      triggerBtn = null,
+    ) {
+      let code;
+      try {
+        code = buildDesktopCaptureCode({ sourceUrl, title, items });
+      } catch {
+        return;
+      }
+      const ok = await copyTextToClipboard(code);
+      flashCopied(triggerBtn, ok ? "Đã chép ✓" : "Lỗi chép");
+    }
 
     async function openCapture({ sourceUrl = location.href, title = document.title, items = [] } = {}) {
       let redirectUrl;
@@ -454,13 +527,19 @@
     videoBarBtn.type = "button";
     videoBarBtn.className = "smf-video-bar-btn";
 
+    const videoBarCopyBtn = document.createElement("button");
+    videoBarCopyBtn.type = "button";
+    videoBarCopyBtn.className = "smf-video-bar-copy hidden";
+    videoBarCopyBtn.textContent = "Copy mã để tải tại app trên máy";
+    videoBarCopyBtn.title = "Sao chép mã đã encode để dán vào app trên máy";
+
     const videoBarDismiss = document.createElement("button");
     videoBarDismiss.type = "button";
     videoBarDismiss.className = "smf-video-bar-dismiss";
     videoBarDismiss.textContent = "×";
     videoBarDismiss.setAttribute("aria-label", "Ẩn thanh tải video");
 
-    videoBar.append(videoBarBtn, videoBarDismiss);
+    videoBar.append(videoBarBtn, videoBarCopyBtn, videoBarDismiss);
 
     const videoMenu = document.createElement("div");
     videoMenu.className = "smf-video-menu hidden";
@@ -493,17 +572,29 @@
     openAllImagesBtn.type = "button";
     openAllImagesBtn.className = "smf-btn smf-btn-primary hidden";
 
+    const copyAllImagesBtn = document.createElement("button");
+    copyAllImagesBtn.type = "button";
+    copyAllImagesBtn.className = "smf-btn hidden";
+    copyAllImagesBtn.textContent = "Copy mã tất cả ảnh";
+    copyAllImagesBtn.title = "Sao chép mã tất cả ảnh để dán vào app trên máy";
+
+    const copyPageBtn = document.createElement("button");
+    copyPageBtn.type = "button";
+    copyPageBtn.className = "smf-btn smf-btn-block";
+    copyPageBtn.textContent = "Copy mã để tải tại app trên máy";
+    copyPageBtn.title = "Sao chép mã đã encode để dán vào app trên máy";
+
     const openPageBtn = document.createElement("button");
     openPageBtn.type = "button";
-    openPageBtn.className = "smf-btn";
-    openPageBtn.textContent = "Mở link trang ↗";
+    openPageBtn.className = "smf-btn smf-btn-primary smf-btn-block";
+    openPageBtn.textContent = "Tải ngay trên web";
 
     const clearBtn = document.createElement("button");
     clearBtn.type = "button";
     clearBtn.className = "smf-btn";
     clearBtn.textContent = "Xóa DS";
 
-    actionsBar.append(openAllImagesBtn, openPageBtn, clearBtn);
+    actionsBar.append(copyPageBtn, openPageBtn, openAllImagesBtn, copyAllImagesBtn, clearBtn);
 
     const listEl = document.createElement("div");
     listEl.className = "smf-list";
@@ -517,13 +608,19 @@
     pillBtn.type = "button";
     pillBtn.className = "smf-pill";
 
+    const pillCopyBtn = document.createElement("button");
+    pillCopyBtn.type = "button";
+    pillCopyBtn.className = "smf-pill-copy hidden";
+    pillCopyBtn.textContent = "Copy mã để tải tại app trên máy";
+    pillCopyBtn.title = "Sao chép mã đã encode để dán vào app trên máy";
+
     const pillToggleBtn = document.createElement("button");
     pillToggleBtn.type = "button";
     pillToggleBtn.className = "smf-pill-toggle";
     pillToggleBtn.textContent = "▾";
     pillToggleBtn.setAttribute("aria-label", "Mở danh sách media");
 
-    pillGroup.append(pillBtn, pillToggleBtn);
+    pillGroup.append(pillBtn, pillCopyBtn, pillToggleBtn);
     cornerWrap.append(drawer, pillGroup);
 
     shadow.append(videoBarWrap, cornerWrap);
@@ -637,7 +734,8 @@
       videoBarBtn.classList.toggle("smf-yt", isYt && streams.length === 0);
 
       if (isYt && streams.length === 0) {
-        videoBarBtn.textContent = "⬇ Tải video YouTube (yt-dlp) ↗";
+        videoBarBtn.textContent = "Tải ngay trên web";
+        videoBarCopyBtn.classList.remove("hidden");
         videoMenu.classList.add("hidden");
         videoMenuOpen = false;
         return;
@@ -648,20 +746,23 @@
         const sizeText = formatBytesCompact(only.size_bytes);
         const badge = badgeInfoForCandidate(only).text;
         const meta = sizeText ? `${badge} · ${sizeText}` : badge;
-        videoBarBtn.textContent = `⬇ Tải video này · ${meta} ↗`;
+        videoBarBtn.textContent = `Tải ngay trên web · ${meta}`;
+        videoBarCopyBtn.classList.remove("hidden");
         videoMenu.classList.add("hidden");
         videoMenuOpen = false;
         return;
       }
 
       if (streams.length === 0 && hasDirectVideoSrc) {
-        videoBarBtn.textContent = "⬇ Tải video này ↗";
+        videoBarBtn.textContent = "Tải ngay trên web";
+        videoBarCopyBtn.classList.remove("hidden");
         videoMenu.classList.add("hidden");
         videoMenuOpen = false;
         return;
       }
 
       videoBarBtn.textContent = `⬇ Tải video này (${streams.length}) ▾`;
+      videoBarCopyBtn.classList.add("hidden");
       videoMenu.classList.toggle("hidden", !videoMenuOpen);
       if (!videoMenuOpen) {
         return;
@@ -669,9 +770,11 @@
 
       videoMenu.replaceChildren();
       for (const item of streams.slice(0, MAX_VISIBLE_ITEMS)) {
-        const rowBtn = document.createElement("button");
-        rowBtn.type = "button";
-        rowBtn.className = "smf-menu-item";
+        const menuRow = document.createElement("div");
+        menuRow.className = "smf-menu-row";
+
+        const infoRow = document.createElement("div");
+        infoRow.className = "smf-menu-info";
 
         const left = document.createElement("span");
         left.className = "smf-menu-left";
@@ -687,9 +790,24 @@
         const right = document.createElement("span");
         right.className = "smf-menu-right";
         const sizeText = formatBytesCompact(item.size_bytes);
-        right.textContent = sizeText ? `${sizeText} ↗` : "↗";
+        right.textContent = sizeText || "";
+        infoRow.append(left, right);
 
-        rowBtn.append(left, right);
+        const rowCopyBtn = document.createElement("button");
+        rowCopyBtn.type = "button";
+        rowCopyBtn.className = "smf-btn smf-btn-block";
+        rowCopyBtn.textContent = "Copy mã để tải tại app trên máy";
+        rowCopyBtn.title = "Sao chép mã đã encode để dán vào app trên máy";
+        rowCopyBtn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void copyCaptureCode({ items: [item] }, rowCopyBtn);
+        });
+
+        const rowBtn = document.createElement("button");
+        rowBtn.type = "button";
+        rowBtn.className = "smf-btn smf-btn-primary smf-btn-block";
+        rowBtn.textContent = "Tải ngay trên web";
         rowBtn.addEventListener("click", (e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -697,13 +815,33 @@
           renderVideoBar();
           void openCapture({ items: [item] });
         });
-        videoMenu.appendChild(rowBtn);
+
+        menuRow.append(infoRow, rowCopyBtn, rowBtn);
+        videoMenu.appendChild(menuRow);
       }
+
+      const fallbackRow = document.createElement("div");
+      fallbackRow.className = "smf-menu-row";
+
+      const fallbackInfo = document.createElement("div");
+      fallbackInfo.className = "smf-menu-info";
+      fallbackInfo.textContent = "Trang hiện tại (yt-dlp / gallery-dl)";
+
+      const fallbackCopyBtn = document.createElement("button");
+      fallbackCopyBtn.type = "button";
+      fallbackCopyBtn.className = "smf-btn smf-btn-block";
+      fallbackCopyBtn.textContent = "Copy mã để tải tại app trên máy";
+      fallbackCopyBtn.title = "Sao chép mã đã encode để dán vào app trên máy";
+      fallbackCopyBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void copyCaptureCode({ items: [] }, fallbackCopyBtn);
+      });
 
       const fallbackBtn = document.createElement("button");
       fallbackBtn.type = "button";
-      fallbackBtn.className = "smf-menu-item";
-      fallbackBtn.textContent = "Mở link trang (yt-dlp / gallery-dl) ↗";
+      fallbackBtn.className = "smf-btn smf-btn-primary smf-btn-block";
+      fallbackBtn.textContent = "Tải ngay trên web";
       fallbackBtn.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -711,7 +849,9 @@
         renderVideoBar();
         void openCapture({ items: [] });
       });
-      videoMenu.appendChild(fallbackBtn);
+
+      fallbackRow.append(fallbackInfo, fallbackCopyBtn, fallbackBtn);
+      videoMenu.appendChild(fallbackRow);
     }
 
     function renderCornerUi() {
@@ -724,7 +864,8 @@
       }
 
       if (captured.length === 0 && youtubeDetected) {
-        pillBtn.textContent = "Tải YouTube ↗";
+        pillBtn.textContent = "Tải ngay trên web";
+        pillCopyBtn.classList.remove("hidden");
         pillToggleBtn.classList.add("hidden");
         drawerOpen = false;
         drawer.classList.add("hidden");
@@ -734,10 +875,12 @@
       if (captured.length === 1) {
         const only = captured[0];
         const sizeText = formatBytesCompact(only.size_bytes);
-        pillBtn.textContent = sizeText ? `Mở trang tải · ${sizeText} ↗` : "Mở trang tải ↗";
+        pillBtn.textContent = sizeText ? `Tải ngay trên web · ${sizeText}` : "Tải ngay trên web";
+        pillCopyBtn.classList.remove("hidden");
         pillToggleBtn.classList.remove("hidden");
       } else {
         pillBtn.textContent = `Bắt được ${captured.length} media`;
+        pillCopyBtn.classList.add("hidden");
         pillToggleBtn.classList.add("hidden");
       }
 
@@ -746,9 +889,11 @@
       const imageCandidates = captured.filter((c) => c.media_kind === "image");
       if (imageCandidates.length >= 2) {
         openAllImagesBtn.classList.remove("hidden");
-        openAllImagesBtn.textContent = `Mở tất cả ảnh (${imageCandidates.length}) ↗`;
+        openAllImagesBtn.textContent = `Tất cả ảnh (${imageCandidates.length})`;
+        copyAllImagesBtn.classList.remove("hidden");
       } else {
         openAllImagesBtn.classList.add("hidden");
+        copyAllImagesBtn.classList.add("hidden");
       }
 
       if (!drawerOpen) {
@@ -788,15 +933,24 @@
 
         meta.append(top, sub);
 
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "smf-btn smf-btn-block";
+        copyBtn.textContent = "Copy mã để tải tại app trên máy";
+        copyBtn.title = "Sao chép mã đã encode để dán vào app trên máy";
+        copyBtn.addEventListener("click", () => {
+          void copyCaptureCode({ items: [candidate] }, copyBtn);
+        });
+
         const dlBtn = document.createElement("button");
         dlBtn.type = "button";
-        dlBtn.className = "smf-btn smf-btn-primary";
-        dlBtn.textContent = "Mở trang tải ↗";
+        dlBtn.className = "smf-btn smf-btn-primary smf-btn-block";
+        dlBtn.textContent = "Tải ngay trên web";
         dlBtn.addEventListener("click", () => {
           void openCapture({ items: [candidate] });
         });
 
-        row.append(meta, dlBtn);
+        row.append(meta, copyBtn, dlBtn);
         listEl.appendChild(row);
       }
     }
@@ -838,6 +992,42 @@
       renderVideoBar();
     });
 
+    videoBarCopyBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const streams = getStreamableItems();
+      const isYt = youtubeDetected || isYoutubeUrl(location.href);
+      if (isYt && streams.length === 0) {
+        void copyCaptureCode({ items: [] }, videoBarCopyBtn);
+        return;
+      }
+      if (streams.length === 1) {
+        void copyCaptureCode({ items: [streams[0]] }, videoBarCopyBtn);
+        return;
+      }
+      if (streams.length === 0 && activeVideoEl) {
+        const vSrc = activeVideoEl.currentSrc || activeVideoEl.src || "";
+        if (isHttpUrl(vSrc)) {
+          void copyCaptureCode(
+            {
+              items: [
+                {
+                  url: vSrc,
+                  media_kind: "video",
+                  delivery: /\.m3u8(\?|$)/i.test(vSrc) || /\.mpd(\?|$)/i.test(vSrc)
+                    ? "manifest_ffmpeg"
+                    : "direct_http",
+                  label: "Video",
+                  referer: location.href,
+                },
+              ],
+            },
+            videoBarCopyBtn,
+          );
+        }
+      }
+    });
+
     videoBarDismiss.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -859,6 +1049,18 @@
       renderCornerUi();
     });
 
+    pillCopyBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (captured.length === 0 && youtubeDetected) {
+        void copyCaptureCode({ items: [] }, pillCopyBtn);
+        return;
+      }
+      if (captured.length === 1) {
+        void copyCaptureCode({ items: [captured[0]] }, pillCopyBtn);
+      }
+    });
+
     pillToggleBtn.addEventListener("click", () => {
       drawerOpen = !drawerOpen;
       renderCornerUi();
@@ -876,8 +1078,19 @@
       }
     });
 
+    copyAllImagesBtn.addEventListener("click", () => {
+      const imageCandidates = captured.filter((c) => c.media_kind === "image");
+      if (imageCandidates.length > 0) {
+        void copyCaptureCode({ items: imageCandidates }, copyAllImagesBtn);
+      }
+    });
+
     openPageBtn.addEventListener("click", () => {
       void openCapture({ items: [] });
+    });
+
+    copyPageBtn.addEventListener("click", () => {
+      void copyCaptureCode({ items: [] }, copyPageBtn);
     });
 
     clearBtn.addEventListener("click", () => {

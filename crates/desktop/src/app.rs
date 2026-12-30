@@ -314,7 +314,7 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             if url.is_empty() {
                 state.notice = Some(Notice {
                     kind: NoticeKind::Error,
-                    text: "Vui lòng nhập URL video, luồng .m3u8/.mpd hoặc link /capture#payload=..."
+                    text: "Vui lòng nhập URL video, luồng .m3u8/.mpd hoặc mã từ extension (smf1:...)"
                         .to_owned(),
                 });
                 return Task::none();
@@ -332,7 +332,7 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                 Err(err) => {
                     state.notice = Some(Notice {
                         kind: NoticeKind::Error,
-                        text: format!("URL không hợp lệ: {err}"),
+                        text: format!("Nội dung không hợp lệ: {err}"),
                     });
                     return Task::none();
                 }
@@ -887,7 +887,7 @@ fn view_download_card(state: &DesktopApp) -> Element<'_, Message> {
 
     let url_row = row![
         text_input(
-            "Dán URL video, luồng .m3u8/.mpd, hoặc link /capture#payload=...",
+            "Dán URL video, luồng .m3u8/.mpd, hoặc mã từ extension (smf1:...)...",
             &state.url_input
         )
         .on_input(Message::UrlChanged)

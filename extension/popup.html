@@ -20,9 +20,20 @@
           <span id="tab-platform" class="pill pill-unknown">web</span>
           <span id="tab-url" class="tab-url" title="">—</span>
         </div>
-        <button id="btn-open-page" type="button" class="btn btn-primary btn-block" disabled>
-          Mở trang tải cho trang này ↗
-        </button>
+        <div class="action-stack">
+          <button
+            id="btn-copy-page"
+            type="button"
+            class="btn btn-ghost btn-block"
+            title="Sao chép mã đã encode để dán vào app trên máy"
+            disabled
+          >
+            Copy mã để tải tại app trên máy
+          </button>
+          <button id="btn-open-page" type="button" class="btn btn-primary btn-block" disabled>
+            Tải ngay trên web
+          </button>
+        </div>
         <div id="action-feedback" class="feedback" hidden></div>
       </section>
 
@@ -31,7 +42,16 @@
           <h2 id="media-heading">Media đã bắt (0)</h2>
           <div class="section-actions">
             <button id="btn-open-all-images" type="button" class="btn btn-primary btn-sm" hidden>
-              Tất cả ảnh ↗
+              Tất cả ảnh
+            </button>
+            <button
+              id="btn-copy-all-images"
+              type="button"
+              class="btn btn-ghost btn-sm"
+              title="Sao chép mã tất cả ảnh để tải tại app trên máy"
+              hidden
+            >
+              Copy mã tất cả ảnh
             </button>
             <button id="btn-clear-media" type="button" class="btn btn-ghost btn-sm">Xóa</button>
           </div>

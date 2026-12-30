@@ -42,20 +42,25 @@ struct RawCaptureItem {
     origin: Option<String>,
 }
 
+pub const CAPTURE_CODE_PREFIX: &str = "smf1:";
+
+pub fn is_capture_code(raw_input: &str) -> bool {
+    raw_input.trim().starts_with(CAPTURE_CODE_PREFIX)
+}
+
 pub fn decode_capture_payload(raw_input: &str) -> Result<CreateJobInput, AppError> {
     let trimmed = raw_input.trim();
-    let encoded = if let Some((_, frag)) = trimmed.split_once("#payload=") {
-        frag.split('&').next().unwrap_or(frag).trim()
-    } else if let Some(rest) = trimmed.strip_prefix("payload=") {
-        rest.split('&').next().unwrap_or(rest).trim()
-    } else {
-        return Err(AppError::BadRequest(
-            "missing #payload= segment in capture link".to_owned(),
-        ));
-    };
+    let encoded = trimmed
+        .strip_prefix(CAPTURE_CODE_PREFIX)
+        .ok_or_else(|| {
+            AppError::BadRequest(format!(
+                "invalid capture code: missing {CAPTURE_CODE_PREFIX} prefix"
+            ))
+        })?
+        .trim();
 
     if encoded.is_empty() {
-        return Err(AppError::BadRequest("capture payload is empty".to_owned()));
+        return Err(AppError::BadRequest("capture code payload is empty".to_owned()));
     }
 
     let padded = encoded.trim_end_matches('=');
@@ -91,9 +96,12 @@ pub fn decode_capture_payload(raw_input: &str) -> Result<CreateJobInput, AppErro
         let delivery = item.delivery.unwrap_or(inferred_delivery);
         let media_kind = item.media_kind.unwrap_or(MediaKind::Video);
         let mut headers = HashMap::new();
-        if let Some(referer) = item.referer.map(|v| v.trim().to_owned()).filter(|v| is_http_url(v)) {
-            headers.insert("Referer".to_owned(), referer);
-        }
+        let referer = item
+            .referer
+            .map(|v| v.trim().to_owned())
+            .filter(|v| is_http_url(v))
+            .unwrap_or_else(|| source_url.clone());
+        headers.insert("Referer".to_owned(), referer);
         if let Some(origin) = item.origin.map(|v| v.trim().to_owned()).filter(|v| is_http_url(v)) {
             headers.insert("Origin".to_owned(), origin);
         }
@@ -139,7 +147,7 @@ pub fn build_job_input_from_url(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    if trimmed.contains("#payload=") || trimmed.starts_with("payload=") {
+    if is_capture_code(trimmed) {
         let mut decoded = decode_capture_payload(trimmed)?;
         if cleaned_title.is_some() {
             decoded.title = cleaned_title;

@@ -1,3 +1,4 @@
+use smf_core::capture::is_capture_code;
 use smf_core::core::models::JobStatus;
 use smf_core::core::models::Platform;
 use smf_core::core::models::detect_platform;
@@ -57,8 +58,8 @@ pub fn detect_input_badge(raw_input: &str) -> &'static str {
     if trimmed.is_empty() {
         return "Sẵn sàng";
     }
-    if trimmed.contains("#payload=") || trimmed.starts_with("payload=") {
-        return "Capture payload";
+    if is_capture_code(trimmed) {
+        return "Mã từ extension";
     }
     let clean = strip_query_and_fragment(trimmed).to_ascii_lowercase();
     if let Some(ext) = clean
@@ -112,8 +113,12 @@ mod tests {
             "Direct"
         );
         assert_eq!(
+            detect_input_badge("smf1:eyJzb3VyY2VfdXJsIjoiaHR0cHM6Ly9leGFtcGxlLmNvbSJ9"),
+            "Mã từ extension"
+        );
+        assert_eq!(
             detect_input_badge("https://example.com/capture#payload=abc"),
-            "Capture payload"
+            "Web / yt-dlp"
         );
         assert_eq!(
             detect_input_badge("https://www.tiktok.com/@u/video/1"),
