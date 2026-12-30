@@ -524,7 +524,7 @@ test("isCapturableImgCandidate enforces URL and dimension rules", () => {
   );
 });
 
-test("page-hook.js buffers payloads until fsdl-content-ready, caps oldest, and flushes in order", async () => {
+test("page-hook.js buffers payloads until smf-content-ready, caps oldest, and flushes in order", async () => {
   const hookCode = readFileSync(new URL("./page-hook.js", import.meta.url), "utf8");
   const messageListeners = [];
   const posted = [];
@@ -592,17 +592,17 @@ test("page-hook.js buffers payloads until fsdl-content-ready, caps oldest, and f
 
   // Ignore message from wrong source.
   for (const fn of messageListeners) {
-    fn({ source: {}, data: { source: "fsdl-content-ready" } });
+    fn({ source: {}, data: { source: "smf-content-ready" } });
   }
   assert.equal(posted.length, 0);
 
   // Send valid ready signal from window -> flush buffered 30 in order + late script.
   for (const fn of messageListeners) {
-    fn({ source: mockWindow, data: { source: "fsdl-content-ready" } });
+    fn({ source: mockWindow, data: { source: "smf-content-ready" } });
   }
   assert.equal(posted.length, 31);
   assert.equal(posted[0].origin, "https://www.facebook.com");
-  assert.equal(posted[0].data.source, "fsdl-page-hook");
+  assert.equal(posted[0].data.source, "smf-page-hook");
   assert.ok(posted[0].data.text.includes("fetch_2.mp4"));
   assert.ok(posted[29].data.text.includes("fetch_31.mp4"));
   assert.ok(posted[30].data.text.includes("late_script.mp4"));

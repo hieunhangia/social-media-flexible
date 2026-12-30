@@ -1,11 +1,11 @@
 (() => {
-  if (window.__FSDL_HOOK_INSTALLED__) {
+  if (window.__SMF_HOOK_INSTALLED__) {
     return;
   }
-  window.__FSDL_HOOK_INSTALLED__ = true;
+  window.__SMF_HOOK_INSTALLED__ = true;
 
-  const MSG_SOURCE = "fsdl-page-hook";
-  const READY_SOURCE = "fsdl-content-ready";
+  const MSG_SOURCE = "smf-page-hook";
+  const READY_SOURCE = "smf-content-ready";
   const MAX_TEXT_LEN = 1500000;
   const MAX_BUFFERED = 30;
 
@@ -131,7 +131,7 @@
 
   if (typeof window.fetch === "function") {
     const origFetch = window.fetch;
-    window.fetch = function fsdlWrappedFetch(input) {
+    window.fetch = function smfWrappedFetch(input) {
       let reqUrl = "";
       try {
         reqUrl = getRequestUrl(input);
@@ -179,7 +179,7 @@
     const origSend = xhrProto.send;
 
     if (typeof origOpen === "function" && typeof origSend === "function") {
-      xhrProto.open = function fsdlWrappedOpen(_method, url) {
+      xhrProto.open = function smfWrappedOpen(_method, url) {
         try {
           xhrUrls.set(this, typeof url === "string" ? url : String(url || ""));
         } catch {
@@ -188,11 +188,11 @@
         return origOpen.apply(this, arguments);
       };
 
-      xhrProto.send = function fsdlWrappedSend() {
+      xhrProto.send = function smfWrappedSend() {
         try {
           if (!xhrBound.has(this)) {
             xhrBound.add(this);
-            this.addEventListener("load", function onFsdlXhrLoad() {
+            this.addEventListener("load", function onSmfXhrLoad() {
               try {
                 const reqUrl = xhrUrls.get(this) || "";
                 if (!looksInterestingUrl(reqUrl)) {

@@ -56,14 +56,14 @@ RUN /app/bin/yt-dlp --version \
     && ffmpeg -version \
     && deno --version
 
-COPY --from=builder /build/target/release/flexible-social-dl /app/flexible-social-dl
-RUN chmod 755 /app/flexible-social-dl \
+COPY --from=builder /build/target/release/social-media-flexible /app/social-media-flexible
+RUN chmod 755 /app/social-media-flexible \
     && chown -R appuser:appuser /app/bin /app/venv /data
 
 ENV HOST=0.0.0.0 \
     PORT=8787 \
     DOWNLOAD_DIR=/data/downloads \
-    DB_PATH=/data/flexible_social_dl.db \
+    DB_PATH=/data/social_media_flexible.db \
     YTDLP_PATH=/app/bin/yt-dlp \
     GALLERY_DL_PATH=/app/bin/gallery-dl \
     FFMPEG_PATH=ffmpeg \
@@ -82,4 +82,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -fsS http://127.0.0.1:${PORT}/api/health || exit 1
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["/app/flexible-social-dl"]
+CMD ["/app/social-media-flexible"]

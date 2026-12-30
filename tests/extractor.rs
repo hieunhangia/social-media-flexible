@@ -1,26 +1,26 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use flexible_social_dl::core::cancel::cancel_pair;
-use flexible_social_dl::core::error::AppError;
-use flexible_social_dl::core::models::DirectMediaItem;
-use flexible_social_dl::core::models::JobLane;
-use flexible_social_dl::core::models::MediaKind;
-use flexible_social_dl::core::models::Platform;
-use flexible_social_dl::extractors::CookieItem;
-use flexible_social_dl::extractors::EphemeralCookieFile;
-use flexible_social_dl::extractors::TrackDelivery;
-use flexible_social_dl::extractors::build_cookie_header_for_url;
-use flexible_social_dl::extractors::cookies::format_netscape_cookies;
-use flexible_social_dl::extractors::extract_direct;
-use flexible_social_dl::extractors::extract_with_ytdlp;
-use flexible_social_dl::extractors::gallery_dl::build_gallery_dl_args;
-use flexible_social_dl::extractors::parse_gallery_dl_json;
-use flexible_social_dl::extractors::parse_ytdlp_json;
-use flexible_social_dl::extractors::sanitize_filename;
-use flexible_social_dl::extractors::types::choose_remux_container;
-use flexible_social_dl::extractors::types::infer_extension_from_url;
-use flexible_social_dl::extractors::ytdlp::build_ytdlp_args;
+use social_media_flexible::core::cancel::cancel_pair;
+use social_media_flexible::core::error::AppError;
+use social_media_flexible::core::models::DirectMediaItem;
+use social_media_flexible::core::models::JobLane;
+use social_media_flexible::core::models::MediaKind;
+use social_media_flexible::core::models::Platform;
+use social_media_flexible::extractors::CookieItem;
+use social_media_flexible::extractors::EphemeralCookieFile;
+use social_media_flexible::extractors::TrackDelivery;
+use social_media_flexible::extractors::build_cookie_header_for_url;
+use social_media_flexible::extractors::cookies::format_netscape_cookies;
+use social_media_flexible::extractors::extract_direct;
+use social_media_flexible::extractors::extract_with_ytdlp;
+use social_media_flexible::extractors::gallery_dl::build_gallery_dl_args;
+use social_media_flexible::extractors::parse_gallery_dl_json;
+use social_media_flexible::extractors::parse_ytdlp_json;
+use social_media_flexible::extractors::sanitize_filename;
+use social_media_flexible::extractors::types::choose_remux_container;
+use social_media_flexible::extractors::types::infer_extension_from_url;
+use social_media_flexible::extractors::ytdlp::build_ytdlp_args;
 
 #[test]
 fn sanitize_filename_handles_reserved_forbidden_dots_and_utf8() {
@@ -674,7 +674,7 @@ fn parse_gallery_dl_json_single_and_album_and_args() {
 async fn extract_with_ytdlp_retries_impersonate_and_tiktok_cookieless() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("fsdl-ytdlp-retry-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("smf-ytdlp-retry-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let log_file = dir.join("calls.log");
     let script_path = dir.join("mock-yt-dlp.sh");

@@ -1,4 +1,4 @@
-const TOKEN_STORAGE_KEY = "fsdl_api_token";
+const TOKEN_STORAGE_KEY = "smf_api_token";
 
 export class ApiError extends Error {
   constructor(status, code, message) {

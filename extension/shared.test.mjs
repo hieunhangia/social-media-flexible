@@ -213,7 +213,7 @@ test("manifest.json satisfies cross-browser MV3 schema", () => {
   assert.equal(manifest.background?.service_worker, "background.js");
   assert.deepEqual(manifest.background?.scripts, ["background.js"]);
   assert.equal(manifest.background?.type, "module");
-  assert.equal(manifest.browser_specific_settings?.gecko?.id, "flexible-social-dl@local.dev");
+  assert.equal(manifest.browser_specific_settings?.gecko?.id, "social-media-flexible@local.dev");
   assert.equal(manifest.browser_specific_settings?.gecko?.strict_min_version, "128.0");
 
   for (const perm of ["activeTab", "cookies", "storage", "contextMenus", "downloads"]) {

@@ -7,15 +7,15 @@ use axum::http::StatusCode;
 use axum::http::header;
 use axum::response::IntoResponse;
 use axum::routing::get;
-use flexible_social_dl::api::state::AppState;
-use flexible_social_dl::config::AppConfig;
-use flexible_social_dl::core::error::AppError;
-use flexible_social_dl::core::manager::CreateJobInput;
-use flexible_social_dl::core::manager::JobEvent;
-use flexible_social_dl::core::manager::cleanup_temp_artifacts;
-use flexible_social_dl::core::models::DirectMediaItem;
-use flexible_social_dl::core::models::JobStatus;
-use flexible_social_dl::storage::SqliteStore;
+use social_media_flexible::api::state::AppState;
+use social_media_flexible::config::AppConfig;
+use social_media_flexible::core::error::AppError;
+use social_media_flexible::core::manager::CreateJobInput;
+use social_media_flexible::core::manager::JobEvent;
+use social_media_flexible::core::manager::cleanup_temp_artifacts;
+use social_media_flexible::core::models::DirectMediaItem;
+use social_media_flexible::core::models::JobStatus;
+use social_media_flexible::storage::SqliteStore;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -179,7 +179,7 @@ fn app_config_from_lookup_enforces_strong_api_token_and_vps_defaults() {
     assert_eq!(cfg.port, 8787);
     assert_eq!(cfg.api_token, "super-strong-secret-token-2026");
     assert_eq!(cfg.download_dir, PathBuf::from("/data/downloads"));
-    assert_eq!(cfg.db_path, PathBuf::from("/data/flexible_social_dl.db"));
+    assert_eq!(cfg.db_path, PathBuf::from("/data/social_media_flexible.db"));
     assert_eq!(cfg.ytdlp_path, "/app/bin/yt-dlp");
     assert_eq!(cfg.gallery_dl_path, "/app/bin/gallery-dl");
     assert_eq!(cfg.ffmpeg_path, "ffmpeg");
@@ -191,7 +191,7 @@ fn app_config_from_lookup_enforces_strong_api_token_and_vps_defaults() {
 
 #[tokio::test]
 async fn cleanup_temp_artifacts_removes_only_temp_files() {
-    let root = TempDir::new("fsdl-cleanup-test");
+    let root = TempDir::new("smf-cleanup-test");
     let fb_dir = root.path().join("facebook");
 
     let keep_video = root.path().join("video.mp4");
@@ -222,13 +222,13 @@ async fn cleanup_temp_artifacts_removes_only_temp_files() {
 
 #[tokio::test]
 async fn cleanup_temp_artifacts_missing_dir_returns_zero() {
-    let missing = std::env::temp_dir().join(format!("fsdl-missing-{}", Uuid::new_v4()));
+    let missing = std::env::temp_dir().join(format!("smf-missing-{}", Uuid::new_v4()));
     assert_eq!(cleanup_temp_artifacts(&missing).await, 0);
 }
 
 #[tokio::test]
 async fn shutdown_cancels_inflight_download_and_cleans_part_files() {
-    let dir = TempDir::new("fsdl-shutdown-test");
+    let dir = TempDir::new("smf-shutdown-test");
     let download_dir = dir.path().join("downloads");
     std::fs::create_dir_all(&download_dir).expect("create download dir");
 
@@ -245,7 +245,7 @@ async fn shutdown_cancels_inflight_download_and_cleans_part_files() {
                 audio_url: None,
                 headers: std::collections::HashMap::new(),
                 filename_hint: Some("slow.mp4".to_string()),
-                media_kind: flexible_social_dl::core::models::MediaKind::Video,
+                media_kind: social_media_flexible::core::models::MediaKind::Video,
             }]),
             cookies: None,
         })
@@ -281,7 +281,7 @@ async fn shutdown_cancels_inflight_download_and_cleans_part_files() {
 async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = TempDir::new("fsdl-cancel-retry-test");
+    let dir = TempDir::new("smf-cancel-retry-test");
     let download_dir = dir.path().join("downloads");
     std::fs::create_dir_all(&download_dir).expect("create download dir");
 
@@ -373,16 +373,16 @@ async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
 
 #[tokio::test]
 async fn prune_storage_handles_ttl_quota_and_protects_active_and_outside_files() {
-    use flexible_social_dl::core::models::JobLane;
-    use flexible_social_dl::core::models::JobPatch;
-    use flexible_social_dl::core::models::MediaKind;
-    use flexible_social_dl::core::models::NewJobRecord;
-    use flexible_social_dl::core::models::Platform;
-    use flexible_social_dl::core::models::now_epoch_ms;
-    use flexible_social_dl::core::retention::calculate_download_dir_bytes;
-    use flexible_social_dl::core::retention::prune_storage;
+    use social_media_flexible::core::models::JobLane;
+    use social_media_flexible::core::models::JobPatch;
+    use social_media_flexible::core::models::MediaKind;
+    use social_media_flexible::core::models::NewJobRecord;
+    use social_media_flexible::core::models::Platform;
+    use social_media_flexible::core::models::now_epoch_ms;
+    use social_media_flexible::core::retention::calculate_download_dir_bytes;
+    use social_media_flexible::core::retention::prune_storage;
 
-    let dir = TempDir::new("fsdl-retention-test");
+    let dir = TempDir::new("smf-retention-test");
     let download_dir = dir.path().join("downloads");
     let fb_dir = download_dir.join("facebook");
     std::fs::create_dir_all(&fb_dir).expect("create fb dir");

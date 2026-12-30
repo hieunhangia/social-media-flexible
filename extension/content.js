@@ -1,16 +1,16 @@
 (() => {
-  if (window.__FSDL_CONTENT_INSTALLED__) {
+  if (window.__SMF_CONTENT_INSTALLED__) {
     return;
   }
-  window.__FSDL_CONTENT_INSTALLED__ = true;
+  window.__SMF_CONTENT_INSTALLED__ = true;
 
   const bootstrapExt = globalThis.browser ?? globalThis.chrome;
   if (!bootstrapExt?.runtime?.getURL) {
     return;
   }
 
-  const MSG_SOURCE = "fsdl-page-hook";
-  const READY_SOURCE = "fsdl-content-ready";
+  const MSG_SOURCE = "smf-page-hook";
+  const READY_SOURCE = "smf-content-ready";
   const MAX_DRAWER_ITEMS = 25;
   const MIN_VIDEO_DIM = 180;
   const NAV_POLL_MS = 1500;
@@ -32,14 +32,14 @@
     * {
       box-sizing: border-box;
     }
-    .fsdl-wrap {
+    .smf-wrap {
       display: flex;
       flex-direction: column;
       align-items: flex-end;
       gap: 8px;
       pointer-events: none;
     }
-    .fsdl-pill {
+    .smf-pill {
       pointer-events: auto;
       display: inline-flex;
       align-items: center;
@@ -54,11 +54,11 @@
       cursor: pointer;
       box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
     }
-    .fsdl-pill:hover {
+    .smf-pill:hover {
       background: #1e293b;
       border-color: #60a5fa;
     }
-    .fsdl-drawer {
+    .smf-drawer {
       pointer-events: auto;
       width: 320px;
       max-height: 440px;
@@ -70,10 +70,10 @@
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
       overflow: hidden;
     }
-    .fsdl-drawer.hidden {
+    .smf-drawer.hidden {
       display: none;
     }
-    .fsdl-header {
+    .smf-header {
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -81,12 +81,12 @@
       background: #1e293b;
       border-bottom: 1px solid rgba(148, 163, 184, 0.2);
     }
-    .fsdl-title {
+    .smf-title {
       font-size: 13px;
       font-weight: 700;
       color: #f8fafc;
     }
-    .fsdl-close {
+    .smf-close {
       background: transparent;
       border: none;
       color: #94a3b8;
@@ -95,17 +95,17 @@
       padding: 0 4px;
       line-height: 1;
     }
-    .fsdl-close:hover {
+    .smf-close:hover {
       color: #f8fafc;
     }
-    .fsdl-actions {
+    .smf-actions {
       display: flex;
       flex-wrap: wrap;
       gap: 6px;
       padding: 8px 12px;
       border-bottom: 1px solid rgba(148, 163, 184, 0.2);
     }
-    .fsdl-btn {
+    .smf-btn {
       padding: 5px 10px;
       border-radius: 6px;
       border: 1px solid rgba(148, 163, 184, 0.3);
@@ -115,41 +115,41 @@
       font-weight: 600;
       cursor: pointer;
     }
-    .fsdl-btn:hover {
+    .smf-btn:hover {
       background: #334155;
     }
-    .fsdl-btn-primary {
+    .smf-btn-primary {
       background: #2563eb;
       border-color: #3b82f6;
       color: #ffffff;
     }
-    .fsdl-btn-primary:hover {
+    .smf-btn-primary:hover {
       background: #1d4ed8;
     }
-    .fsdl-btn-ok {
+    .smf-btn-ok {
       background: #16a34a;
       border-color: #22c55e;
       color: #ffffff;
     }
-    .fsdl-btn-err {
+    .smf-btn-err {
       background: #dc2626;
       border-color: #ef4444;
       color: #ffffff;
     }
-    .fsdl-list {
+    .smf-list {
       overflow-y: auto;
       padding: 8px 10px;
       display: flex;
       flex-direction: column;
       gap: 6px;
     }
-    .fsdl-empty {
+    .smf-empty {
       color: #94a3b8;
       font-size: 12px;
       text-align: center;
       padding: 16px 8px;
     }
-    .fsdl-item {
+    .smf-item {
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -159,14 +159,14 @@
       background: #1e293b;
       border: 1px solid rgba(148, 163, 184, 0.16);
     }
-    .fsdl-item-meta {
+    .smf-item-meta {
       min-width: 0;
       flex: 1;
       display: flex;
       align-items: center;
       gap: 6px;
     }
-    .fsdl-badge {
+    .smf-badge {
       flex-shrink: 0;
       font-size: 10px;
       font-weight: 700;
@@ -175,19 +175,19 @@
       background: #334155;
       color: #e2e8f0;
     }
-    .fsdl-badge-dash {
+    .smf-badge-dash {
       background: #7c3aed;
       color: #ffffff;
     }
-    .fsdl-badge-video {
+    .smf-badge-video {
       background: #0284c7;
       color: #ffffff;
     }
-    .fsdl-badge-image {
+    .smf-badge-image {
       background: #0d9488;
       color: #ffffff;
     }
-    .fsdl-label {
+    .smf-label {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -213,27 +213,27 @@
   }
 
   function applyTempButtonFeedback(btn, ok, defaultText, useDataAttr = false) {
-    const prevTimer = Number(btn.dataset.fsdlTimer || 0);
+    const prevTimer = Number(btn.dataset.smfTimer || 0);
     if (prevTimer) {
       window.clearTimeout(prevTimer);
     }
     btn.textContent = ok ? "✓ Đã gửi" : "Lỗi";
     if (useDataAttr) {
-      btn.setAttribute("data-fsdl-state", ok ? "ok" : "err");
+      btn.setAttribute("data-smf-state", ok ? "ok" : "err");
     } else {
-      btn.classList.remove("fsdl-btn-ok", "fsdl-btn-err");
-      btn.classList.add(ok ? "fsdl-btn-ok" : "fsdl-btn-err");
+      btn.classList.remove("smf-btn-ok", "smf-btn-err");
+      btn.classList.add(ok ? "smf-btn-ok" : "smf-btn-err");
     }
     const timer = window.setTimeout(() => {
       btn.textContent = defaultText;
       if (useDataAttr) {
-        btn.removeAttribute("data-fsdl-state");
+        btn.removeAttribute("data-smf-state");
       } else {
-        btn.classList.remove("fsdl-btn-ok", "fsdl-btn-err");
+        btn.classList.remove("smf-btn-ok", "smf-btn-err");
       }
-      delete btn.dataset.fsdlTimer;
+      delete btn.dataset.smfTimer;
     }, FEEDBACK_RESET_MS);
-    btn.dataset.fsdlTimer = String(timer);
+    btn.dataset.smfTimer = String(timer);
   }
 
   (async () => {
@@ -271,17 +271,17 @@
 
     function candidateBadgeInfo(c) {
       if (c.media_kind === "video" && c.audio_url) {
-        return { text: "HD+AUDIO", cls: "fsdl-badge-dash" };
+        return { text: "HD+AUDIO", cls: "smf-badge-dash" };
       }
       if (c.media_kind === "video") {
-        return { text: "VIDEO", cls: "fsdl-badge-video" };
+        return { text: "VIDEO", cls: "smf-badge-video" };
       }
-      return { text: "IMAGE", cls: "fsdl-badge-image" };
+      return { text: "IMAGE", cls: "smf-badge-image" };
     }
 
     // --- Shadow DOM Floating Launcher & Drawer ---
     const host = document.createElement("div");
-    host.id = "fsdl-shadow-host";
+    host.id = "smf-shadow-host";
     const shadow = host.attachShadow({ mode: "open" });
 
     const styleEl = document.createElement("style");
@@ -289,51 +289,51 @@
     shadow.appendChild(styleEl);
 
     const wrap = document.createElement("div");
-    wrap.className = "fsdl-wrap";
+    wrap.className = "smf-wrap";
 
     const drawer = document.createElement("div");
-    drawer.className = "fsdl-drawer hidden";
+    drawer.className = "smf-drawer hidden";
 
     const header = document.createElement("div");
-    header.className = "fsdl-header";
+    header.className = "smf-header";
     const titleEl = document.createElement("span");
-    titleEl.className = "fsdl-title";
-    titleEl.textContent = "flexible-social-dl";
+    titleEl.className = "smf-title";
+    titleEl.textContent = "social-media-flexible";
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
-    closeBtn.className = "fsdl-close";
+    closeBtn.className = "smf-close";
     closeBtn.textContent = "×";
     closeBtn.setAttribute("aria-label", "Đóng");
     header.append(titleEl, closeBtn);
 
     const actionsBar = document.createElement("div");
-    actionsBar.className = "fsdl-actions";
+    actionsBar.className = "smf-actions";
 
     const downloadAllImagesBtn = document.createElement("button");
     downloadAllImagesBtn.type = "button";
-    downloadAllImagesBtn.className = "fsdl-btn fsdl-btn-primary";
+    downloadAllImagesBtn.className = "smf-btn smf-btn-primary";
     downloadAllImagesBtn.style.display = "none";
 
     const downloadPageBtn = document.createElement("button");
     downloadPageBtn.type = "button";
-    downloadPageBtn.className = "fsdl-btn";
+    downloadPageBtn.className = "smf-btn";
     downloadPageBtn.textContent = "Tải trang (yt-dlp)";
 
     const clearBtn = document.createElement("button");
     clearBtn.type = "button";
-    clearBtn.className = "fsdl-btn";
+    clearBtn.className = "smf-btn";
     clearBtn.textContent = "Xóa DS";
 
     actionsBar.append(downloadAllImagesBtn, downloadPageBtn, clearBtn);
 
     const listEl = document.createElement("div");
-    listEl.className = "fsdl-list";
+    listEl.className = "smf-list";
 
     drawer.append(header, actionsBar, listEl);
 
     const pillBtn = document.createElement("button");
     pillBtn.type = "button";
-    pillBtn.className = "fsdl-pill";
+    pillBtn.className = "smf-pill";
     pillBtn.textContent = "DL (0)";
 
     wrap.append(drawer, pillBtn);
@@ -359,7 +359,7 @@
       listEl.replaceChildren();
       if (captured.length === 0) {
         const empty = document.createElement("div");
-        empty.className = "fsdl-empty";
+        empty.className = "smf-empty";
         empty.textContent = "Chưa bắt được media nào. Cuộn hoặc phát media trên trang.";
         listEl.appendChild(empty);
         return;
@@ -368,18 +368,18 @@
       const visible = captured.slice(-MAX_DRAWER_ITEMS).reverse();
       for (const candidate of visible) {
         const row = document.createElement("div");
-        row.className = "fsdl-item";
+        row.className = "smf-item";
 
         const meta = document.createElement("div");
-        meta.className = "fsdl-item-meta";
+        meta.className = "smf-item-meta";
 
         const badgeInfo = candidateBadgeInfo(candidate);
         const badge = document.createElement("span");
-        badge.className = `fsdl-badge ${badgeInfo.cls}`;
+        badge.className = `smf-badge ${badgeInfo.cls}`;
         badge.textContent = badgeInfo.text;
 
         const label = document.createElement("span");
-        label.className = "fsdl-label";
+        label.className = "smf-label";
         const dimText =
           candidate.width > 0 && candidate.height > 0
             ? `${candidate.width}×${candidate.height}`
@@ -390,7 +390,7 @@
 
         const dlBtn = document.createElement("button");
         dlBtn.type = "button";
-        dlBtn.className = "fsdl-btn fsdl-btn-primary";
+        dlBtn.className = "smf-btn smf-btn-primary";
         dlBtn.textContent = "Tải";
         dlBtn.addEventListener("click", async () => {
           dlBtn.textContent = "Đang gửi...";
@@ -459,9 +459,9 @@
     // --- On-Media Hover Quick-Download Button ---
     const hoverBtn = document.createElement("button");
     hoverBtn.type = "button";
-    hoverBtn.className = "fsdl-media-btn";
+    hoverBtn.className = "smf-media-btn";
     hoverBtn.textContent = "Tải";
-    hoverBtn.setAttribute("data-fsdl-hidden", "true");
+    hoverBtn.setAttribute("data-smf-hidden", "true");
     document.documentElement.appendChild(hoverBtn);
 
     function hideHoverBtn() {
@@ -469,7 +469,7 @@
         return;
       }
       hoveredMediaEl = null;
-      hoverBtn.setAttribute("data-fsdl-hidden", "true");
+      hoverBtn.setAttribute("data-smf-hidden", "true");
     }
 
     function positionHoverBtn(el) {
@@ -490,7 +490,7 @@
       const left = Math.max(8, Math.min(window.innerWidth - btnWidth - 8, rect.right - btnWidth - 8));
       hoverBtn.style.top = `${Math.round(top)}px`;
       hoverBtn.style.left = `${Math.round(left)}px`;
-      hoverBtn.removeAttribute("data-fsdl-hidden");
+      hoverBtn.removeAttribute("data-smf-hidden");
     }
 
     function isEligibleMediaElement(el) {

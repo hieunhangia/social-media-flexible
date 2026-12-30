@@ -9,17 +9,17 @@ use axum::http::StatusCode;
 use axum::http::header;
 use axum::response::IntoResponse;
 use axum::routing::get;
-use flexible_social_dl::api::state::AppState;
-use flexible_social_dl::config::AppConfig;
-use flexible_social_dl::core::manager::JobEvent;
-use flexible_social_dl::core::models::Job;
-use flexible_social_dl::core::models::JobLane;
-use flexible_social_dl::core::models::JobPatch;
-use flexible_social_dl::core::models::JobStatus;
-use flexible_social_dl::core::models::MediaKind;
-use flexible_social_dl::core::models::NewJobRecord;
-use flexible_social_dl::core::models::Platform;
-use flexible_social_dl::storage::SqliteStore;
+use social_media_flexible::api::state::AppState;
+use social_media_flexible::config::AppConfig;
+use social_media_flexible::core::manager::JobEvent;
+use social_media_flexible::core::models::Job;
+use social_media_flexible::core::models::JobLane;
+use social_media_flexible::core::models::JobPatch;
+use social_media_flexible::core::models::JobStatus;
+use social_media_flexible::core::models::MediaKind;
+use social_media_flexible::core::models::NewJobRecord;
+use social_media_flexible::core::models::Platform;
+use social_media_flexible::storage::SqliteStore;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use serde_json::json;
@@ -40,7 +40,7 @@ struct TestEnv {
 
 impl TestEnv {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("fsdl-jobs-test-{}", Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("smf-jobs-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let download_dir = dir.join("downloads");
         std::fs::create_dir_all(&download_dir).expect("create download dir");
@@ -61,7 +61,7 @@ impl TestEnv {
         };
         let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
         let state = AppState::new(config, store).expect("app state");
-        let app = flexible_social_dl::build_router(state.clone());
+        let app = social_media_flexible::build_router(state.clone());
         Self { dir, state, app }
     }
 }
@@ -902,7 +902,7 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl() {
     use std::os::unix::fs::PermissionsExt;
 
     let (base_url, server) = start_mock_media_server(b"GALLERY_DL_IMG".to_vec(), Vec::new()).await;
-    let dir = std::env::temp_dir().join(format!("fsdl-gdl-fallback-{}", Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("smf-gdl-fallback-{}", Uuid::new_v4()));
     let download_dir = dir.join("downloads");
     std::fs::create_dir_all(&download_dir).expect("create download dir");
 
@@ -943,7 +943,7 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl() {
     };
     let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
     let state = AppState::new(config, store).expect("app state");
-    let app = flexible_social_dl::build_router(state);
+    let app = social_media_flexible::build_router(state);
 
     let (status, json) = send_json(
         &app,
@@ -971,7 +971,7 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl() {
 
 #[tokio::test]
 async fn download_job_archive_streams_valid_zip_with_dedup_utf8_and_bounds() {
-    use flexible_social_dl::core::zip_store::crc32_ieee;
+    use social_media_flexible::core::zip_store::crc32_ieee;
 
     assert_eq!(crc32_ieee(b"123456789", 0), 0xCBF4_3926);
     let partial = crc32_ieee(b"1234", 0);

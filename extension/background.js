@@ -9,8 +9,8 @@ import {
   toBackendCookieItems,
 } from "./shared.js";
 
-const CONFIG_STORAGE_KEY = "fsdl_ext_config";
-const CONTEXT_MENU_ID = "fsdl-download-item";
+const CONFIG_STORAGE_KEY = "smf_ext_config";
+const CONTEXT_MENU_ID = "smf-download-item";
 const CONTEXT_MENU_PATTERNS = [
   "https://*.facebook.com/*",
   "https://fb.watch/*",
@@ -186,7 +186,7 @@ async function registerContextMenu() {
     await ext.contextMenus.removeAll();
     ext.contextMenus.create({
       id: CONTEXT_MENU_ID,
-      title: "Tải với flexible-social-dl",
+      title: "Tải với social-media-flexible",
       contexts: ["page", "link", "image", "video"],
       documentUrlPatterns: CONTEXT_MENU_PATTERNS,
     });

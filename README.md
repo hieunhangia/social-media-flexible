@@ -1,70 +1,73 @@
-# flexible-social-dl
+# social-media-flexible
 
-Self-hosted Linux VPS social media downloader (Facebook, Instagram, TikTok) built as a single Rust binary (`axum` + `tokio` + `reqwest` + `rusqlite` + `rust-embed`) with bundled media sidecars (`yt-dlp` with `curl_cffi`, `deno`, `gallery-dl`, `ffmpeg`), an embedded Web UI, and a cross-browser MV3 extension (Chromium & Firefox).
+Công cụ tải video và ảnh từ Facebook, Instagram, TikTok để bạn tự chạy trên VPS Linux của mình.
 
-Designed to deploy directly via **Coolify** (Docker) on ARM64 (`aarch64`) or AMD64 (`x86_64`) servers behind a **Cloudflare Tunnel**.
+Toàn bộ phần máy chủ được gói gọn trong **1 file chạy Rust duy nhất** (dùng `axum`, `tokio`, `reqwest`, `rusqlite`, `rust-embed`), đi kèm sẵn các công cụ hỗ trợ tải media (`yt-dlp` có `curl_cffi`, `deno`, `gallery-dl`, `ffmpeg`), có sẵn giao diện web và tiện ích mở rộng (extension) cho cả trình duyệt nhân Chromium lẫn Firefox.
 
-## Architecture
-- **Single-binary core:** Rust (`axum 0.8`, `tokio`, `reqwest 0.12` rustls) embeds the Web UI from `web/` via `rust-embed` and persists job state in SQLite (`rusqlite` bundled, stored under `/data`).
-- **Dual-lane download engine:**
-  - *Direct lane:* High-speed segmented HTTP downloads for direct media URLs with optional lossless `ffmpeg` remuxing.
-  - *Server lane:* Sidecar extraction via standalone `yt-dlp` (with bundled `curl_cffi` TLS impersonation and `deno` JS runtime) and `gallery-dl` (installed in an isolated Python venv at `/app/venv`) for posts, reels, and image albums.
-- **Delivery & streaming:** Serves individual outputs with HTTP Range support and streams multi-file album outputs as uncompressed `.zip` archives on the fly (no double-buffering on disk).
-- **Retention & cleanup:** Background retention enforces `FILE_TTL_HOURS` and `MAX_STORAGE_MB`. On startup and graceful shutdown (`SIGTERM`), active jobs are canceled cleanly and temporary artifacts are removed.
-- **Runtime security:** Runs on Debian Trixie (`debian:trixie-slim`) under `tini` as non-root `appuser` (UID/GID `10001`). No secrets are baked into the image.
+Dự án được thiết kế để triển khai nhanh bằng **Coolify** (Docker) trên VPS ARM64 (`aarch64`) hoặc AMD64 (`x86_64`), kết hợp với **Cloudflare Tunnel** để truy cập qua HTTPS an toàn.
 
-## Environment Variables
+## Cách hoạt động
 
-Configure these in Coolify (see `.env.example` for a reference template):
+- **Gọn nhẹ trong một file chạy:** Ứng dụng Rust nhúng sẵn giao diện web (từ thư mục `web/`) và lưu trạng thái các lượt tải vào cơ sở dữ liệu SQLite đặt tại `/data`.
+- **Hai chế độ tải linh hoạt:**
+  - *Tải trực tiếp (Direct lane):* Tải nhanh nhiều luồng với các link media trực tiếp, và có thể ghép hình/tiếng bằng `ffmpeg` mà không làm giảm chất lượng.
+  - *Tải qua công cụ máy chủ (Server lane):* Dùng `yt-dlp` (có sẵn `curl_cffi` giả lập trình duyệt và `deno` chạy JavaScript) cùng `gallery-dl` (cài trong môi trường Python riêng tại `/app/venv`) để xử lý link bài viết, reels và album ảnh.
+- **Tải file mượt, không tốn ổ cứng gấp đôi:** Hỗ trợ tải tiếp/tua video (HTTP Range) cho từng file lẻ, còn với album nhiều file sẽ được gom thành file `.zip` vừa nén vừa gửi thẳng về trình duyệt.
+- **Tự động dọn dẹp:** Ứng dụng chạy định kỳ để xóa file hết hạn (`FILE_TTL_HOURS`) hoặc khi dung lượng vượt mức giới hạn (`MAX_STORAGE_MB`). Khi khởi động lại hoặc tắt server (`SIGTERM`), các tác vụ đang chạy dở sẽ được hủy gọn gàng và dọn sạch file tạm.
+- **An toàn khi chạy:** Chạy trên nền Debian Trixie (`debian:trixie-slim`) thông qua `tini` với tài khoản không phải root (`appuser`, UID/GID `10001`). Không có khóa bí mật nào bị ghi cứng vào Docker image.
 
-| Variable | Required | Default | Description |
+## Biến môi trường
+
+Bạn cấu hình các biến này trong Coolify (xem thêm file mẫu [`.env.example`](.env.example)):
+
+| Biến | Bắt buộc | Mặc định | Ý nghĩa |
 | --- | --- | --- | --- |
-| `API_TOKEN` | **Yes** | *(none)* | Strong secret bearer token protecting `/api/*` endpoints. Server refuses to start if empty. Generate with `openssl rand -hex 32`. |
-| `ALLOWED_ORIGINS` | Recommended | *(empty)* | Comma-separated HTTPS origins allowed by CORS (e.g. `https://dl.example.com`). |
-| `HOST` | No | `0.0.0.0` | Interface address to bind inside the container. |
-| `PORT` | No | `8787` | HTTP listening port inside the container. |
-| `DOWNLOAD_DIR` | No | `/data/downloads` | Directory for downloaded media files. |
-| `DB_PATH` | No | `/data/flexible_social_dl.db` | Path to the SQLite database file. |
-| `YTDLP_PATH` | No | `/app/bin/yt-dlp` | Path to the standalone `yt-dlp` binary. |
-| `GALLERY_DL_PATH` | No | `/app/bin/gallery-dl` | Path to the `gallery-dl` executable (symlinked from `/app/venv/bin/gallery-dl`). |
-| `FFMPEG_PATH` | No | `ffmpeg` | Path or command name for `ffmpeg`. |
-| `DENO_PATH` | No | `deno` | Path or command name for the `deno` JS runtime. |
-| `FILE_TTL_HOURS` | No | `24` | Delete downloaded files older than this many hours. |
-| `MAX_STORAGE_MB` | No | `20480` | Soft storage quota (MB) for `/data/downloads`; oldest files are evicted when exceeded. |
-| `RUST_LOG` | No | `info` | `tracing` log filter (e.g. `info`, `debug`, `warn`). |
+| `API_TOKEN` | **Có** | *(không có)* | Mã bí mật để bảo vệ các API `/api/*`. Máy chủ sẽ không khởi động nếu để trống. Nên tạo bằng lệnh `openssl rand -hex 32`. |
+| `ALLOWED_ORIGINS` | Nên đặt | *(trống)* | Danh sách các địa chỉ HTTPS được phép gọi API (cách nhau bằng dấu phẩy, ví dụ: `https://dl.example.com`). |
+| `HOST` | Không | `0.0.0.0` | Địa chỉ mạng mà server lắng nghe bên trong container. |
+| `PORT` | Không | `8787` | Cổng HTTP của server bên trong container. |
+| `DOWNLOAD_DIR` | Không | `/data/downloads` | Thư mục lưu video/ảnh đã tải về. |
+| `DB_PATH` | Không | `/data/social_media_flexible.db` | Đường dẫn tới file cơ sở dữ liệu SQLite. |
+| `YTDLP_PATH` | Không | `/app/bin/yt-dlp` | Đường dẫn tới file chạy `yt-dlp`. |
+| `GALLERY_DL_PATH` | Không | `/app/bin/gallery-dl` | Đường dẫn tới `gallery-dl` (liên kết từ `/app/venv/bin/gallery-dl`). |
+| `FFMPEG_PATH` | Không | `ffmpeg` | Tên lệnh hoặc đường dẫn tới `ffmpeg`. |
+| `DENO_PATH` | Không | `deno` | Tên lệnh hoặc đường dẫn tới `deno`. |
+| `FILE_TTL_HOURS` | Không | `24` | Số giờ giữ lại file đã tải; quá thời gian này file sẽ tự động bị xóa. |
+| `MAX_STORAGE_MB` | Không | `20480` | Giới hạn dung lượng (MB) cho thư mục `/data/downloads`; khi đầy sẽ ưu tiên xóa file cũ nhất. |
+| `RUST_LOG` | Không | `info` | Mức độ ghi log (`info`, `debug`, `warn`...). |
 
-## Deploy on Coolify
+## Triển khai trên Coolify
 
-The multi-stage `Dockerfile` builds natively for both `linux/arm64` (e.g. Oracle Cloud Always Free Ampere A1) and `linux/amd64`.
+File `Dockerfile` hỗ trợ build sẵn cho cả `linux/arm64` (ví dụ Oracle Cloud Always Free Ampere A1) và `linux/amd64`.
 
-1. **Create Resource:** Add a new application in Coolify pointing to the GitHub repository.
-2. **Build Pack:** Select **Dockerfile** (uses the root `Dockerfile`, multi-stage `rust:1-trixie` -> `debian:trixie-slim` with `CARGO_BUILD_JOBS=2`).
-3. **Environment Variables:** Set `API_TOKEN` (generated with `openssl rand -hex 32`) and `ALLOWED_ORIGINS=https://<your-domain>`. Leave path variables at their defaults unless customizing mounts.
-4. **Persistent Storage:** Add a **Named Volume** mounted at `/data`. This persists both the SQLite database and downloaded files across redeploys. If using a host bind mount instead, ensure it is writable by UID/GID `10001` (`appuser`).
-5. **Networking & Healthcheck:**
-   - Exposed Port: `8787`
-   - Healthcheck Path: `/api/health` (public endpoint; does not require `API_TOKEN`)
-   - Note: The image already declares a `HEALTHCHECK` polling `/api/health` every 30s.
-6. **Deploy & Verify:** After deployment, authenticate to the Web UI at `https://<your-domain>` or query `GET /api/system/status` (with `Authorization: Bearer <API_TOKEN>`) to confirm `yt_dlp`, `gallery_dl`, `ffmpeg`, and `deno` all report `available: true`.
-7. **Sidecar Updates:** `/app/bin` and `/app/venv` are owned by `appuser`, so `POST /api/system/update-ytdlp` runs `yt-dlp -U` inside the running container (reverts to the image's bundled version on rebuild).
+1. **Tạo ứng dụng mới:** Trong Coolify, thêm resource mới và trỏ tới repository GitHub này.
+2. **Chọn cách build:** Chọn **Dockerfile** (dùng file `Dockerfile` ở thư mục gốc; build nhiều tầng `rust:1-trixie` → `debian:trixie-slim` với `CARGO_BUILD_JOBS=2` để tiết kiệm RAM).
+3. **Điền biến môi trường:** Thiết lập `API_TOKEN` (tạo bằng `openssl rand -hex 32`) và `ALLOWED_ORIGINS=https://<tên-miền-của-bạn>`. Các đường dẫn khác có thể giữ mặc định.
+4. **Gắn ổ đĩa lưu dữ liệu:** Tạo một **Named Volume** gắn vào đường dẫn `/data` để giữ lại dữ liệu và file tải về sau mỗi lần cập nhật/deploy lại. Nếu bạn gắn thư mục trực tiếp từ máy chủ (bind mount), hãy cấp quyền ghi cho UID/GID `10001` (`appuser`).
+5. **Cổng mạng & kiểm tra sức khỏe:**
+   - Cổng mở (Exposed Port): `8787`
+   - Đường dẫn kiểm tra (Healthcheck Path): `/api/health` (công khai, không cần `API_TOKEN`)
+   - Lưu ý: Docker image đã cấu hình sẵn `HEALTHCHECK` tự động gọi `/api/health` mỗi 30 giây.
+6. **Chạy và kiểm tra:** Sau khi deploy xong, mở giao diện web tại `https://<tên-miền-của-bạn>` hoặc gọi `GET /api/system/status` (kèm header `Authorization: Bearer <API_TOKEN>`) để chắc chắn cả 4 công cụ `yt_dlp`, `gallery_dl`, `ffmpeg`, `deno` đều báo `available: true`.
+7. **Cập nhật công cụ tải:** Vì `/app/bin` và `/app/venv` thuộc quyền sở hữu của `appuser`, bạn có thể gọi `POST /api/system/update-ytdlp` để chạy `yt-dlp -U` ngay trong container đang chạy (lưu ý: nếu build lại image thì sẽ quay về bản đi kèm image).
 
-## Cloudflare Tunnel Setup
+## Thiết lập Cloudflare Tunnel
 
-1. Create or open your tunnel in **Cloudflare Zero Trust -> Networks -> Tunnels**.
-2. Add a **Public Hostname** (e.g. `dl.example.com`) with service type **HTTP** pointing to your Coolify reverse proxy (or internal container network address on port `8787`).
-3. Ensure **WebSockets** are enabled in your Cloudflare zone (default) so real-time job progress streams over `wss://<your-domain>`.
-4. Cloudflare automatically terminates TLS and passes HTTP Range requests through for smooth browser downloads and media seeking.
+1. Mở phần quản lý tunnel trong **Cloudflare Zero Trust → Networks → Tunnels**.
+2. Thêm một **Public Hostname** (ví dụ: `dl.example.com`), chọn kiểu dịch vụ **HTTP**, và trỏ tới reverse proxy của Coolify (hoặc địa chỉ nội bộ container ở cổng `8787`).
+3. Đảm bảo đã bật **WebSockets** trên domain Cloudflare (mặc định có sẵn) để thanh tiến trình tải cập nhật trực tiếp qua `wss://<tên-miền-của-bạn>`.
+4. Cloudflare sẽ tự lo HTTPS (TLS) và giữ nguyên hỗ trợ HTTP Range giúp tải file, tua video mượt mà.
 
-> **Security:** Keep `API_TOKEN` secret and never commit `.env` files. For additional protection on a public hostname, you can optionally layer Cloudflare Access in front of the Web UI (note that browser extension API requests must be allowed or use a service token if Access is enabled).
+> **Lưu ý bảo mật:** Luôn giữ bí mật `API_TOKEN` và tuyệt đối không đẩy file `.env` lên Git. Nếu muốn thêm một lớp bảo vệ cho tên miền công khai, bạn có thể bật Cloudflare Access cho giao diện web (lưu ý: cần cho phép các request API từ extension hoặc dùng service token nếu bật Access).
 
-## Install Browser Extension
+## Cài đặt tiện ích mở rộng (Extension)
 
-The cross-browser MV3 extension lives under `extension/` and submits captured media links to your VPS server.
+Tiện ích mở rộng nằm trong thư mục `extension/`, giúp bạn bắt link media ngay khi lướt web và gửi về VPS để tải.
 
-- **Chrome / Edge / Brave:** Open `chrome://extensions` -> enable **Developer mode** -> **Load unpacked** -> select `extension/`.
-- **Firefox (128+):** Open `about:debugging#/runtime/this-firefox` -> **Load Temporary Add-on...** -> select `extension/manifest.json`.
-- **Configure:**
-  1. Open the extension popup/options and set **Server URL** to `https://<your-domain>`.
-  2. Paste your `API_TOKEN`.
-  3. Optionally enable **Auto-download to device** so completed VPS jobs are pulled automatically into your browser's Downloads folder.
-  4. Grant host permissions for `https://<your-domain>/*` and supported social sites when prompted.
+- **Chrome / Edge / Brave:** Mở `chrome://extensions` → bật **Chế độ dành cho nhà phát triển (Developer mode)** → bấm **Load unpacked** → chọn thư mục `extension/`.
+- **Firefox (128+):** Mở `about:debugging#/runtime/this-firefox` → bấm **Load Temporary Add-on...** → chọn file `extension/manifest.json`.
+- **Thiết lập lần đầu:**
+  1. Bấm vào biểu tượng extension, điền **Server URL** là `https://<tên-miền-của-bạn>`.
+  2. Dán `API_TOKEN` của bạn vào.
+  3. Tùy chọn: bật **Tự động tải về thiết bị (Auto-download to device)** nếu muốn trình duyệt tự kéo file về thư mục Downloads ngay khi VPS tải xong.
+  4. Cấp quyền truy cập cho `https://<tên-miền-của-bạn>/*` và các mạng xã hội được hỗ trợ khi trình duyệt hỏi.

@@ -6,19 +6,19 @@ use axum::http::Method;
 use axum::http::Request;
 use axum::http::StatusCode;
 use axum::http::header;
-use flexible_social_dl::api::auth::constant_time_eq;
-use flexible_social_dl::api::state::AppState;
-use flexible_social_dl::api::system::probe_binary;
-use flexible_social_dl::config::AppConfig;
-use flexible_social_dl::core::error::AppError;
-use flexible_social_dl::core::models::JobLane;
-use flexible_social_dl::core::models::JobPatch;
-use flexible_social_dl::core::models::JobStatus;
-use flexible_social_dl::core::models::MediaKind;
-use flexible_social_dl::core::models::NewJobRecord;
-use flexible_social_dl::core::models::Platform;
-use flexible_social_dl::core::models::detect_platform;
-use flexible_social_dl::storage::SqliteStore;
+use social_media_flexible::api::auth::constant_time_eq;
+use social_media_flexible::api::state::AppState;
+use social_media_flexible::api::system::probe_binary;
+use social_media_flexible::config::AppConfig;
+use social_media_flexible::core::error::AppError;
+use social_media_flexible::core::models::JobLane;
+use social_media_flexible::core::models::JobPatch;
+use social_media_flexible::core::models::JobStatus;
+use social_media_flexible::core::models::MediaKind;
+use social_media_flexible::core::models::NewJobRecord;
+use social_media_flexible::core::models::Platform;
+use social_media_flexible::core::models::detect_platform;
+use social_media_flexible::storage::SqliteStore;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
@@ -269,7 +269,7 @@ async fn sqlite_mark_interrupted_jobs_failed_preserves_terminal_states() {
 
 #[tokio::test]
 async fn sqlite_corrupted_output_paths_returns_storage_error() {
-    let temp_dir = std::env::temp_dir().join(format!("fsdl-test-{}", Uuid::new_v4()));
+    let temp_dir = std::env::temp_dir().join(format!("smf-test-{}", Uuid::new_v4()));
     let db_path = temp_dir.join("test.db");
     let store = SqliteStore::open(&db_path).expect("open file store");
     let rec = new_job("https://www.tiktok.com/@a/video/1");
@@ -295,7 +295,7 @@ async fn sqlite_corrupted_output_paths_returns_storage_error() {
 #[tokio::test]
 async fn auth_middleware_enforces_token_on_system_status() {
     let token = "local-secret-token";
-    let app = flexible_social_dl::build_router(test_state(token));
+    let app = social_media_flexible::build_router(test_state(token));
 
     // Missing token -> 401 JSON
     let res = app
@@ -368,7 +368,7 @@ async fn auth_middleware_enforces_token_on_system_status() {
 
 #[tokio::test]
 async fn cors_allows_extensions_and_denies_loopback_by_default() {
-    let app = flexible_social_dl::build_router(test_state("tok"));
+    let app = social_media_flexible::build_router(test_state("tok"));
 
     for origin in ["chrome-extension://abcdef", "moz-extension://12345"] {
         let res = app
@@ -429,7 +429,7 @@ async fn cors_allows_extensions_and_denies_loopback_by_default() {
 
 #[tokio::test]
 async fn cors_allows_configured_allowed_origins_and_denies_others() {
-    let app = flexible_social_dl::build_router(test_state_with_origins(
+    let app = social_media_flexible::build_router(test_state_with_origins(
         "tok",
         vec![
             " https://dl.example.com/ ".to_string(),

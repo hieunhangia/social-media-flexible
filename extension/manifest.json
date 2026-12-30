@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "flexible-social-dl Companion",
+  "name": "social-media-flexible Companion",
   "version": "0.1.0",
-  "description": "Send public & authorized private media from Facebook, Instagram, TikTok to your VPS flexible-social-dl server.",
+  "description": "Send public & authorized private media from Facebook, Instagram, TikTok to your VPS social-media-flexible server.",
   "permissions": ["activeTab", "cookies", "storage", "contextMenus", "downloads"],
   "host_permissions": [
     "https://*.facebook.com/*",
@@ -56,7 +56,7 @@
   },
   "browser_specific_settings": {
     "gecko": {
-      "id": "flexible-social-dl@local.dev",
+      "id": "social-media-flexible@local.dev",
       "strict_min_version": "128.0"
     }
   }

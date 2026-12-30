@@ -6,7 +6,7 @@ use crate::core::error::AppError;
 const DEFAULT_HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 8787;
 const DEFAULT_DOWNLOAD_DIR: &str = "/data/downloads";
-const DEFAULT_DB_PATH: &str = "/data/flexible_social_dl.db";
+const DEFAULT_DB_PATH: &str = "/data/social_media_flexible.db";
 const DEFAULT_YTDLP_PATH: &str = "/app/bin/yt-dlp";
 const DEFAULT_GALLERY_DL_PATH: &str = "/app/bin/gallery-dl";
 const DEFAULT_FFMPEG_PATH: &str = "ffmpeg";

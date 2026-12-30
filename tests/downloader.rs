@@ -15,11 +15,11 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use flexible_social_dl::core::cancel::cancel_pair;
-use flexible_social_dl::core::error::AppError;
-use flexible_social_dl::downloaders::hls::build_hls_ffmpeg_args;
-use flexible_social_dl::downloaders::remux::build_ffmpeg_args;
-use flexible_social_dl::downloaders::{
+use social_media_flexible::core::cancel::cancel_pair;
+use social_media_flexible::core::error::AppError;
+use social_media_flexible::downloaders::hls::build_hls_ffmpeg_args;
+use social_media_flexible::downloaders::remux::build_ffmpeg_args;
+use social_media_flexible::downloaders::{
     DownloadConfig, DownloadProgress, DownloadRequest, ManifestDownloadRequest, RemuxRequest,
     SegmentedDownloader, download_manifest_via_ffmpeg, remux_lossless,
 };

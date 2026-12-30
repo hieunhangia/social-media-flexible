@@ -4,9 +4,9 @@ use axum::body::Body;
 use axum::http::Request;
 use axum::http::StatusCode;
 use axum::http::header;
-use flexible_social_dl::api::state::AppState;
-use flexible_social_dl::config::AppConfig;
-use flexible_social_dl::storage::SqliteStore;
+use social_media_flexible::api::state::AppState;
+use social_media_flexible::config::AppConfig;
+use social_media_flexible::storage::SqliteStore;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
@@ -33,7 +33,7 @@ fn test_state() -> AppState {
 
 #[tokio::test]
 async fn health_returns_ok() {
-    let app = flexible_social_dl::build_router(test_state());
+    let app = social_media_flexible::build_router(test_state());
     let response = app
         .oneshot(
             Request::builder()
@@ -56,7 +56,7 @@ async fn health_returns_ok() {
 
 #[tokio::test]
 async fn index_serves_embedded_html() {
-    let app = flexible_social_dl::build_router(test_state());
+    let app = social_media_flexible::build_router(test_state());
     let response = app
         .oneshot(
             Request::builder()
@@ -75,7 +75,7 @@ async fn index_serves_embedded_html() {
         .expect("body")
         .to_bytes();
     let html = std::str::from_utf8(&body).expect("utf8");
-    assert!(html.contains("flexible-social-dl"));
+    assert!(html.contains("social-media-flexible"));
     assert!(html.contains("id=\"download-form\""));
     assert!(html.contains("id=\"jobs-list\""));
     assert!(html.contains("id=\"settings-panel\""));
@@ -94,7 +94,7 @@ async fn static_assets_serve_with_expected_content_types() {
     ];
 
     for (uri, expected_mime_part) in cases {
-        let app = flexible_social_dl::build_router(test_state());
+        let app = social_media_flexible::build_router(test_state());
         let response = app
             .oneshot(
                 Request::builder()
@@ -124,7 +124,7 @@ async fn static_assets_serve_with_expected_content_types() {
 
 #[tokio::test]
 async fn api_js_has_no_default_token_and_exports_archive_helper() {
-    let app = flexible_social_dl::build_router(test_state());
+    let app = social_media_flexible::build_router(test_state());
     let response = app
         .oneshot(
             Request::builder()
@@ -149,7 +149,7 @@ async fn api_js_has_no_default_token_and_exports_archive_helper() {
 
 #[tokio::test]
 async fn missing_static_asset_returns_not_found() {
-    let app = flexible_social_dl::build_router(test_state());
+    let app = social_media_flexible::build_router(test_state());
     let response = app
         .oneshot(
             Request::builder()

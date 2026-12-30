@@ -1,4 +1,4 @@
-button.fsdl-media-btn {
+button.smf-media-btn {
   all: initial;
   position: fixed;
   z-index: 2147483645;
@@ -21,22 +21,22 @@ button.fsdl-media-btn {
   transition: background-color 0.15s ease, transform 0.1s ease;
 }
 
-button.fsdl-media-btn:hover {
+button.smf-media-btn:hover {
   background: rgba(37, 99, 235, 0.95);
 }
 
-button.fsdl-media-btn:active {
+button.smf-media-btn:active {
   transform: scale(0.96);
 }
 
-button.fsdl-media-btn[data-fsdl-hidden="true"] {
+button.smf-media-btn[data-smf-hidden="true"] {
   display: none;
 }
 
-button.fsdl-media-btn[data-fsdl-state="ok"] {
+button.smf-media-btn[data-smf-state="ok"] {
   background: rgba(22, 163, 74, 0.95);
 }
 
-button.fsdl-media-btn[data-fsdl-state="err"] {
+button.smf-media-btn[data-smf-state="err"] {
   background: rgba(220, 38, 38, 0.95);
 }

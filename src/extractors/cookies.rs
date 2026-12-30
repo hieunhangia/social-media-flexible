@@ -122,7 +122,7 @@ pub struct EphemeralCookieFile {
 
 impl EphemeralCookieFile {
     pub fn create(cookies: &[CookieItem]) -> Result<Self, AppError> {
-        let path = std::env::temp_dir().join(format!("fsdl-cookies-{}.txt", Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("smf-cookies-{}.txt", Uuid::new_v4()));
         let content = format_netscape_cookies(cookies);
 
         let mut file = OpenOptions::new()

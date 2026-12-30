@@ -12,23 +12,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let cfg = flexible_social_dl::config::AppConfig::from_env()?;
-    let store = flexible_social_dl::storage::SqliteStore::open(&cfg.db_path)?;
+    let cfg = social_media_flexible::config::AppConfig::from_env()?;
+    let store = social_media_flexible::storage::SqliteStore::open(&cfg.db_path)?;
     let recovered = store.mark_interrupted_jobs_failed().await?;
     if recovered > 0 {
         tracing::info!("Marked {recovered} interrupted job(s) as failed");
     }
     tokio::fs::create_dir_all(&cfg.download_dir).await?;
     let cleaned =
-        flexible_social_dl::core::manager::cleanup_temp_artifacts(&cfg.download_dir).await;
+        social_media_flexible::core::manager::cleanup_temp_artifacts(&cfg.download_dir).await;
     if cleaned > 0 {
         tracing::info!("Cleaned up {cleaned} leftover temp artifact(s)");
     }
 
-    let state = flexible_social_dl::api::state::AppState::new(cfg.clone(), store)?;
+    let state = social_media_flexible::api::state::AppState::new(cfg.clone(), store)?;
     let manager = state.manager.clone();
 
-    match flexible_social_dl::core::retention::prune_storage(
+    match social_media_flexible::core::retention::prune_storage(
         &manager,
         &cfg.download_dir,
         cfg.file_ttl_hours,
@@ -55,7 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let (retention_cancel, retention_token) = flexible_social_dl::core::cancel::cancel_pair();
+    let (retention_cancel, retention_token) = social_media_flexible::core::cancel::cancel_pair();
     let retention_manager = manager.clone();
     let retention_dir = cfg.download_dir.clone();
     let retention_ttl = cfg.file_ttl_hours;
@@ -69,7 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokio::select! {
                 _ = retention_token.cancelled() => break,
                 _ = ticker.tick() => {
-                    match flexible_social_dl::core::retention::prune_storage(
+                    match social_media_flexible::core::retention::prune_storage(
                         &retention_manager,
                         &retention_dir,
                         retention_ttl,
@@ -104,7 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("Server running at http://{addr}");
 
-    let app = flexible_social_dl::build_router(state);
+    let app = social_media_flexible::build_router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
