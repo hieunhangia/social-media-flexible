@@ -85,15 +85,17 @@ async fn index_serves_embedded_html() {
         .expect("body")
         .to_bytes();
     let html = std::str::from_utf8(&body).expect("utf8");
-    assert!(html.contains("social-media-flexible"));
+    assert!(html.contains("Tải Media"));
     assert!(html.contains("id=\"download-form\""));
     assert!(html.contains("id=\"jobs-list\""));
     assert!(html.contains("id=\"settings-panel\""));
-    assert!(html.contains("id=\"gallerydl-status\""));
-    assert!(html.contains("id=\"deno-status\""));
-    assert!(html.contains("id=\"storage-status\""));
-    assert!(html.contains("id=\"storage-path-value\""));
-    assert!(html.contains("id=\"storage-usage-value\""));
+    assert!(html.contains("id=\"connection-status\""));
+    assert!(!html.contains("yt-dlp"));
+    assert!(!html.contains("gallery-dl"));
+    assert!(!html.contains("ffmpeg"));
+    assert!(!html.contains("deno"));
+    assert!(!html.contains("API_TOKEN"));
+    assert!(!html.contains("storage-path-value"));
 }
 
 #[tokio::test]

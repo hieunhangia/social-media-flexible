@@ -6,15 +6,15 @@ const MAX_PAYLOAD_ITEMS = 50;
 
 export function decodeBase64Url(encoded) {
   if (typeof encoded !== "string" || !encoded) {
-    throw new Error("Thiếu dữ liệu payload.");
+    throw new Error("Thiếu thông tin nội dung cần tải.");
   }
   if (!/^[A-Za-z0-9\-_]+$/.test(encoded)) {
-    throw new Error("Dữ liệu payload chứa ký tự không hợp lệ.");
+    throw new Error("Liên kết không hợp lệ. Vui lòng mở lại từ trình duyệt.");
   }
   const padded = encoded.replace(/-/g, "+").replace(/_/g, "/");
   const mod = padded.length % 4;
   if (mod === 1) {
-    throw new Error("Độ dài payload không hợp lệ.");
+    throw new Error("Liên kết không hợp lệ. Vui lòng mở lại từ trình duyệt.");
   }
   const base64 = mod === 0 ? padded : padded + "=".repeat(4 - mod);
   const binary = atob(base64);
@@ -84,12 +84,12 @@ function sanitizeItem(raw) {
   const label =
     normalizeOptionalString(raw.label, 100) ||
     (mediaKind === "video"
-      ? `${height > 0 ? `${height}p` : delivery === "manifest_ffmpeg" ? "Stream" : "Video"}${audioUrl ? " HD+AUDIO" : ""}`
+      ? height > 0
+        ? `Video ${height}p`
+        : "Video"
       : mediaKind === "audio"
-        ? "Audio"
-        : width > 0 && height > 0
-          ? `${width}×${height}`
-          : "Image");
+        ? "Âm thanh"
+        : "Hình ảnh");
 
   return {
     url,
@@ -110,31 +110,46 @@ function sanitizeItem(raw) {
 export function decodeCaptureHash(hash) {
   const rawHash = typeof hash === "string" ? hash.trim() : "";
   if (!rawHash || rawHash === "#") {
-    return { ok: false, error: "Không tìm thấy thông tin media trong đường dẫn (/capture#payload=...)." };
+    return {
+      ok: false,
+      error: "Không tìm thấy nội dung cần tải. Vui lòng mở lại từ trình duyệt của bạn.",
+    };
   }
   const stripped = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
   const params = new URLSearchParams(stripped);
   const encoded = params.get("payload");
   if (!encoded) {
-    return { ok: false, error: "Đường dẫn thiếu tham số payload." };
+    return {
+      ok: false,
+      error: "Liên kết không có thông tin nội dung. Vui lòng mở lại từ trình duyệt.",
+    };
   }
 
   let jsonText;
   try {
     jsonText = decodeBase64Url(encoded);
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : "Không thể giải mã payload." };
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Không thể đọc thông tin nội dung.",
+    };
   }
 
   let raw;
   try {
     raw = JSON.parse(jsonText);
   } catch {
-    return { ok: false, error: "Payload JSON không hợp lệ." };
+    return {
+      ok: false,
+      error: "Liên kết không hợp lệ hoặc đã bị hỏng. Vui lòng thử lại.",
+    };
   }
 
   if (!raw || typeof raw !== "object" || !isSafeHttpUrl(raw.source_url)) {
-    return { ok: false, error: "source_url trong payload không hợp lệ (chỉ hỗ trợ http/https)." };
+    return {
+      ok: false,
+      error: "Đường dẫn trang nguồn không hợp lệ. Vui lòng thử lại.",
+    };
   }
 
   const sourceUrl = raw.source_url.trim();
@@ -179,32 +194,31 @@ function extFromUrl(url) {
 
 export function inferMediaFormat(item) {
   if (!item || typeof item !== "object") {
-    return "MEDIA";
+    return "Tệp tin";
   }
-  const cleanUrl = (item.url || "").split(/[?#]/, 1)[0].toLowerCase();
-  if (item.delivery === "manifest_ffmpeg") {
-    if (cleanUrl.endsWith(".mpd") || item.mime_type === "application/dash+xml") {
-      return "DASH (.mpd → MP4)";
-    }
-    return "HLS (.m3u8 → MP4)";
+  if (item.delivery === "manifest_ffmpeg" || item.audio_url) {
+    return "Video MP4";
   }
   const primaryExt =
     (item.filename_hint && extFromUrl(`https://x/${item.filename_hint}`)) || extFromUrl(item.url);
-  if (item.audio_url) {
-    const audioExt = extFromUrl(item.audio_url) || "M4A";
-    return `${primaryExt || "MP4"} + ${audioExt} (Remux)`;
+  if (item.media_kind === "image") {
+    return primaryExt && primaryExt.length <= 5 ? `Hình ảnh ${primaryExt}` : "Hình ảnh";
+  }
+  if (item.media_kind === "audio") {
+    return primaryExt && primaryExt.length <= 5 ? `Âm thanh ${primaryExt}` : "Âm thanh";
   }
   if (primaryExt && primaryExt.length <= 5) {
-    return primaryExt;
+    return `Video ${primaryExt}`;
   }
   if (item.mime_type && item.mime_type.includes("/")) {
     const sub = item.mime_type.split("/", 2)[1].toLowerCase();
-    if (sub === "mpeg") return "MP3";
-    if (sub === "quicktime") return "MOV";
-    if (sub === "x-matroska") return "MKV";
-    return sub.replace(/^x-/, "").toUpperCase();
+    if (sub === "mpeg") return "Âm thanh MP3";
+    if (sub === "quicktime") return "Video MOV";
+    if (sub === "x-matroska") return "Video MKV";
+    const clean = sub.replace(/^x-/, "").toUpperCase();
+    return clean.length <= 5 ? `Video ${clean}` : "Video";
   }
-  return item.media_kind === "audio" ? "AUDIO" : item.media_kind === "image" ? "IMAGE" : "VIDEO";
+  return "Video";
 }
 
 export function summarizeCaptureMedia(payload) {
@@ -213,8 +227,8 @@ export function summarizeCaptureMedia(payload) {
   if (items.length === 0) {
     return {
       lane: "server",
-      laneLabel: "Server (yt-dlp / gallery-dl)",
-      kindLabel: "Tự động phân tích từ URL",
+      laneLabel: "Tự động lấy từ đường dẫn",
+      kindLabel: "Tự động nhận diện",
       itemCount: 0,
       totalKnownBytes: 0,
       hasManifest: false,
@@ -239,22 +253,14 @@ export function summarizeCaptureMedia(payload) {
     else videoCount += 1;
   }
 
-  const laneLabel = hasManifest
-    ? "HLS / DASH (FFmpeg)"
-    : hasDashAudio
-      ? "Direct + Remux (FFmpeg)"
-      : "Direct (Đa luồng 8 kết nối)";
+  const laneLabel = "Sẵn sàng tải về";
 
   let kindLabel;
   if (items.length > 1) {
-    if (imageCount === items.length) kindLabel = `Album ảnh (${items.length} ảnh)`;
-    else kindLabel = `Nhiều tệp (${items.length} mục)`;
+    if (imageCount === items.length) kindLabel = `Album ${items.length} ảnh`;
+    else kindLabel = `${items.length} mục`;
   } else if (videoCount === 1) {
-    kindLabel = hasManifest
-      ? "Video Stream"
-      : hasDashAudio
-        ? "Video HD+AUDIO"
-        : "Video";
+    kindLabel = "Video";
   } else if (audioCount === 1) {
     kindLabel = "Âm thanh";
   } else {
@@ -275,11 +281,10 @@ export function summarizeCaptureMedia(payload) {
 
 export function buildCreateJobBody(payload, { titleOverride, selectedIndices } = {}) {
   if (!payload || !isSafeHttpUrl(payload.source_url)) {
-    throw new Error("Payload không hợp lệ.");
+    throw new Error("Thông tin đường dẫn không hợp lệ.");
   }
 
-  const titleCandidate =
-    titleOverride !== undefined ? titleOverride : payload.title;
+  const titleCandidate = titleOverride !== undefined ? titleOverride : payload.title;
   const title = normalizeOptionalString(titleCandidate, 300);
 
   const items = Array.isArray(payload.items) ? payload.items : [];
@@ -295,7 +300,7 @@ export function buildCreateJobBody(payload, { titleOverride, selectedIndices } =
     : items.map((_, idx) => idx);
 
   if (indices.length === 0) {
-    throw new Error("Vui lòng chọn ít nhất 1 media để tải.");
+    throw new Error("Vui lòng chọn ít nhất một mục để tải.");
   }
 
   const direct_items = indices.map((idx) => {

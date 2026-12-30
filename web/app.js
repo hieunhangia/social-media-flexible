@@ -6,21 +6,22 @@ import {
   deleteJob,
   fetchJobArchiveLink,
   fetchJobFileLink,
-  fetchSystemStatus,
   getStoredToken,
   listJobs,
   retryJob,
   setStoredToken,
-  updateYtdlp,
 } from "/static/api.js";
 import {
   detectPlatformClient,
+  displayUrl,
   formatBytes,
-  formatDurationSeconds,
   formatExpiryCountdown,
   formatRelativeTime,
   formatSpeed,
+  friendlyErrorMessage,
+  friendlyFileType,
   isSafeHttpUrl,
+  platformLabel,
   statusLabel,
 } from "/static/format.js";
 
@@ -41,22 +42,13 @@ const state = {
 };
 
 const els = {
-  wsStatus: document.getElementById("ws-status"),
-  ytdlpStatus: document.getElementById("ytdlp-status"),
-  gallerydlStatus: document.getElementById("gallerydl-status"),
-  ffmpegStatus: document.getElementById("ffmpeg-status"),
-  denoStatus: document.getElementById("deno-status"),
-  storageStatus: document.getElementById("storage-status"),
-  btnUpdateYtdlp: document.getElementById("btn-update-ytdlp"),
+  connectionStatus: document.getElementById("connection-status"),
   btnSettings: document.getElementById("btn-settings"),
   settingsPanel: document.getElementById("settings-panel"),
   settingsAlert: document.getElementById("settings-alert"),
   inputToken: document.getElementById("input-token"),
   btnToggleToken: document.getElementById("btn-toggle-token"),
   btnSaveToken: document.getElementById("btn-save-token"),
-  storagePathValue: document.getElementById("storage-path-value"),
-  serverVersion: document.getElementById("server-version"),
-  storageUsageValue: document.getElementById("storage-usage-value"),
   downloadForm: document.getElementById("download-form"),
   inputUrl: document.getElementById("input-url"),
   inputTitle: document.getElementById("input-title"),
@@ -76,7 +68,7 @@ const els = {
   },
 };
 
-function showToast(message, variant = "info", durationMs = 4500) {
+function showToast(message, variant = "info", durationMs = 4000) {
   const toast = document.createElement("div");
   toast.className = `toast ${variant}`;
   toast.textContent = message;
@@ -86,25 +78,12 @@ function showToast(message, variant = "info", durationMs = 4500) {
   }, durationMs);
 }
 
-function setWsBadge(text, variant = "") {
-  els.wsStatus.textContent = text;
-  els.wsStatus.className = variant ? `badge ${variant}` : "badge";
-}
-
-function setBinaryBadge(el, label, status) {
-  if (!status) {
-    el.textContent = `${label}: —`;
-    el.className = "badge";
-    return;
+function setConnectionStatus(text, variant = "") {
+  const textEl = els.connectionStatus.querySelector(".status-text");
+  if (textEl) {
+    textEl.textContent = text;
   }
-  if (status.available) {
-    const versionText = status.version ? ` ${status.version}` : " OK";
-    el.textContent = `${label}:${versionText}`;
-    el.className = "badge ok";
-  } else {
-    el.textContent = `${label}: thiếu`;
-    el.className = "badge err";
-  }
+  els.connectionStatus.className = variant ? `status-pill ${variant}` : "status-pill";
 }
 
 function setSettingsOpen(open) {
@@ -159,10 +138,8 @@ function closeSocket() {
 function handleAuthFailure(message) {
   state.authError = true;
   closeSocket();
-  setWsBadge("Lỗi xác thực", "err");
-  showSettingsAlert(
-    message || "API Token không hợp lệ (401). Vui lòng nhập đúng token và nhấn Lưu & Kết nối lại.",
-  );
+  setConnectionStatus("Cần mã truy cập", "err");
+  showSettingsAlert(message || "Mã truy cập chưa đúng. Vui lòng kiểm tra và nhập lại.");
   setSettingsOpen(true);
   renderJobs();
 }
@@ -189,13 +166,13 @@ function connectWebSocket() {
     return;
   }
   closeSocket();
-  setWsBadge("Đang kết nối...", "warn");
+  setConnectionStatus("Đang kết nối", "warn");
 
   let socket;
   try {
     socket = new WebSocket(buildWsUrl(getStoredToken()));
   } catch {
-    setWsBadge("Server Offline", "err");
+    setConnectionStatus("Mất kết nối", "err");
     scheduleReconnect();
     return;
   }
@@ -205,7 +182,7 @@ function connectWebSocket() {
   socket.onopen = () => {
     if (state.ws !== socket) return;
     state.reconnectAttempt = 0;
-    setWsBadge("Trực tuyến", "ok");
+    setConnectionStatus("Sẵn sàng", "ok");
   };
 
   socket.onmessage = (event) => {
@@ -238,7 +215,7 @@ function connectWebSocket() {
   socket.onerror = () => {
     if (state.ws !== socket) return;
     if (!state.authError) {
-      setWsBadge("Server Offline", "err");
+      setConnectionStatus("Mất kết nối", "err");
     }
   };
 
@@ -248,74 +225,23 @@ function connectWebSocket() {
     if (state.authError) {
       return;
     }
-    setWsBadge("Server Offline", "err");
+    setConnectionStatus("Mất kết nối", "err");
     scheduleReconnect();
   };
 }
 
 function updatePlatformPill() {
   const platform = detectPlatformClient(els.inputUrl.value);
-  els.detectedPlatform.textContent = platform;
-  els.detectedPlatform.className = `badge platform-${platform}`;
-}
-
-function setStorageBadge(storage) {
-  if (!els.storageStatus) return;
-  if (!storage) {
-    els.storageStatus.textContent = "Lưu trữ tạm: —";
-    els.storageStatus.className = "badge";
+  const label = platformLabel(platform);
+  if (!label) {
+    els.detectedPlatform.hidden = true;
+    els.detectedPlatform.textContent = "";
+    els.detectedPlatform.className = "badge platform-badge";
     return;
   }
-  if (storage.healthy) {
-    els.storageStatus.textContent = "Lưu trữ tạm: OK";
-    els.storageStatus.className = "badge ok";
-  } else {
-    els.storageStatus.textContent = "Lưu trữ tạm: lỗi";
-    els.storageStatus.className = "badge err";
-  }
-}
-
-async function loadSystemStatus() {
-  try {
-    const data = await fetchSystemStatus(getStoredToken());
-    clearAuthFailure();
-    els.serverVersion.value = data.version || "—";
-    setBinaryBadge(els.ytdlpStatus, "yt-dlp", data.binaries?.yt_dlp);
-    setBinaryBadge(els.gallerydlStatus, "gallery-dl", data.binaries?.gallery_dl);
-    setBinaryBadge(els.ffmpegStatus, "ffmpeg", data.binaries?.ffmpeg);
-    setBinaryBadge(els.denoStatus, "deno", data.binaries?.deno);
-    setStorageBadge(data.storage);
-    if (data.storage) {
-      els.storagePathValue.value = data.storage.root_dir || "—";
-      const used = Number(data.storage.used_bytes) || 0;
-      const fileCount = Number(data.storage.file_count) || 0;
-      const maxMb = Number(data.storage.max_storage_mb) || 0;
-      const ttlSecs = Number(data.storage.file_ttl_seconds) || 0;
-      const maxLabel = maxMb > 0 ? formatBytes(maxMb * 1024 * 1024) : "Không giới hạn";
-      const ttlLabel = formatDurationSeconds(ttlSecs);
-      els.storageUsageValue.value = `${formatBytes(used)} (${fileCount} tệp) / ${maxLabel} (Hạn: ${ttlLabel})`;
-    } else {
-      els.storagePathValue.value = "—";
-      els.storageUsageValue.value = "—";
-    }
-    return true;
-  } catch (err) {
-    if (err instanceof ApiError && err.status === 401) {
-      handleAuthFailure();
-      return false;
-    }
-    setBinaryBadge(els.ytdlpStatus, "yt-dlp", null);
-    setBinaryBadge(els.gallerydlStatus, "gallery-dl", null);
-    setBinaryBadge(els.ffmpegStatus, "ffmpeg", null);
-    setBinaryBadge(els.denoStatus, "deno", null);
-    setStorageBadge(null);
-    els.storagePathValue.value = "—";
-    els.storageUsageValue.value = "—";
-    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-      setWsBadge("Server Offline", "err");
-    }
-    return false;
-  }
+  els.detectedPlatform.textContent = label;
+  els.detectedPlatform.className = `badge platform-badge platform-${platform}`;
+  els.detectedPlatform.hidden = false;
 }
 
 async function loadJobs() {
@@ -337,7 +263,10 @@ async function loadJobs() {
       handleAuthFailure();
       return false;
     }
-    showToast(`Không tải được danh sách tác vụ: ${err.message}`, "err");
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      setConnectionStatus("Mất kết nối", "err");
+    }
+    showToast("Không tải được danh sách. Vui lòng thử lại sau.", "err");
     renderJobs();
     return false;
   }
@@ -365,9 +294,9 @@ function updateFilterCounts(allJobs) {
   els.countEls.failed.textContent = String(failed);
 }
 
-function createBadge(text, extraClass) {
+function createBadge(text, extraClass = "") {
   const span = document.createElement("span");
-  span.className = `badge ${extraClass}`;
+  span.className = extraClass ? `badge ${extraClass}` : "badge";
   span.textContent = text;
   return span;
 }
@@ -397,7 +326,7 @@ async function triggerTempDownload(fetchLinkFn, fallbackFilename) {
   try {
     const link = await fetchLinkFn();
     if (!link || !link.url) {
-      showToast("Không lấy được liên kết tải xuống.", "err");
+      showToast("Không lấy được tệp tải về. Vui lòng thử lại.", "err");
       return;
     }
     const anchor = document.createElement("a");
@@ -408,18 +337,18 @@ async function triggerTempDownload(fetchLinkFn, fallbackFilename) {
     anchor.click();
     anchor.remove();
     const mins = Math.max(1, Math.ceil((Number(link.expires_in_seconds) || 0) / 60));
-    showToast(`Đang tải file (link còn hiệu lực ~${mins} phút).`, "ok");
+    showToast(`Đang tải về máy (liên kết có hiệu lực ~${mins} phút).`, "ok");
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
       handleAuthFailure();
       return;
     }
     if (err instanceof ApiError && err.status === 410) {
-      showToast("File và link tải đã hết hạn và bị xóa khỏi hệ thống.", "warn");
+      showToast("Tệp này đã hết thời gian lưu và được dọn dẹp.", "warn");
       void loadJobs();
       return;
     }
-    showToast(`Không thể tải file: ${err.message}`, "err");
+    showToast("Không thể tải tệp lúc này. Vui lòng thử lại.", "err");
   }
 }
 
@@ -427,7 +356,7 @@ async function copyTempLink(fetchLinkFn) {
   try {
     const link = await fetchLinkFn();
     if (!link || !link.url) {
-      showToast("Không lấy được liên kết tải xuống.", "err");
+      showToast("Không lấy được liên kết chia sẻ.", "err");
       return;
     }
     const absUrl = new URL(link.url, window.location.origin).toString();
@@ -444,18 +373,18 @@ async function copyTempLink(fetchLinkFn) {
       textarea.remove();
     }
     const mins = Math.max(1, Math.ceil((Number(link.expires_in_seconds) || 0) / 60));
-    showToast(`Đã sao chép link tạm (hết hạn sau ~${mins} phút).`, "ok");
+    showToast(`Đã sao chép liên kết (có hiệu lực ~${mins} phút).`, "ok");
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
       handleAuthFailure();
       return;
     }
     if (err instanceof ApiError && err.status === 410) {
-      showToast("File và link tải đã hết hạn và bị xóa khỏi hệ thống.", "warn");
+      showToast("Tệp này đã hết thời gian lưu và được dọn dẹp.", "warn");
       void loadJobs();
       return;
     }
-    showToast(`Không thể sao chép link: ${err.message}`, "err");
+    showToast("Không thể sao chép liên kết. Vui lòng thử lại.", "err");
   }
 }
 
@@ -464,7 +393,12 @@ function buildJobCard(job) {
   card.className = "job-card";
   card.dataset.jobId = job.id;
 
-  // Top row: title/url + badges
+  const status = job.status || "queued";
+  const platform = job.platform || "unknown";
+  const pLabel = platformLabel(platform);
+  const expiry = formatExpiryCountdown(job.expires_at_ms);
+
+  // Header row: title + source link + status badges
   const top = document.createElement("div");
   top.className = "job-top";
 
@@ -474,112 +408,127 @@ function buildJobCard(job) {
   const hasTitle = typeof job.title === "string" && job.title.trim() !== "";
   const titleEl = document.createElement("div");
   titleEl.className = "job-title";
-  titleEl.textContent = hasTitle ? job.title.trim() : job.source_url;
+  titleEl.textContent = hasTitle ? job.title.trim() : displayUrl(job.source_url);
   titleBlock.appendChild(titleEl);
 
-  if (isSafeHttpUrl(job.source_url)) {
+  if (hasTitle && isSafeHttpUrl(job.source_url)) {
+    const metaLine = document.createElement("div");
+    metaLine.className = "job-meta-line";
     const link = document.createElement("a");
     link.className = "job-url";
     link.href = job.source_url;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
-    link.textContent = job.source_url;
-    titleBlock.appendChild(link);
-  } else {
-    const rawUrl = document.createElement("span");
-    rawUrl.className = "job-url";
-    rawUrl.textContent = job.source_url || "";
-    titleBlock.appendChild(rawUrl);
+    link.textContent = displayUrl(job.source_url);
+    link.title = job.source_url;
+    metaLine.appendChild(link);
+    titleBlock.appendChild(metaLine);
+  } else if (isSafeHttpUrl(job.source_url) && !hasTitle) {
+    const metaLine = document.createElement("div");
+    metaLine.className = "job-meta-line";
+    const link = document.createElement("a");
+    link.className = "job-url";
+    link.href = job.source_url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = "Mở trang gốc ↗";
+    metaLine.appendChild(link);
+    titleBlock.appendChild(metaLine);
   }
 
   const badges = document.createElement("div");
   badges.className = "job-badges";
-  const platform = job.platform || "unknown";
-  const lane = job.lane || "server";
-  const status = job.status || "queued";
-  const expiry = formatExpiryCountdown(job.expires_at_ms);
-  badges.appendChild(createBadge(platform, `platform-${platform}`));
-  badges.appendChild(createBadge(lane, `lane-${lane}`));
-  badges.appendChild(createBadge(statusLabel(status), `status-${status}`));
-  if (expiry.text) {
-    const expiryVariant = expiry.expired ? "err" : expiry.urgent ? "warn" : "";
-    badges.appendChild(createBadge(expiry.text, expiryVariant));
+  if (pLabel) {
+    badges.appendChild(createBadge(pLabel, `platform-${platform}`));
   }
+  badges.appendChild(createBadge(statusLabel(status), `status-${status} has-dot`));
 
   top.appendChild(titleBlock);
   top.appendChild(badges);
   card.appendChild(top);
 
-  // Progress bar & stats
-  const progressWrap = document.createElement("div");
-  progressWrap.className = "progress-wrap";
+  // Progress bar only while active
+  if (ACTIVE_STATUSES.has(status)) {
+    const progressWrap = document.createElement("div");
+    progressWrap.className = "progress-wrap";
 
-  const totalBytes =
-    typeof job.total_bytes === "number" && Number.isFinite(job.total_bytes) && job.total_bytes > 0
-      ? job.total_bytes
-      : null;
-  const downloadedBytes =
-    typeof job.downloaded_bytes === "number" && Number.isFinite(job.downloaded_bytes)
-      ? Math.max(0, job.downloaded_bytes)
-      : 0;
-  const rawPct = Number(job.progress_percent);
-  const clampedPct = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : 0;
+    const totalBytes =
+      typeof job.total_bytes === "number" && Number.isFinite(job.total_bytes) && job.total_bytes > 0
+        ? job.total_bytes
+        : null;
+    const downloadedBytes =
+      typeof job.downloaded_bytes === "number" && Number.isFinite(job.downloaded_bytes)
+        ? Math.max(0, job.downloaded_bytes)
+        : 0;
+    const rawPct = Number(job.progress_percent);
+    const clampedPct = Number.isFinite(rawPct) ? Math.min(100, Math.max(0, rawPct)) : 0;
+    const isIndeterminate =
+      status === "queued" || status === "extracting" || status === "remuxing" || totalBytes === null;
 
-  const track = document.createElement("div");
-  track.className = "progress-track";
-  const fill = document.createElement("div");
-  fill.className = `progress-fill status-${status}`;
-  fill.style.width = `${status === "completed" ? 100 : clampedPct}%`;
-  track.appendChild(fill);
-  progressWrap.appendChild(track);
+    const track = document.createElement("div");
+    track.className = "progress-track";
+    const fill = document.createElement("div");
+    fill.className = isIndeterminate ? "progress-fill indeterminate" : "progress-fill";
+    if (!isIndeterminate) {
+      fill.style.width = `${clampedPct}%`;
+    }
+    track.appendChild(fill);
+    progressWrap.appendChild(track);
 
-  const meta = document.createElement("div");
-  meta.className = "progress-meta";
+    const meta = document.createElement("div");
+    meta.className = "progress-meta";
 
-  const stats = document.createElement("div");
-  stats.className = "progress-stats";
+    const stats = document.createElement("div");
+    stats.className = "progress-stats";
 
-  const sizeSpan = document.createElement("span");
-  if (totalBytes !== null) {
-    sizeSpan.textContent = `${formatBytes(downloadedBytes)} / ${formatBytes(totalBytes)} (${clampedPct.toFixed(1)}%)`;
-  } else if (status === "completed") {
-    sizeSpan.textContent = `${formatBytes(downloadedBytes)} (100%)`;
-  } else {
-    sizeSpan.textContent = `${formatBytes(downloadedBytes)} / ?`;
+    const detailSpan = document.createElement("span");
+    if (status === "queued") {
+      detailSpan.textContent = "Đang trong hàng chờ...";
+    } else if (status === "extracting") {
+      detailSpan.textContent = "Đang tìm nội dung tải về...";
+    } else if (status === "remuxing") {
+      detailSpan.textContent = "Đang hoàn thiện tệp...";
+    } else if (totalBytes !== null) {
+      detailSpan.textContent = `${formatBytes(downloadedBytes)} / ${formatBytes(totalBytes)} (${Math.round(clampedPct)}%)`;
+    } else if (downloadedBytes > 0) {
+      detailSpan.textContent = `Đã tải ${formatBytes(downloadedBytes)}`;
+    } else {
+      detailSpan.textContent = "Đang bắt đầu tải...";
+    }
+    stats.appendChild(detailSpan);
+
+    const speedText = formatSpeed(job.speed_bps);
+    if (speedText && status === "downloading") {
+      const speedSpan = document.createElement("span");
+      speedSpan.textContent = speedText;
+      stats.appendChild(speedSpan);
+    }
+
+    meta.appendChild(stats);
+    progressWrap.appendChild(meta);
+    card.appendChild(progressWrap);
   }
-  stats.appendChild(sizeSpan);
 
-  const speedSpan = document.createElement("span");
-  speedSpan.textContent = `Tốc độ: ${formatSpeed(job.speed_bps)}`;
-  stats.appendChild(speedSpan);
-
-  const timeSpan = document.createElement("span");
-  timeSpan.textContent = formatRelativeTime(job.created_at_ms);
-
-  meta.appendChild(stats);
-  meta.appendChild(timeSpan);
-  progressWrap.appendChild(meta);
-  card.appendChild(progressWrap);
-
-  // Error message
-  if (job.error_message) {
+  // Friendly error message
+  if (status === "failed") {
     const errEl = document.createElement("div");
     errEl.className = "job-error";
-    errEl.textContent = job.error_message;
+    errEl.textContent = friendlyErrorMessage(job.error_message);
     card.appendChild(errEl);
   }
 
-  // Output files (stored locally inside the container with 1h expiry)
+  // Output files
   const outputs = Array.isArray(job.output_files) ? job.output_files : [];
   if (outputs.length > 0 && !expiry.expired) {
     const outBox = document.createElement("div");
     outBox.className = "job-outputs";
+
     if (outputs.length > 1) {
       const outHeader = document.createElement("div");
       outHeader.className = "job-outputs-header";
 
       const countSpan = document.createElement("span");
-      countSpan.textContent = `${outputs.length} tệp`;
+      countSpan.textContent = `${outputs.length} tệp đã sẵn sàng`;
 
       const headerActions = document.createElement("div");
       headerActions.className = "job-output-actions";
@@ -590,7 +539,7 @@ function buildJobCard(job) {
         }),
       );
       headerActions.appendChild(
-        createActionButton("Copy link .zip", "btn-ghost", `copy-zip:${job.id}`, async () => {
+        createActionButton("Sao chép liên kết", "btn-ghost", `copy-zip:${job.id}`, async () => {
           await copyTempLink(() => fetchJobArchiveLink(getStoredToken(), job.id));
         }),
       );
@@ -599,6 +548,7 @@ function buildJobCard(job) {
       outHeader.appendChild(headerActions);
       outBox.appendChild(outHeader);
     }
+
     outputs.forEach((file, idx) => {
       const row = document.createElement("div");
       row.className = "job-output-row";
@@ -606,17 +556,17 @@ function buildJobCard(job) {
       const info = document.createElement("div");
       info.className = "job-output-info";
 
-      const fileName = file?.filename || `file_${idx}`;
+      const fileName = file?.filename || `tep_${idx + 1}`;
       const sizeText = formatBytes(file?.size_bytes || 0);
-      const mimeText = file?.content_type || "application/octet-stream";
+      const kindText = friendlyFileType(file?.content_type, fileName);
 
       const nameEl = document.createElement("div");
       nameEl.className = "job-output-name";
       nameEl.textContent = fileName;
 
       const metaEl = document.createElement("div");
-      metaEl.className = "job-output-path";
-      metaEl.textContent = `${sizeText} · ${mimeText}`;
+      metaEl.className = "job-output-meta";
+      metaEl.textContent = `${sizeText} · ${kindText}`;
 
       info.appendChild(nameEl);
       info.appendChild(metaEl);
@@ -625,7 +575,7 @@ function buildJobCard(job) {
       rowActions.className = "job-output-actions";
 
       rowActions.appendChild(
-        createActionButton("Tải về máy", "btn-primary", `dl:${job.id}:${idx}`, async () => {
+        createActionButton("Tải về", "btn-primary", `dl:${job.id}:${idx}`, async () => {
           await triggerTempDownload(
             () => fetchJobFileLink(getStoredToken(), job.id, idx),
             fileName,
@@ -633,7 +583,7 @@ function buildJobCard(job) {
         }),
       );
       rowActions.appendChild(
-        createActionButton("Copy link", "btn-ghost", `copy:${job.id}:${idx}`, async () => {
+        createActionButton("Sao chép liên kết", "btn-ghost", `copy:${job.id}:${idx}`, async () => {
           await copyTempLink(() => fetchJobFileLink(getStoredToken(), job.id, idx));
         }),
       );
@@ -642,49 +592,78 @@ function buildJobCard(job) {
       row.appendChild(rowActions);
       outBox.appendChild(row);
     });
+
     card.appendChild(outBox);
   } else if (status === "completed") {
     const expiredBox = document.createElement("div");
     expiredBox.className = "job-expired";
-    expiredBox.textContent = "File và link tải đã hết hạn và được xóa tự động khỏi hệ thống.";
+    expiredBox.textContent = "Tệp này đã hết thời gian lưu và được tự động dọn dẹp.";
     card.appendChild(expiredBox);
   }
 
-  // Actions
+  // Footer: timestamp, expiry note & actions
+  const footer = document.createElement("div");
+  footer.className = "job-footer";
+
+  const timeInfo = document.createElement("div");
+  timeInfo.className = "job-time";
+  const relTime = formatRelativeTime(job.created_at_ms);
+  if (relTime) {
+    const createdSpan = document.createElement("span");
+    createdSpan.textContent = relTime;
+    timeInfo.appendChild(createdSpan);
+  }
+  if (outputs.length > 0 && expiry.text) {
+    if (relTime) {
+      const dot = document.createElement("span");
+      dot.textContent = "·";
+      dot.setAttribute("aria-hidden", "true");
+      timeInfo.appendChild(dot);
+    }
+    const expSpan = document.createElement("span");
+    expSpan.className = expiry.expired
+      ? "expiry-text expired"
+      : expiry.urgent
+        ? "expiry-text urgent"
+        : "expiry-text";
+    expSpan.textContent = expiry.text;
+    timeInfo.appendChild(expSpan);
+  }
+
   const actions = document.createElement("div");
   actions.className = "job-actions";
 
   if (ACTIVE_STATUSES.has(status)) {
     actions.appendChild(
-      createActionButton("Hủy", "btn-warn", `cancel:${job.id}`, async () => {
+      createActionButton("Hủy", "btn-ghost", `cancel:${job.id}`, async () => {
         try {
           const updated = await cancelJob(getStoredToken(), job.id);
           if (updated?.id) state.jobsById.set(updated.id, updated);
-          showToast("Đã gửi yêu cầu hủy tác vụ.", "info");
+          showToast("Đã hủy.", "info");
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) {
             handleAuthFailure();
             return;
           }
-          showToast(`Không thể hủy tác vụ: ${err.message}`, "err");
+          showToast("Không thể hủy lúc này. Vui lòng thử lại.", "err");
         }
       }),
     );
   }
 
-  if (RETRYABLE_STATUSES.has(status) && lane === "server") {
+  if (RETRYABLE_STATUSES.has(status) && job.lane === "server") {
     actions.appendChild(
       createActionButton("Thử lại", "btn-secondary", `retry:${job.id}`, async () => {
         try {
           const updated = await retryJob(getStoredToken(), job.id);
           if (updated?.id) state.jobsById.set(updated.id, updated);
-          showToast("Đã đưa tác vụ vào hàng đợi tải lại.", "ok");
+          showToast("Đã thêm lại vào hàng chờ.", "ok");
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) {
             handleAuthFailure();
             return;
           }
-          showToast(`Không thể thử lại tác vụ: ${err.message}`, "err");
+          showToast("Không thể thử lại lúc này. Vui lòng thử lại.", "err");
         }
       }),
     );
@@ -692,33 +671,31 @@ function buildJobCard(job) {
 
   const hasLiveFiles = outputs.length > 0 && !expiry.expired;
   actions.appendChild(
-    createActionButton("Xóa", hasLiveFiles ? "btn-danger" : "btn-ghost", `delete:${job.id}`, async () => {
+    createActionButton("Xóa", "btn-danger-ghost", `delete:${job.id}`, async () => {
       if (hasLiveFiles) {
         const confirmed = window.confirm(
-          `Xóa tác vụ và ${outputs.length} file tạm trên máy chủ?`,
+          `Xóa mục này và ${outputs.length} tệp đi kèm?`,
         );
         if (!confirmed) return;
       }
       try {
         await deleteJob(getStoredToken(), job.id);
         state.jobsById.delete(job.id);
-        showToast(
-          hasLiveFiles
-            ? "Đã xóa tác vụ và file tạm trên máy chủ."
-            : "Đã xóa tác vụ khỏi danh sách.",
-          hasLiveFiles ? "ok" : "info",
-        );
+        showToast("Đã xóa.", "ok");
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           handleAuthFailure();
           return;
         }
-        showToast(`Không thể xóa tác vụ: ${err.message}`, "err");
+        showToast("Không thể xóa lúc này. Vui lòng thử lại.", "err");
       }
     }),
   );
 
-  card.appendChild(actions);
+  footer.appendChild(timeInfo);
+  footer.appendChild(actions);
+  card.appendChild(footer);
+
   return card;
 }
 
@@ -732,8 +709,7 @@ function renderJobs() {
   els.jobsList.replaceChildren();
 
   if (state.authError && allJobs.length === 0) {
-    els.jobsEmpty.textContent =
-      "Cần API Token hợp lệ để xem và quản lý tác vụ. Vui lòng cập nhật trong phần Cài đặt.";
+    els.jobsEmpty.textContent = "Vui lòng nhập mã truy cập ở trên để xem và tải nội dung của bạn.";
     els.jobsEmpty.className = "empty-state auth-required";
     els.jobsEmpty.hidden = false;
     return;
@@ -741,10 +717,10 @@ function renderJobs() {
 
   if (visibleJobs.length === 0) {
     const filterMessages = {
-      all: "Chưa có tác vụ tải xuống nào. Dán URL ở trên để bắt đầu.",
-      active: "Không có tác vụ nào đang chạy.",
-      completed: "Chưa có tác vụ nào hoàn thành.",
-      failed: "Không có tác vụ lỗi hoặc đã hủy.",
+      all: "Chưa có nội dung nào. Dán đường dẫn ở trên để bắt đầu.",
+      active: "Hiện không có mục nào đang xử lý.",
+      completed: "Chưa có mục nào hoàn tất.",
+      failed: "Không có mục nào gặp sự cố.",
     };
     els.jobsEmpty.textContent = filterMessages[state.activeFilter] || filterMessages.all;
     els.jobsEmpty.className = "empty-state";
@@ -775,39 +751,17 @@ function bindEvents() {
     const saved = setStoredToken(els.inputToken.value);
     els.inputToken.value = saved;
     if (!saved) {
-      handleAuthFailure("Chưa có API_TOKEN. Vui lòng nhập API_TOKEN của VPS để kết nối.");
+      handleAuthFailure("Vui lòng nhập mã truy cập để bắt đầu.");
       return;
     }
     clearAuthFailure();
     state.reconnectAttempt = 0;
-    const statusOk = await loadSystemStatus();
-    if (!statusOk && state.authError) return;
-    await loadJobs();
+    const ok = await loadJobs();
+    if (!ok && state.authError) return;
     if (!state.authError) {
+      setSettingsOpen(false);
       connectWebSocket();
-      showToast("Đã lưu token và kết nối lại.", "ok");
-    }
-  });
-
-  els.btnUpdateYtdlp.addEventListener("click", async () => {
-    if (els.btnUpdateYtdlp.disabled) return;
-    const originalText = els.btnUpdateYtdlp.textContent;
-    els.btnUpdateYtdlp.disabled = true;
-    els.btnUpdateYtdlp.textContent = "Đang cập nhật...";
-    try {
-      const res = await updateYtdlp(getStoredToken());
-      const output = res?.output?.trim() || "Đã cập nhật yt-dlp thành công.";
-      showToast(output, "ok", 7000);
-      await loadSystemStatus();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        handleAuthFailure();
-        return;
-      }
-      showToast(`Cập nhật yt-dlp thất bại: ${err.message}`, "err", 7000);
-    } finally {
-      els.btnUpdateYtdlp.disabled = false;
-      els.btnUpdateYtdlp.textContent = originalText;
+      showToast("Đã lưu mã truy cập.", "ok");
     }
   });
 
@@ -824,12 +778,20 @@ function bindEvents() {
     const title = els.inputTitle.value.trim();
 
     if (!isSafeHttpUrl(sourceUrl)) {
-      showFormError("URL không hợp lệ. Chỉ chấp nhận liên kết http:// hoặc https://.");
+      showFormError("Vui lòng dán một đường dẫn hợp lệ (bắt đầu bằng http:// hoặc https://).");
       els.inputUrl.focus();
       return;
     }
 
+    if (!getStoredToken()) {
+      handleAuthFailure("Vui lòng nhập mã truy cập trước khi tải xuống.");
+      els.inputToken.focus();
+      return;
+    }
+
     els.btnSubmit.disabled = true;
+    const originalLabel = els.btnSubmit.textContent;
+    els.btnSubmit.textContent = "Đang gửi...";
     try {
       const job = await createJob(getStoredToken(), {
         source_url: sourceUrl,
@@ -842,15 +804,16 @@ function bindEvents() {
       els.inputUrl.value = "";
       els.inputTitle.value = "";
       updatePlatformPill();
-      showToast("Đã thêm tác vụ tải xuống.", "ok");
+      showToast("Đã thêm vào danh sách tải.", "ok");
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         handleAuthFailure();
         return;
       }
-      showFormError(`Không thể tạo tác vụ: ${err.message}`);
+      showFormError(friendlyErrorMessage(err?.message));
     } finally {
       els.btnSubmit.disabled = false;
+      els.btnSubmit.textContent = originalLabel;
     }
   });
 
@@ -871,7 +834,7 @@ function bindEvents() {
   els.btnRefresh.addEventListener("click", async () => {
     els.btnRefresh.disabled = true;
     try {
-      await Promise.all([loadSystemStatus(), loadJobs()]);
+      await loadJobs();
       if (!state.authError && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
         connectWebSocket();
       }
@@ -888,21 +851,15 @@ async function init() {
   bindEvents();
 
   if (!token) {
-    handleAuthFailure("Chưa có API_TOKEN. Vui lòng nhập API_TOKEN của VPS để kết nối.");
+    handleAuthFailure("Vui lòng nhập mã truy cập để bắt đầu sử dụng.");
     return;
   }
 
-  const statusOk = await loadSystemStatus();
-  if (state.authError) {
-    return;
-  }
   await loadJobs();
   if (state.authError) {
     return;
   }
-  if (statusOk || !state.authError) {
-    connectWebSocket();
-  }
+  connectWebSocket();
   window.setInterval(() => {
     if (!state.authError && state.jobsById.size > 0) {
       renderJobs();

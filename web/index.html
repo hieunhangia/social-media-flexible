@@ -3,163 +3,183 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>social-media-flexible</title>
+    <title>Tải Media</title>
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body>
     <div class="container">
       <header class="header">
-        <div class="header-brand">
-          <h1>social-media-flexible</h1>
-          <div class="status-group">
-            <span id="ws-status" class="badge">Đang kết nối...</span>
-            <span id="ytdlp-status" class="badge">yt-dlp: —</span>
-            <span id="gallerydl-status" class="badge">gallery-dl: —</span>
-            <span id="ffmpeg-status" class="badge">ffmpeg: —</span>
-            <span id="deno-status" class="badge">deno: —</span>
-            <span id="storage-status" class="badge">Lưu trữ tạm: —</span>
-          </div>
-        </div>
+        <a href="/" class="brand" aria-label="Tải Media — Trang chủ">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3v12" />
+              <path d="m7 10 5 5 5-5" />
+              <path d="M5 19h14" />
+            </svg>
+          </span>
+          <span class="brand-name">Tải Media</span>
+        </a>
         <div class="header-actions">
-          <button id="btn-update-ytdlp" type="button" class="btn btn-secondary">
-            Cập nhật yt-dlp
-          </button>
+          <span id="connection-status" class="status-pill" aria-live="polite">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="status-text">Đang kết nối</span>
+          </span>
           <button
             id="btn-settings"
             type="button"
-            class="btn btn-secondary"
+            class="btn btn-ghost btn-sm"
             aria-expanded="false"
             aria-controls="settings-panel"
           >
-            Cài đặt
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="15" r="4" />
+              <path d="m11 12 9-9" />
+              <path d="m16 7 2.5 2.5" />
+              <path d="m19 4 2 2" />
+            </svg>
+            <span>Mã truy cập</span>
           </button>
         </div>
       </header>
 
       <section id="settings-panel" class="card settings-panel" hidden>
         <div class="settings-header">
-          <h2>Cài đặt kết nối</h2>
+          <div>
+            <h2>Mã truy cập</h2>
+            <p class="section-subtitle">Nhập một lần để lưu trên trình duyệt này.</p>
+          </div>
           <p id="settings-alert" class="inline-error" role="alert" hidden></p>
         </div>
-        <div class="settings-grid">
-          <div class="field field-token">
-            <label for="input-token">API Token</label>
-            <div class="token-row">
-              <input
-                id="input-token"
-                type="password"
-                autocomplete="off"
-                spellcheck="false"
-                placeholder="Nhập API_TOKEN đã cấu hình trên VPS..."
-              />
-              <button
-                id="btn-toggle-token"
-                type="button"
-                class="btn btn-ghost"
-                aria-label="Hiện hoặc ẩn token"
-              >
-                Hiện
-              </button>
-              <button id="btn-save-token" type="button" class="btn btn-primary">
-                Lưu &amp; Kết nối lại
-              </button>
-            </div>
-          </div>
-          <div class="field">
-            <label for="storage-path-value">Thư mục lưu trữ tạm</label>
-            <input id="storage-path-value" type="text" readonly value="—" />
-          </div>
-          <div class="field">
-            <label for="server-version">Phiên bản máy chủ</label>
-            <input id="server-version" type="text" readonly value="—" />
-          </div>
-          <div class="field">
-            <label for="storage-usage-value">Dung lượng lưu trữ</label>
-            <input id="storage-usage-value" type="text" readonly value="—" />
+        <div class="field">
+          <label for="input-token" class="sr-only">Mã truy cập</label>
+          <div class="token-row">
+            <input
+              id="input-token"
+              type="password"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Nhập mã truy cập của bạn"
+            />
+            <button
+              id="btn-toggle-token"
+              type="button"
+              class="btn btn-secondary"
+              aria-label="Hiện hoặc ẩn mã truy cập"
+            >
+              Hiện
+            </button>
+            <button id="btn-save-token" type="button" class="btn btn-primary">
+              Lưu
+            </button>
           </div>
         </div>
       </section>
 
-      <section class="card" aria-labelledby="quick-download-heading">
-        <div class="section-heading-row">
-          <h2 id="quick-download-heading">Tải nhanh</h2>
-          <span id="detected-platform" class="badge platform-unknown">unknown</span>
+      <section class="card hero-card" aria-labelledby="quick-download-heading">
+        <div class="hero-header">
+          <div>
+            <h1 id="quick-download-heading">Tải video &amp; hình ảnh</h1>
+            <p class="section-subtitle">Dán đường dẫn từ TikTok, Facebook hoặc Instagram</p>
+          </div>
+          <span id="detected-platform" class="badge platform-badge" hidden></span>
         </div>
+
         <form id="download-form" class="download-form" novalidate>
-          <div class="form-grid">
-            <div class="field field-url">
-              <label for="input-url">URL video / bài viết</label>
+          <div class="url-composer">
+            <div class="url-input-wrap">
+              <svg class="input-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+              </svg>
+              <label for="input-url" class="sr-only">Đường dẫn video hoặc bài viết</label>
               <input
                 id="input-url"
                 name="source_url"
                 type="url"
                 required
-                placeholder="https://www.tiktok.com/... hoặc Facebook / Instagram"
+                placeholder="Dán đường dẫn video hoặc bài viết tại đây..."
                 autocomplete="off"
+                inputmode="url"
               />
             </div>
-            <div class="field field-title">
-              <label for="input-title">Tiêu đề (tuỳ chọn)</label>
-              <input
-                id="input-title"
-                name="title"
-                type="text"
-                placeholder="Đặt tên gợi nhớ..."
-                autocomplete="off"
-              />
-            </div>
+            <button id="btn-submit" type="submit" class="btn btn-primary btn-submit">
+              Tải xuống
+            </button>
           </div>
-          <div class="form-actions">
-            <p id="form-error" class="inline-error" role="alert" hidden></p>
-            <button id="btn-submit" type="submit" class="btn btn-primary">Tải xuống</button>
+
+          <div class="title-field">
+            <label for="input-title" class="field-label-inline">
+              <span>Tên gợi nhớ</span>
+              <span class="optional-hint">Không bắt buộc</span>
+            </label>
+            <input
+              id="input-title"
+              name="title"
+              type="text"
+              placeholder="Ví dụ: Video du lịch Đà Lạt"
+              autocomplete="off"
+            />
           </div>
+
+          <p id="form-error" class="inline-error" role="alert" hidden></p>
         </form>
       </section>
 
-      <section class="card jobs-section" aria-labelledby="jobs-heading">
+      <section class="jobs-section" aria-labelledby="jobs-heading">
         <div class="jobs-toolbar">
-          <div class="jobs-toolbar-left">
-            <h2 id="jobs-heading">Danh sách tác vụ</h2>
-            <div class="filter-tabs" role="tablist" aria-label="Lọc tác vụ">
-              <button
-                type="button"
-                class="tab active"
-                data-filter="all"
-                role="tab"
-                aria-selected="true"
-              >
-                Tất cả <span class="tab-count" data-count="all">0</span>
-              </button>
-              <button
-                type="button"
-                class="tab"
-                data-filter="active"
-                role="tab"
-                aria-selected="false"
-              >
-                Đang chạy <span class="tab-count" data-count="active">0</span>
-              </button>
-              <button
-                type="button"
-                class="tab"
-                data-filter="completed"
-                role="tab"
-                aria-selected="false"
-              >
-                Hoàn thành <span class="tab-count" data-count="completed">0</span>
-              </button>
-              <button
-                type="button"
-                class="tab"
-                data-filter="failed"
-                role="tab"
-                aria-selected="false"
-              >
-                Lỗi / Đã hủy <span class="tab-count" data-count="failed">0</span>
-              </button>
-            </div>
+          <div class="jobs-toolbar-top">
+            <h2 id="jobs-heading">Lịch sử tải</h2>
+            <button id="btn-refresh" type="button" class="btn btn-ghost btn-sm">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+              <span>Làm mới</span>
+            </button>
           </div>
-          <button id="btn-refresh" type="button" class="btn btn-secondary">Làm mới</button>
+
+          <div class="filter-tabs" role="tablist" aria-label="Lọc danh sách">
+            <button
+              type="button"
+              class="tab active"
+              data-filter="all"
+              role="tab"
+              aria-selected="true"
+            >
+              <span>Tất cả</span>
+              <span class="tab-count" data-count="all">0</span>
+            </button>
+            <button
+              type="button"
+              class="tab"
+              data-filter="active"
+              role="tab"
+              aria-selected="false"
+            >
+              <span>Đang xử lý</span>
+              <span class="tab-count" data-count="active">0</span>
+            </button>
+            <button
+              type="button"
+              class="tab"
+              data-filter="completed"
+              role="tab"
+              aria-selected="false"
+            >
+              <span>Đã xong</span>
+              <span class="tab-count" data-count="completed">0</span>
+            </button>
+            <button
+              type="button"
+              class="tab"
+              data-filter="failed"
+              role="tab"
+              aria-selected="false"
+            >
+              <span>Chưa thành công</span>
+              <span class="tab-count" data-count="failed">0</span>
+            </button>
+          </div>
         </div>
 
         <div id="jobs-list" class="jobs-list" aria-live="polite"></div>

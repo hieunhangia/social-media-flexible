@@ -20,7 +20,7 @@ export function formatBytes(bytes) {
 export function formatSpeed(bps) {
   const num = Number(bps);
   if (!Number.isFinite(num) || num <= 0) {
-    return "—";
+    return "";
   }
   return `${formatBytes(num)}/s`;
 }
@@ -28,10 +28,10 @@ export function formatSpeed(bps) {
 export function formatRelativeTime(epochMs) {
   const ts = Number(epochMs);
   if (!Number.isFinite(ts) || ts <= 0) {
-    return "—";
+    return "";
   }
   const diffSec = Math.floor((Date.now() - ts) / 1000);
-  if (diffSec < 5) return "vừa xong";
+  if (diffSec < 10) return "Vừa xong";
   if (diffSec < 60) return `${diffSec} giây trước`;
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return `${diffMin} phút trước`;
@@ -45,7 +45,7 @@ export function formatRelativeTime(epochMs) {
 export function formatDurationSeconds(seconds) {
   const num = Number(seconds);
   if (!Number.isFinite(num) || num <= 0) {
-    return "—";
+    return "";
   }
   const total = Math.floor(num);
   if (total < 60) return `${total} giây`;
@@ -71,15 +71,15 @@ export function formatExpiryCountdown(expiresAtMs) {
   const diffSec = Math.ceil(diffMs / 1000);
   const urgent = diffSec <= 600;
   if (diffSec < 60) {
-    return { text: `Hết hạn sau ${diffSec} giây`, expired: false, urgent };
+    return { text: `Tự xóa sau ${diffSec} giây`, expired: false, urgent };
   }
   const diffMin = Math.ceil(diffSec / 60);
   if (diffMin < 60) {
-    return { text: `Hết hạn sau ${diffMin} phút`, expired: false, urgent };
+    return { text: `Tự xóa sau ${diffMin} phút`, expired: false, urgent };
   }
   const hours = Math.floor(diffMin / 60);
   const mins = diffMin % 60;
-  const text = mins > 0 ? `Hết hạn sau ${hours}h ${mins}m` : `Hết hạn sau ${hours} giờ`;
+  const text = mins > 0 ? `Tự xóa sau ${hours} giờ ${mins} phút` : `Tự xóa sau ${hours} giờ`;
   return { text, expired: false, urgent };
 }
 
@@ -124,6 +124,16 @@ export function detectPlatformClient(url) {
   return "unknown";
 }
 
+const PLATFORM_LABELS = Object.freeze({
+  facebook: "Facebook",
+  instagram: "Instagram",
+  tiktok: "TikTok",
+});
+
+export function platformLabel(platform) {
+  return PLATFORM_LABELS[platform] || "";
+}
+
 export function isSafeHttpUrl(url) {
   if (typeof url !== "string") {
     return false;
@@ -140,16 +150,80 @@ export function isSafeHttpUrl(url) {
   }
 }
 
+export function displayUrl(url) {
+  if (!isSafeHttpUrl(url)) {
+    return typeof url === "string" ? url : "";
+  }
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.replace(/^www\./i, "");
+    const path = parsed.pathname === "/" ? "" : parsed.pathname;
+    return `${host}${path}`;
+  } catch {
+    return url;
+  }
+}
+
 const STATUS_LABELS = Object.freeze({
   queued: "Đang chờ",
-  extracting: "Đang phân tích",
+  extracting: "Đang chuẩn bị",
   downloading: "Đang tải",
-  remuxing: "Đang ghép",
-  completed: "Hoàn thành",
-  failed: "Lỗi",
+  remuxing: "Đang hoàn thiện",
+  completed: "Đã xong",
+  failed: "Không thành công",
   canceled: "Đã hủy",
 });
 
 export function statusLabel(status) {
-  return STATUS_LABELS[status] || String(status || "Không rõ");
+  return STATUS_LABELS[status] || "Không rõ";
+}
+
+export function friendlyFileType(contentType, filename = "") {
+  const mime = typeof contentType === "string" ? contentType.toLowerCase() : "";
+  if (mime.startsWith("video/")) return "Video";
+  if (mime.startsWith("image/")) return "Hình ảnh";
+  if (mime.startsWith("audio/")) return "Âm thanh";
+  if (mime.includes("zip") || mime.includes("compressed")) return "Tệp nén";
+
+  const name = typeof filename === "string" ? filename.toLowerCase() : "";
+  const dot = name.lastIndexOf(".");
+  const ext = dot >= 0 ? name.slice(dot + 1) : "";
+  if (["mp4", "mov", "webm", "mkv", "avi", "m4v"].includes(ext)) return "Video";
+  if (["jpg", "jpeg", "png", "webp", "gif", "heic", "avif"].includes(ext)) return "Hình ảnh";
+  if (["mp3", "m4a", "wav", "aac", "ogg", "flac", "opus"].includes(ext)) return "Âm thanh";
+  if (["zip", "rar", "7z"].includes(ext)) return "Tệp nén";
+  return "Tệp tin";
+}
+
+export function friendlyErrorMessage(rawMessage) {
+  if (typeof rawMessage !== "string" || !rawMessage.trim()) {
+    return "Không thể tải nội dung này. Vui lòng thử lại.";
+  }
+  const lower = rawMessage.toLowerCase();
+
+  if (lower.includes("private") || lower.includes("login") || lower.includes("cookie") || lower.includes("sign in") || lower.includes("authentication")) {
+    return "Nội dung này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập nên chưa thể tải.";
+  }
+  if (lower.includes("not found") || lower.includes("404") || lower.includes("deleted") || lower.includes("removed") || lower.includes("unavailable")) {
+    return "Không tìm thấy nội dung. Có thể bài viết đã bị xóa hoặc đường dẫn không còn tồn tại.";
+  }
+  if (lower.includes("unsupported") || lower.includes("invalid url") || lower.includes("bad url")) {
+    return "Đường dẫn này chưa được hỗ trợ. Hãy thử đường dẫn khác.";
+  }
+  if (lower.includes("403") || lower.includes("forbidden") || lower.includes("blocked") || lower.includes("captcha")) {
+    return "Trang nguồn tạm thời từ chối yêu cầu. Vui lòng thử lại sau ít phút.";
+  }
+  if (lower.includes("429") || lower.includes("rate limit") || lower.includes("too many requests")) {
+    return "Bạn thao tác hơi nhanh. Vui lòng đợi một lát rồi thử lại.";
+  }
+  if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("network") || lower.includes("connection") || lower.includes("dns")) {
+    return "Kết nối tạm thời gián đoạn. Vui lòng thử lại sau ít phút.";
+  }
+  if (lower.includes("too large") || lower.includes("size limit") || lower.includes("quota") || lower.includes("space") || lower.includes("storage")) {
+    return "Dung lượng tệp vượt quá giới hạn lưu trữ tạm. Vui lòng xóa bớt mục cũ hoặc chọn nội dung nhỏ hơn.";
+  }
+  if (lower.includes("canceled") || lower.includes("cancelled")) {
+    return "Đã hủy tải xuống.";
+  }
+  return "Chưa thể tải nội dung này lúc này. Bạn hãy thử lại hoặc kiểm tra lại đường dẫn.";
 }
