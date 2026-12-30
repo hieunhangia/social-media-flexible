@@ -9,11 +9,14 @@ use reqwest::{StatusCode, Url};
 use crate::core::cancel::CancelToken;
 use crate::core::error::AppError;
 use crate::downloaders::aes128::parse_hex_iv;
+use crate::downloaders::dash::{ResolvedDash, parse_dash_mpd};
+use crate::downloaders::http::{DownloadConfig, DownloadRequest, SegmentedDownloader};
 use crate::downloaders::manifest_runner::{
     Aes128KeySpec, ByteRangeSpec, ManifestRunnerConfig, PhaseCallback, SegmentSpec, TrackPlan,
     make_temp_output_path, remove_file_if_exists, run_ffmpeg_and_finalize, run_single_track,
     run_split_tracks,
 };
+use crate::downloaders::remux::{RemuxRequest, remux_lossless};
 use crate::downloaders::transport::TransportPool;
 use crate::downloaders::{DEFAULT_USER_AGENT, ProgressCallback, safe_url_host};
 
@@ -37,12 +40,16 @@ pub struct ManifestDownloadRequest {
 }
 
 enum ResolvedManifest {
-    NativeHlsVod {
+    NativeSingleTrack {
         plan: TrackPlan,
     },
-    NativeHlsVodSplit {
+    NativeSplitTracks {
         video: TrackPlan,
         audio: TrackPlan,
+    },
+    NativeDirectSplit {
+        video_url: String,
+        audio_url: Option<String>,
     },
     Ffmpeg {
         url: String,
@@ -187,7 +194,7 @@ pub async fn download_manifest_with_config(
     remove_file_if_exists(&temp_output_path).await;
 
     match resolved {
-        ResolvedManifest::NativeHlsVod { plan } => {
+        ResolvedManifest::NativeSingleTrack { plan } => {
             run_single_track(
                 transport,
                 runner_cfg,
@@ -202,7 +209,7 @@ pub async fn download_manifest_with_config(
             )
             .await
         }
-        ResolvedManifest::NativeHlsVodSplit { video, audio } => {
+        ResolvedManifest::NativeSplitTracks { video, audio } => {
             run_split_tracks(
                 transport,
                 runner_cfg,
@@ -216,6 +223,89 @@ pub async fn download_manifest_with_config(
                 on_remux_start,
             )
             .await
+        }
+        ResolvedManifest::NativeDirectSplit {
+            video_url,
+            audio_url,
+        } => {
+            let mut dl = SegmentedDownloader::with_transport(
+                DownloadConfig::default(),
+                transport.clone(),
+            );
+            if let Some(ref sem) = runner_cfg.global_permits {
+                dl = dl.with_global_permits(std::sync::Arc::clone(sem));
+            }
+
+            if let Some(a_url) = audio_url {
+                let video_temp = make_temp_output_path(&req.output_path, "dash_v").with_extension("raw");
+                let audio_temp = make_temp_output_path(&req.output_path, "dash_a").with_extension("raw");
+                remove_file_if_exists(&video_temp).await;
+                remove_file_if_exists(&audio_temp).await;
+
+                let dl_res = tokio::try_join!(
+                    dl.download(
+                        DownloadRequest {
+                            url: video_url,
+                            dest_path: video_temp.clone(),
+                            headers: req.headers.clone(),
+                            compute_crc32: false,
+                            resume: false,
+                        },
+                        cancel.clone(),
+                        on_progress.clone(),
+                    ),
+                    dl.download(
+                        DownloadRequest {
+                            url: a_url,
+                            dest_path: audio_temp.clone(),
+                            headers: req.headers,
+                            compute_crc32: false,
+                            resume: false,
+                        },
+                        cancel.clone(),
+                        None,
+                    ),
+                );
+                if let Err(err) = dl_res {
+                    remove_file_if_exists(&video_temp).await;
+                    remove_file_if_exists(&audio_temp).await;
+                    return Err(err);
+                }
+                if let Some(cb) = on_remux_start {
+                    cb();
+                }
+                let remux_res = remux_lossless(
+                    ffmpeg_path,
+                    RemuxRequest {
+                        video_path: video_temp.clone(),
+                        audio_path: audio_temp.clone(),
+                        output_path: req.output_path.clone(),
+                        delete_inputs: true,
+                    },
+                    cancel,
+                )
+                .await;
+                if let Err(err) = remux_res {
+                    remove_file_if_exists(&video_temp).await;
+                    remove_file_if_exists(&audio_temp).await;
+                    return Err(err);
+                }
+                remux_res
+            } else {
+                dl.download(
+                    DownloadRequest {
+                        url: video_url,
+                        dest_path: req.output_path.clone(),
+                        headers: req.headers,
+                        compute_crc32: false,
+                        resume: false,
+                    },
+                    cancel,
+                    on_progress,
+                )
+                .await
+                .map(|r| r.path)
+            }
         }
         ResolvedManifest::Ffmpeg { url, format } => {
             let ffmpeg_req = ManifestDownloadRequest {
@@ -259,10 +349,29 @@ async fn resolve_manifest(
 
         let trimmed = fetched.trim_start_matches('\u{feff}').trim_start();
         if trimmed.starts_with('<') || trimmed.contains("<MPD") {
-            return Ok(ResolvedManifest::Ffmpeg {
-                url: current_url,
-                format: ManifestFormat::Dash,
-            });
+            return match parse_dash_mpd(&current_url, trimmed) {
+                Some(ResolvedDash::SplitTracks {
+                    video,
+                    audio: Some(audio),
+                }) => Ok(ResolvedManifest::NativeSplitTracks {
+                    video: *video,
+                    audio: *audio,
+                }),
+                Some(ResolvedDash::SplitTracks { video, audio: None }) => {
+                    Ok(ResolvedManifest::NativeSingleTrack { plan: *video })
+                }
+                Some(ResolvedDash::DirectSplit {
+                    video_url,
+                    audio_url,
+                }) => Ok(ResolvedManifest::NativeDirectSplit {
+                    video_url,
+                    audio_url,
+                }),
+                None => Ok(ResolvedManifest::Ffmpeg {
+                    url: current_url,
+                    format: ManifestFormat::Dash,
+                }),
+            };
         }
         if !trimmed.starts_with("#EXTM3U") {
             return Ok(ResolvedManifest::Ffmpeg {
@@ -292,7 +401,7 @@ async fn resolve_manifest(
                             parse_media_playlist(&video_url, v_trimmed),
                             parse_media_playlist(&audio_url, a_trimmed),
                         ) {
-                            return Ok(ResolvedManifest::NativeHlsVodSplit { video, audio });
+                            return Ok(ResolvedManifest::NativeSplitTracks { video, audio });
                         }
                     }
                     return Ok(ResolvedManifest::Ffmpeg {
@@ -310,7 +419,7 @@ async fn resolve_manifest(
         }
 
         if let Some(plan) = parse_media_playlist(&current_url, trimmed) {
-            return Ok(ResolvedManifest::NativeHlsVod { plan });
+            return Ok(ResolvedManifest::NativeSingleTrack { plan });
         }
 
         return Ok(ResolvedManifest::Ffmpeg {

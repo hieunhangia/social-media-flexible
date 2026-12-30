@@ -2992,6 +2992,7 @@ dependencies = [
  "libc",
  "mime_guess",
  "reqwest",
+ "roxmltree",
  "rusqlite",
  "serde",
  "serde_json",

@@ -2284,3 +2284,293 @@ async fn manifest_runner_hedged_retry_escapes_stalled_head_segment() {
         "hedged anti-HoL retry should beat 10s stall, took {elapsed:?}"
     );
 }
+
+#[test]
+fn dash_parse_segment_template_number_and_timeline() {
+    use smf_core::downloaders::dash::{ResolvedDash, parse_dash_mpd};
+
+    let mpd_number = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD type="static" mediaPresentationDuration="PT6S">
+  <Period>
+    <BaseURL>https://cdn.example.com/v/</BaseURL>
+    <AdaptationSet contentType="video">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1"
+        initialization="$RepresentationID$/init.mp4"
+        media="$RepresentationID$/seg_$Number%04d$.m4s" />
+      <Representation id="720p" height="720" bandwidth="1500000" />
+      <Representation id="1080p" height="1080" bandwidth="4000000" />
+    </AdaptationSet>
+    <AdaptationSet contentType="audio">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1"
+        initialization="a/init.mp4"
+        media="a/seg_$Number$.m4s" />
+      <Representation id="aac" bandwidth="128000" />
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+    let Some(ResolvedDash::SplitTracks {
+        video,
+        audio: Some(audio),
+    }) = parse_dash_mpd("https://cdn.example.com/manifest.mpd", mpd_number)
+    else {
+        panic!("expected SplitTracks");
+    };
+    assert_eq!(
+        video.init_segment.unwrap().url,
+        "https://cdn.example.com/v/1080p/init.mp4"
+    );
+    assert_eq!(video.segments.len(), 3);
+    assert_eq!(
+        video.segments[0].url,
+        "https://cdn.example.com/v/1080p/seg_0001.m4s"
+    );
+    assert_eq!(
+        video.segments[2].url,
+        "https://cdn.example.com/v/1080p/seg_0003.m4s"
+    );
+    assert_eq!(audio.segments.len(), 3);
+    assert_eq!(
+        audio.segments[1].url,
+        "https://cdn.example.com/v/a/seg_2.m4s"
+    );
+
+    // SegmentTimeline with r="-1" repeating to fill Period duration (10s at timescale 1000, d=2500 -> 4 segs).
+    let mpd_tl = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MPD type="static" mediaPresentationDuration="PT10S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="v1" height="1080" bandwidth="3000000">
+        <SegmentTemplate timescale="1000" initialization="init.m4s" media="chunk_$Time$.m4s">
+          <SegmentTimeline>
+            <S t="0" d="2500" r="-1" />
+          </SegmentTimeline>
+        </SegmentTemplate>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+    let Some(ResolvedDash::SplitTracks { video, audio: None }) =
+        parse_dash_mpd("https://cdn.example.com/tl/manifest.mpd", mpd_tl)
+    else {
+        panic!("expected video-only SplitTracks");
+    };
+    assert_eq!(video.segments.len(), 4);
+    assert_eq!(
+        video.segments[0].url,
+        "https://cdn.example.com/tl/chunk_0.m4s"
+    );
+    assert_eq!(
+        video.segments[3].url,
+        "https://cdn.example.com/tl/chunk_7500.m4s"
+    );
+}
+
+#[test]
+fn dash_parse_segment_list_with_media_ranges() {
+    use smf_core::downloaders::ByteRangeSpec;
+    use smf_core::downloaders::dash::{ResolvedDash, parse_dash_mpd};
+
+    let mpd = r#"<MPD type="static">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="v1" height="720" bandwidth="1000000">
+        <SegmentList>
+          <Initialization sourceURL="video.mp4" range="0-99" />
+          <SegmentURL media="video.mp4" mediaRange="100-199" />
+          <SegmentURL media="video.mp4" mediaRange="200-349" />
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+    let Some(ResolvedDash::SplitTracks { video, audio: None }) =
+        parse_dash_mpd("https://cdn.example.com/list/m.mpd", mpd)
+    else {
+        panic!("expected SplitTracks");
+    };
+    assert_eq!(
+        video.init_segment.unwrap().byte_range,
+        Some(ByteRangeSpec {
+            offset: 0,
+            length: 100
+        })
+    );
+    assert_eq!(video.segments.len(), 2);
+    assert_eq!(
+        video.segments[0].byte_range,
+        Some(ByteRangeSpec {
+            offset: 100,
+            length: 100
+        })
+    );
+    assert_eq!(
+        video.segments[1].byte_range,
+        Some(ByteRangeSpec {
+            offset: 200,
+            length: 150
+        })
+    );
+}
+
+#[test]
+fn dash_parse_segment_base_direct_split_and_skips_drm() {
+    use smf_core::downloaders::dash::{ResolvedDash, parse_dash_mpd};
+
+    let mpd = r#"<MPD type="static">
+  <Period>
+    <AdaptationSet mimeType="video/mp4">
+      <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" />
+      <Representation id="drm" height="2160" bandwidth="9000000">
+        <BaseURL>https://cdn.example.com/drm.mp4</BaseURL>
+        <SegmentBase indexRange="0-100" />
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="video/mp4">
+      <Representation id="clear_v" height="1080" bandwidth="3000000">
+        <BaseURL>https://cdn.example.com/clear_video.mp4</BaseURL>
+        <SegmentBase indexRange="0-100" />
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4">
+      <Representation id="clear_a" bandwidth="128000">
+        <BaseURL>https://cdn.example.com/clear_audio.m4a</BaseURL>
+        <SegmentBase indexRange="0-100" />
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+
+    let Some(ResolvedDash::DirectSplit {
+        video_url,
+        audio_url,
+    }) = parse_dash_mpd("https://cdn.example.com/fb.mpd", mpd)
+    else {
+        panic!("expected DirectSplit");
+    };
+    assert_eq!(video_url, "https://cdn.example.com/clear_video.mp4");
+    assert_eq!(
+        audio_url.as_deref(),
+        Some("https://cdn.example.com/clear_audio.m4a")
+    );
+
+    // Dynamic (live) MPD must return None so ffmpeg handles it safely.
+    let live_mpd = r#"<MPD type="dynamic"><Period><AdaptationSet mimeType="video/mp4"><Representation id="1"><BaseURL>https://cdn.example.com/live.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#;
+    assert_eq!(
+        parse_dash_mpd("https://cdn.example.com/live.mpd", live_mpd),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_dash_mpd_downloads_video_and_audio_in_parallel() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let v_init = b"VINIT".to_vec();
+    let v_s1 = b"VSEG1".to_vec();
+    let v_s2 = b"VSEG2".to_vec();
+    let a_init = b"AINIT".to_vec();
+    let a_s1 = b"ASEG1".to_vec();
+
+    let router = Router::new()
+        .route(
+            "/manifest.mpd",
+            axum::routing::get(|| async move {
+                (
+                    [(header::CONTENT_TYPE, "application/dash+xml")],
+                    r#"<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT4S">
+  <Period>
+    <AdaptationSet contentType="video">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="/v/init.mp4" media="/v/seg_$Number$.m4s" />
+      <Representation id="v" height="1080" bandwidth="2000000" />
+    </AdaptationSet>
+    <AdaptationSet contentType="audio">
+      <SegmentTemplate timescale="1000" duration="4000" startNumber="1" initialization="/a/init.mp4" media="/a/seg_$Number$.m4s" />
+      <Representation id="a" bandwidth="128000" />
+    </AdaptationSet>
+  </Period>
+</MPD>"#,
+                )
+            }),
+        )
+        .route(
+            "/v/{name}",
+            axum::routing::get({
+                let v_init = v_init.clone();
+                let v_s1 = v_s1.clone();
+                let v_s2 = v_s2.clone();
+                move |axum::extract::Path(name): axum::extract::Path<String>| {
+                    let b = match name.as_str() {
+                        "init.mp4" => v_init.clone(),
+                        "seg_1.m4s" => v_s1.clone(),
+                        _ => v_s2.clone(),
+                    };
+                    async move { b }
+                }
+            }),
+        )
+        .route(
+            "/a/{name}",
+            axum::routing::get({
+                let a_init = a_init.clone();
+                let a_s1 = a_s1.clone();
+                move |axum::extract::Path(name): axum::extract::Path<String>| {
+                    let b = match name.as_str() {
+                        "init.mp4" => a_init.clone(),
+                        _ => a_s1.clone(),
+                    };
+                    async move { b }
+                }
+            }),
+        );
+
+    let base_url = spawn_server(router).await;
+    let dir = TempDirGuard::new("dash-parallel");
+    let output = dir.path().join("dash.mp4");
+
+    let mock_ffmpeg = dir.path().join("mock-ffmpeg-dash.sh");
+    let script = "#!/usr/bin/env bash\n\
+set -eu\n\
+out=\"${@: -1}\"\n\
+inputs=()\n\
+prev=\"\"\n\
+for arg in \"$@\"; do\n\
+  if [ \"$prev\" = \"-i\" ]; then inputs+=(\"$arg\"); fi\n\
+  prev=\"$arg\"\n\
+done\n\
+if [ \"${#inputs[@]}\" -ne 2 ]; then\n\
+  echo \"expected 2 inputs for native DASH mux, got ${#inputs[@]}\" >&2\n\
+  exit 6\n\
+fi\n\
+cat \"${inputs[0]}\" \"${inputs[1]}\" > \"$out\"\n";
+    std::fs::write(&mock_ffmpeg, script).expect("write mock");
+    let mut perms = std::fs::metadata(&mock_ffmpeg).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_ffmpeg, perms).expect("chmod");
+
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport");
+    let (_h, token) = cancel_pair();
+    download_manifest_with_transport(
+        &transport,
+        mock_ffmpeg.to_str().expect("utf8"),
+        ManifestDownloadRequest {
+            url: format!("{base_url}/manifest.mpd"),
+            output_path: output.clone(),
+            headers: HashMap::new(),
+        },
+        token,
+        None,
+        None,
+    )
+    .await
+    .expect("native parallel DASH should succeed");
+
+    assert_eq!(
+        std::fs::read(&output).expect("read"),
+        b"VINITVSEG1VSEG2AINITASEG1"
+    );
+}

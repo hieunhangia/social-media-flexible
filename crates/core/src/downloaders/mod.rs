@@ -1,5 +1,6 @@
 pub mod aes128;
 pub mod checkpoint;
+pub mod dash;
 pub mod disk;
 pub mod hls;
 pub mod http;
