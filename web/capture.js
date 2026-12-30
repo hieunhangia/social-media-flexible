@@ -24,7 +24,7 @@ import {
   statusLabel,
 } from "/static/format.js";
 
-const ACTIVE_STATUSES = new Set(["queued", "extracting", "downloading", "remuxing", "uploading"]);
+const ACTIVE_STATUSES = new Set(["queued", "extracting", "downloading", "remuxing"]);
 const RETRYABLE_STATUSES = new Set(["failed", "canceled"]);
 const FALLBACK_POLL_MS = 2000;
 const EXPIRY_REFRESH_MS = 30000;
@@ -252,13 +252,13 @@ function renderPayload() {
 
   if (summary.hasManifest) {
     els.modeSummary.textContent =
-      "Luồng HLS / DASH sẽ được VPS tải trực tiếp và ghép lossless sang MP4 bằng ffmpeg.";
+      "Luồng HLS / DASH sẽ được VPS tải đa luồng và pipe trực tiếp sang FFmpeg để ghép lossless sang MP4 (lưu tạm 1 giờ).";
   } else if (summary.hasDashAudio) {
     els.modeSummary.textContent =
       "Video và âm thanh tách rời sẽ được tải song song đa luồng và ghép lossless bằng ffmpeg.";
   } else {
     els.modeSummary.textContent =
-      "Media sẽ được VPS tải trực tiếp bằng engine đa luồng (tối đa 8 kết nối), lưu tạm 1 giờ trên Object Storage.";
+      "Media sẽ được VPS tải trực tiếp bằng engine đa luồng (tối đa 8 kết nối), lưu tạm 1 giờ ngay trong container.";
   }
 
   els.mediaItemsSection.hidden = false;

@@ -8,18 +8,22 @@ use axum::http::header;
 use http_body_util::BodyExt;
 use social_media_flexible::api::state::AppState;
 use social_media_flexible::config::AppConfig;
-use social_media_flexible::storage::InMemoryObjectStorage;
+use social_media_flexible::storage::LocalFileStorage;
 use social_media_flexible::storage::SqliteStore;
 use tower::ServiceExt;
 
 fn test_state() -> AppState {
-    let storage = Arc::new(InMemoryObjectStorage::new("smf-temp-downloads"));
+    let base = std::env::temp_dir().join("smf-health-test");
+    let storage_dir = base.join("files");
+    let _ = std::fs::create_dir_all(&storage_dir);
+    let storage = Arc::new(LocalFileStorage::new(storage_dir.clone()));
     AppState::new(
         AppConfig {
             host: "127.0.0.1".to_string(),
             port: 8787,
             api_token: "test-token".to_string(),
-            temp_dir: PathBuf::from("/tmp/smf-health-work"),
+            temp_dir: base.join("work"),
+            storage_dir,
             db_path: PathBuf::from(":memory:"),
             ytdlp_path: "nonexistent-yt-dlp".to_string(),
             gallery_dl_path: "nonexistent-gallery-dl".to_string(),
@@ -30,14 +34,6 @@ fn test_state() -> AppState {
             file_ttl_seconds: 3600,
             cleanup_interval_seconds: 60,
             max_storage_mb: 20480,
-            s3_endpoint: "http://memory.local:8333".to_string(),
-            s3_public_endpoint: None,
-            s3_bucket: "smf-temp-downloads".to_string(),
-            s3_region: "us-east-1".to_string(),
-            s3_access_key_id: "test-access-key".to_string(),
-            s3_secret_access_key: "test-secret-key".to_string(),
-            s3_force_path_style: true,
-            s3_key_prefix: "jobs".to_string(),
         },
         SqliteStore::open_in_memory().expect("in-memory sqlite"),
         storage,
@@ -96,7 +92,7 @@ async fn index_serves_embedded_html() {
     assert!(html.contains("id=\"gallerydl-status\""));
     assert!(html.contains("id=\"deno-status\""));
     assert!(html.contains("id=\"storage-status\""));
-    assert!(html.contains("id=\"object-storage-value\""));
+    assert!(html.contains("id=\"storage-path-value\""));
     assert!(html.contains("id=\"storage-usage-value\""));
 }
 

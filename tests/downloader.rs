@@ -9,7 +9,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::head;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -18,7 +18,8 @@ use uuid::Uuid;
 use social_media_flexible::core::cancel::cancel_pair;
 use social_media_flexible::core::error::AppError;
 use social_media_flexible::downloaders::hls::{
-    ManifestFormat, build_manifest_ffmpeg_args, strip_disguised_ts_prefix,
+    ManifestFormat, build_hls_client, build_manifest_ffmpeg_args, build_pipe_ffmpeg_args,
+    download_manifest_with_client, strip_disguised_ts_prefix,
 };
 use social_media_flexible::downloaders::remux::build_ffmpeg_args;
 use social_media_flexible::downloaders::{
@@ -507,17 +508,34 @@ async fn cancel_handle_drop_does_not_trigger_cancellation() {
 }
 
 #[test]
-fn build_ffmpeg_args_faststart_only_for_mp4_family() {
+fn build_ffmpeg_args_omits_faststart_for_single_pass_remux() {
     let v = Path::new("v.mp4");
     let a = Path::new("a.m4a");
 
     let mp4_args = build_ffmpeg_args(v, a, Path::new("out.remuxing.mp4"));
-    assert!(mp4_args.iter().any(|x| x == OsStr::new("-movflags")));
-    assert!(mp4_args.iter().any(|x| x == OsStr::new("+faststart")));
+    assert!(mp4_args.iter().any(|x| x == OsStr::new("-c")));
+    assert!(mp4_args.iter().any(|x| x == OsStr::new("copy")));
+    assert!(!mp4_args.iter().any(|x| x == OsStr::new("-movflags")));
+    assert!(!mp4_args.iter().any(|x| x == OsStr::new("+faststart")));
 
     let mkv_args = build_ffmpeg_args(v, a, Path::new("out.remuxing.mkv"));
     assert!(!mkv_args.iter().any(|x| x == OsStr::new("-movflags")));
     assert!(!mkv_args.iter().any(|x| x == OsStr::new("+faststart")));
+}
+
+#[test]
+fn build_pipe_ffmpeg_args_uses_mpegts_stdin_without_faststart() {
+    let args: Vec<String> = build_pipe_ffmpeg_args(Path::new("out.remuxing.mp4"))
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(args.windows(2).any(|w| w == ["-f", "mpegts"]));
+    assert!(args.windows(2).any(|w| w == ["-fflags", "+genpts"]));
+    assert!(args.windows(2).any(|w| w == ["-i", "pipe:0"]));
+    assert!(args.windows(2).any(|w| w == ["-c", "copy"]));
+    assert!(!args.contains(&"-movflags".to_owned()));
+    assert!(!args.contains(&"+faststart".to_owned()));
+    assert_eq!(args.last().map(String::as_str), Some("out.remuxing.mp4"));
 }
 
 #[tokio::test]
@@ -651,7 +669,8 @@ fn build_manifest_ffmpeg_args_hls_and_dash_security_and_resilience() {
     assert!(args.windows(2).any(|w| w == ["-seg_max_retry", "3"]));
     assert!(args.windows(2).any(|w| w == ["-reconnect", "1"]));
     assert!(args.windows(2).any(|w| w == ["-rw_timeout", "30000000"]));
-    assert!(args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+    assert!(!args.contains(&"-movflags".to_owned()));
+    assert!(!args.contains(&"+faststart".to_owned()));
     assert!(!args.contains(&"-bsf:a".to_owned()));
 
     // DASH must NOT include HLS-only options, and injects default Chrome UA when missing
@@ -687,11 +706,7 @@ fn build_manifest_ffmpeg_args_hls_and_dash_security_and_resilience() {
     assert!(!dash_args.contains(&"-extension_picky".to_owned()));
     assert!(!dash_args.contains(&"-seg_max_retry".to_owned()));
     assert!(!dash_args.contains(&"-bsf:a".to_owned()));
-    assert!(
-        dash_args
-            .windows(2)
-            .any(|w| w == ["-movflags", "+faststart"])
-    );
+    assert!(!dash_args.contains(&"-movflags".to_owned()));
 
     // Non-MP4 output omits -movflags
     let hls_mkv = ManifestDownloadRequest {
@@ -709,7 +724,7 @@ fn build_manifest_ffmpeg_args_hls_and_dash_security_and_resilience() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn native_hls_vod_downloads_disguised_png_segments_and_reports_progress() {
+async fn native_hls_vod_pipes_disguised_png_segments_without_temp_ts_and_fires_remux_callback() {
     use std::os::unix::fs::PermissionsExt;
 
     let mut clean_ts = Vec::new();
@@ -751,10 +766,10 @@ async fn native_hls_vod_downloads_disguised_png_segments_and_reports_progress() 
         );
 
     let base_url = spawn_server(router).await;
-    let dir = TempDirGuard::new("hls-native-vod");
+    let dir = TempDirGuard::new("hls-native-pipe");
     let output = dir.path().join("movie.mp4");
 
-    // Mock ffmpeg validates input starts with 0x47 (PNG prefix stripped) and copies bytes to output.
+    // Mock ffmpeg validates input is pipe:0, asserts no .segments.ts exists, reads stdin, and checks 0x47 sync byte.
     let mock_ffmpeg = dir.path().join("mock-ffmpeg.sh");
     let script = "#!/usr/bin/env bash\n\
 set -eu\n\
@@ -765,12 +780,21 @@ for arg in \"$@\"; do\n\
   if [ \"$prev\" = \"-i\" ]; then in=\"$arg\"; fi\n\
   prev=\"$arg\"\n\
 done\n\
-first=$(od -An -tx1 -N1 \"$in\" | tr -d ' \\n')\n\
+if [ \"$in\" != \"pipe:0\" ]; then\n\
+  echo \"expected -i pipe:0, got $in\" >&2\n\
+  exit 8\n\
+fi\n\
+parent=$(dirname \"$out\")\n\
+if find \"$parent\" -name '*.segments.ts' | grep -q .; then\n\
+  echo \"unexpected .segments.ts temp file\" >&2\n\
+  exit 7\n\
+fi\n\
+cat > \"$out\"\n\
+first=$(od -An -tx1 -N1 \"$out\" | tr -d ' \\n')\n\
 if [ \"$first\" != \"47\" ]; then\n\
   echo \"expected TS sync 0x47, got 0x$first\" >&2\n\
   exit 9\n\
-fi\n\
-cp \"$in\" \"$out\"\n";
+fi\n";
     std::fs::write(&mock_ffmpeg, script).expect("write mock ffmpeg");
     let mut perms = std::fs::metadata(&mock_ffmpeg).expect("meta").permissions();
     perms.set_mode(0o755);
@@ -783,9 +807,16 @@ cp \"$in\" \"$out\"\n";
             g.push(p);
         }
     });
+    let remux_fired = Arc::new(AtomicBool::new(false));
+    let remux_flag = Arc::clone(&remux_fired);
+    let on_remux = Arc::new(move || {
+        remux_flag.store(true, Ordering::SeqCst);
+    });
 
+    let client = build_hls_client().expect("hls client");
     let (_handle, token) = cancel_pair();
-    let res = download_manifest(
+    let res = download_manifest_with_client(
+        &client,
         mock_ffmpeg.to_str().expect("utf8 path"),
         ManifestDownloadRequest {
             url: format!("{base_url}/manifest-s1/01003.vl"),
@@ -794,11 +825,13 @@ cp \"$in\" \"$out\"\n";
         },
         token,
         Some(cb),
+        Some(on_remux),
     )
     .await
-    .expect("native HLS VOD should succeed");
+    .expect("native HLS pipe VOD should succeed");
 
     assert_eq!(res, output);
+    assert!(remux_fired.load(Ordering::SeqCst));
     let written = std::fs::read(&output).expect("read output");
     assert_eq!(written.len(), clean_ts.len() * 3);
     assert_eq!(written[0], 0x47);
@@ -810,6 +843,222 @@ cp \"$in\" \"$out\"\n";
         recorded.last().unwrap().downloaded_bytes,
         (clean_ts.len() * 3) as u64
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_hls_vod_split_video_and_audio_playlists() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut v_ts = Vec::new();
+    v_ts.extend(make_ts_packet(0x10));
+    v_ts.extend(make_ts_packet(0x11));
+    let mut a_ts = Vec::new();
+    a_ts.extend(make_ts_packet(0x20));
+    let v_bytes = Arc::new(v_ts.clone());
+    let a_bytes = Arc::new(a_ts.clone());
+
+    let router = Router::new()
+        .route(
+            "/master.m3u8",
+            axum::routing::get(|| async move {
+                (
+                    [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                    "#EXTM3U\n\
+                     #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Alt\",AUTOSELECT=NO,DEFAULT=NO,URI=\"/audio/alt.m3u8\"\n\
+                     #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Main\",DEFAULT=YES,URI=\"/audio/main.m3u8\"\n\
+                     #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,AUDIO=\"aud\"\n\
+                     /video/1080.m3u8\n",
+                )
+            }),
+        )
+        .route(
+            "/video/1080.m3u8",
+            axum::routing::get(|| async move {
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\n/v/0.ts\n#EXTINF:2.0,\n/v/1.ts\n#EXT-X-ENDLIST\n"
+            }),
+        )
+        .route(
+            "/audio/main.m3u8",
+            axum::routing::get(|| async move {
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\n/a/0.ts\n#EXTINF:2.0,\n/a/1.ts\n#EXT-X-ENDLIST\n"
+            }),
+        )
+        .route(
+            "/v/{id}",
+            axum::routing::get({
+                let v_bytes = Arc::clone(&v_bytes);
+                move || {
+                    let b = (*v_bytes).clone();
+                    async move { b }
+                }
+            }),
+        )
+        .route(
+            "/a/{id}",
+            axum::routing::get({
+                let a_bytes = Arc::clone(&a_bytes);
+                move || {
+                    let b = (*a_bytes).clone();
+                    async move { b }
+                }
+            }),
+        );
+
+    let base_url = spawn_server(router).await;
+    let dir = TempDirGuard::new("hls-split-vod");
+    let output = dir.path().join("split.mp4");
+
+    let mock_ffmpeg = dir.path().join("mock-ffmpeg-mux.sh");
+    let script = "#!/usr/bin/env bash\n\
+set -eu\n\
+out=\"${@: -1}\"\n\
+inputs=()\n\
+prev=\"\"\n\
+for arg in \"$@\"; do\n\
+  if [ \"$prev\" = \"-i\" ]; then inputs+=(\"$arg\"); fi\n\
+  prev=\"$arg\"\n\
+done\n\
+if [ \"${#inputs[@]}\" -ne 2 ]; then\n\
+  echo \"expected 2 inputs for split HLS mux, got ${#inputs[@]}\" >&2\n\
+  exit 6\n\
+fi\n\
+cat \"${inputs[0]}\" \"${inputs[1]}\" > \"$out\"\n";
+    std::fs::write(&mock_ffmpeg, script).expect("write mock mux");
+    let mut perms = std::fs::metadata(&mock_ffmpeg).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_ffmpeg, perms).expect("chmod");
+
+    let remux_fired = Arc::new(AtomicBool::new(false));
+    let remux_flag = Arc::clone(&remux_fired);
+    let client = build_hls_client().expect("hls client");
+    let (_handle, token) = cancel_pair();
+
+    download_manifest_with_client(
+        &client,
+        mock_ffmpeg.to_str().expect("utf8"),
+        ManifestDownloadRequest {
+            url: format!("{base_url}/master.m3u8"),
+            output_path: output.clone(),
+            headers: HashMap::new(),
+        },
+        token,
+        None,
+        Some(Arc::new(move || {
+            remux_flag.store(true, Ordering::SeqCst);
+        })),
+    )
+    .await
+    .expect("split HLS VOD should succeed");
+
+    assert!(remux_fired.load(Ordering::SeqCst));
+    let written = std::fs::read(&output).expect("read split output");
+    assert_eq!(written.len(), v_ts.len() * 2 + a_ts.len() * 2);
+}
+
+#[tokio::test]
+async fn real_ffmpeg_pipes_hls_mpegts_segments_into_valid_mp4() {
+    let available = tokio::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+    if !available {
+        eprintln!("Skipping real_ffmpeg_pipes_hls_mpegts_segments_into_valid_mp4 (ffmpeg missing)");
+        return;
+    }
+
+    let dir = TempDirGuard::new("hls-real-ffmpeg");
+    let seg_pattern = dir.path().join("seg_%02d.ts");
+    let playlist_path = dir.path().join("index.m3u8");
+    let status = tokio::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=160x120:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "mpeg2video",
+            "-c:a",
+            "mp2",
+            "-f",
+            "hls",
+            "-hls_time",
+            "1",
+            "-hls_list_size",
+            "0",
+            "-hls_segment_filename",
+        ])
+        .arg(&seg_pattern)
+        .arg(&playlist_path)
+        .status()
+        .await
+        .expect("generate hls fixtures");
+    assert!(status.success(), "failed to generate synthetic HLS segments");
+
+    let serve_dir = dir.path().to_path_buf();
+    let router = Router::new().route(
+        "/{name}",
+        axum::routing::get({
+            move |axum::extract::Path(name): axum::extract::Path<String>| {
+                let path = serve_dir.join(&name);
+                async move {
+                    match std::fs::read(&path) {
+                        Ok(bytes) => (StatusCode::OK, bytes).into_response(),
+                        Err(_) => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }
+        }),
+    );
+    let base_url = spawn_server(router).await;
+    let output = dir.path().join("final.mp4");
+    let (_handle, token) = cancel_pair();
+
+    download_manifest(
+        "ffmpeg",
+        ManifestDownloadRequest {
+            url: format!("{base_url}/index.m3u8"),
+            output_path: output.clone(),
+            headers: HashMap::new(),
+        },
+        token,
+        None,
+    )
+    .await
+    .expect("real ffmpeg pipe HLS should succeed");
+
+    let meta = std::fs::metadata(&output).expect("output metadata");
+    assert!(meta.len() > 1000, "expected non-empty mp4 output");
+
+    // Verify no leftover .segments.ts or .remuxing.mp4 files remain
+    let entries: Vec<String> = std::fs::read_dir(dir.path())
+        .expect("read dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!entries.iter().any(|n| n.ends_with(".segments.ts")));
+    assert!(!entries.iter().any(|n| n.contains(".remuxing.")));
+
+    // Verify ffmpeg decodes the resulting MP4 cleanly without errors
+    let verify = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&output)
+        .args(["-f", "null", "-"])
+        .status()
+        .await
+        .expect("verify output mp4");
+    assert!(verify.success(), "resulting MP4 should decode cleanly");
 }
 
 #[tokio::test]

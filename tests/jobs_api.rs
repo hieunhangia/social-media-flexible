@@ -1,5 +1,8 @@
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::Router;
@@ -15,6 +18,7 @@ use serde_json::Value;
 use serde_json::json;
 use social_media_flexible::api::state::AppState;
 use social_media_flexible::config::AppConfig;
+use social_media_flexible::core::error::AppError;
 use social_media_flexible::core::manager::JobEvent;
 use social_media_flexible::core::models::Job;
 use social_media_flexible::core::models::JobLane;
@@ -26,8 +30,13 @@ use social_media_flexible::core::models::Platform;
 use social_media_flexible::core::models::StoredFile;
 use social_media_flexible::core::models::now_epoch_ms;
 use social_media_flexible::core::zip_store::crc32_ieee;
-use social_media_flexible::storage::InMemoryObjectStorage;
+use social_media_flexible::storage::BoxFuture;
+use social_media_flexible::storage::FileStorage;
+use social_media_flexible::storage::LocalFileStorage;
+use social_media_flexible::storage::OpenedFile;
 use social_media_flexible::storage::SqliteStore;
+use social_media_flexible::storage::StorageInfo;
+use social_media_flexible::storage::StoredFileSummary;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -37,36 +46,99 @@ use uuid::Uuid;
 
 const TEST_TOKEN: &str = "jobs-api-test-token";
 
+#[derive(Clone)]
+struct TestStorage {
+    inner: LocalFileStorage,
+    fail_commits: Arc<AtomicBool>,
+}
+
+impl TestStorage {
+    fn new(root_dir: PathBuf) -> Self {
+        Self {
+            inner: LocalFileStorage::new(root_dir),
+            fail_commits: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn set_fail_commits(&self, fail: bool) {
+        self.fail_commits.store(fail, Ordering::Relaxed);
+    }
+
+    fn put_raw(&self, key: &str, bytes: &[u8]) {
+        let dest = self.inner.resolve_key(key).expect("resolve key");
+        std::fs::create_dir_all(dest.parent().expect("parent")).expect("create parent");
+        std::fs::write(&dest, bytes).expect("write raw");
+    }
+
+    fn get_bytes(&self, key: &str) -> Option<Vec<u8>> {
+        let dest = self.inner.resolve_key(key).ok()?;
+        std::fs::read(dest).ok()
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.inner.resolve_key(key).is_ok_and(|p| p.exists())
+    }
+}
+
+impl FileStorage for TestStorage {
+    fn init(&self) -> BoxFuture<'_, Result<(), AppError>> {
+        self.inner.init()
+    }
+
+    fn health_check(&self) -> BoxFuture<'_, StorageInfo> {
+        self.inner.health_check()
+    }
+
+    fn commit_file(&self, key: &str, source_path: &Path) -> BoxFuture<'_, Result<u64, AppError>> {
+        if self.fail_commits.load(Ordering::Relaxed) {
+            return Box::pin(async { Err(AppError::Storage("simulated commit failure".to_owned())) });
+        }
+        self.inner.commit_file(key, source_path)
+    }
+
+    fn open_file(
+        &self,
+        key: &str,
+        range: Option<&str>,
+    ) -> BoxFuture<'_, Result<OpenedFile, AppError>> {
+        self.inner.open_file(key, range)
+    }
+
+    fn delete_files(&self, keys: &[String]) -> BoxFuture<'_, Result<usize, AppError>> {
+        self.inner.delete_files(keys)
+    }
+
+    fn list_files(&self) -> BoxFuture<'_, Result<Vec<StoredFileSummary>, AppError>> {
+        self.inner.list_files()
+    }
+
+    fn compute_crc32(&self, key: &str) -> BoxFuture<'_, Result<u32, AppError>> {
+        self.inner.compute_crc32(key)
+    }
+}
+
 struct TestEnv {
     dir: PathBuf,
-    storage: Arc<InMemoryObjectStorage>,
+    storage: Arc<TestStorage>,
     state: AppState,
     app: Router,
 }
 
 impl TestEnv {
     fn new() -> Self {
-        Self::with_storage(Arc::new(InMemoryObjectStorage::new("smf-temp-downloads")))
-    }
-
-    fn with_public_s3(public_endpoint: &str) -> Self {
-        let storage = Arc::new(
-            InMemoryObjectStorage::new("smf-temp-downloads")
-                .with_public_endpoint(public_endpoint),
-        );
-        Self::with_storage(storage)
-    }
-
-    fn with_storage(storage: Arc<InMemoryObjectStorage>) -> Self {
         let dir = std::env::temp_dir().join(format!("smf-jobs-test-{}", Uuid::new_v4()));
         let temp_dir = dir.join("work");
+        let storage_dir = dir.join("files");
         std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        std::fs::create_dir_all(&storage_dir).expect("create storage dir");
 
+        let storage = Arc::new(TestStorage::new(storage_dir.clone()));
         let config = AppConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
             api_token: TEST_TOKEN.to_string(),
             temp_dir,
+            storage_dir,
             db_path: PathBuf::from(":memory:"),
             ytdlp_path: "definitely-missing-yt-dlp-binary".to_string(),
             gallery_dl_path: "definitely-missing-gallery-dl-binary".to_string(),
@@ -77,14 +149,6 @@ impl TestEnv {
             file_ttl_seconds: 3600,
             cleanup_interval_seconds: 60,
             max_storage_mb: 20480,
-            s3_endpoint: "http://memory.local:8333".to_string(),
-            s3_public_endpoint: None,
-            s3_bucket: "smf-temp-downloads".to_string(),
-            s3_region: "us-east-1".to_string(),
-            s3_access_key_id: "test-access-key".to_string(),
-            s3_secret_access_key: "test-secret-key".to_string(),
-            s3_force_path_style: true,
-            s3_key_prefix: "jobs".to_string(),
         };
         let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
         let state = AppState::new(config, store, storage.clone()).expect("app state");
@@ -241,7 +305,28 @@ async fn poll_until_terminal(app: &Router, id: Uuid) -> Job {
 }
 
 #[tokio::test]
-async fn direct_single_and_album_upload_to_object_storage_and_cleanup_temp_dir() {
+async fn local_file_storage_rejects_path_traversal_keys() {
+    let env = TestEnv::new();
+    let storage = LocalFileStorage::new(env.state.config.storage_dir.clone());
+
+    for bad in [
+        "",
+        "/etc/passwd",
+        "../escape.mp4",
+        "job/../../escape.mp4",
+        "job\\evil.mp4",
+        "job/nul\0name.mp4",
+        "./rel.mp4",
+    ] {
+        let err = storage
+            .resolve_key(bad)
+            .expect_err("traversal key must be rejected");
+        assert!(matches!(err, AppError::BadRequest(_)), "bad key: {bad}");
+    }
+}
+
+#[tokio::test]
+async fn direct_single_skips_crc32_and_album_commits_atomically_with_lazy_zip() {
     let img1 = b"FAKE_JPEG_ONE_1234567890".to_vec();
     let img2 = b"FAKE_JPEG_TWO_0987654321".to_vec();
     let (base_url, _server) = start_mock_media_server(img1.clone(), img2.clone()).await;
@@ -260,8 +345,7 @@ async fn direct_single_and_album_upload_to_object_storage_and_cleanup_temp_dir()
         }]
     });
 
-    let (status, json) =
-        send_json(&env.app, Method::POST, "/api/jobs", Some(payload.clone())).await;
+    let (status, json) = send_json(&env.app, Method::POST, "/api/jobs", Some(payload)).await;
     assert_eq!(status, StatusCode::CREATED);
     let created: Job = serde_json::from_value(json).expect("created job");
     assert_eq!(created.lane, JobLane::Direct);
@@ -274,13 +358,13 @@ async fn direct_single_and_album_upload_to_object_storage_and_cleanup_temp_dir()
     let file = &completed.output_files[0];
     assert_eq!(file.filename, "photo.jpg");
     assert_eq!(file.size_bytes, img1.len() as u64);
-    assert_eq!(file.crc32, crc32_ieee(&img1, 0));
-    assert_eq!(env.storage.get_bytes(&file.object_key), Some(img1.clone()));
+    assert_eq!(file.crc32, None, "single-file jobs must skip eager CRC32");
+    assert_eq!(env.storage.get_bytes(&file.storage_key), Some(img1.clone()));
     let exp = completed.expires_at_ms.expect("expires_at_ms set");
     let expected_exp = now_epoch_ms() + 3_600_000;
     assert!((exp - expected_exp).abs() < 15_000);
 
-    // Scratch dir must be completely empty after upload.
+    // Scratch dir must be completely empty after atomic rename commit.
     assert!(
         std::fs::read_dir(&env.state.config.temp_dir)
             .expect("read temp_dir")
@@ -288,7 +372,35 @@ async fn direct_single_and_album_upload_to_object_storage_and_cleanup_temp_dir()
             .is_none()
     );
 
-    // Album job (2 items)
+    // Downloading a single-file job as archive lazily computes CRC32 and produces a valid ZIP.
+    let (status, link_json) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/api/jobs/{}/archive/link", created.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(link_json["mode"], "signed_local");
+    let zip_url = link_json["url"].as_str().expect("zip url");
+    let zip_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(zip_url)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(zip_res.status(), StatusCode::OK);
+    let zip_bytes = zip_res.into_body().collect().await.expect("body").to_bytes();
+    let crc_in_zip = u32::from_le_bytes([zip_bytes[14], zip_bytes[15], zip_bytes[16], zip_bytes[17]]);
+    assert_eq!(crc_in_zip, crc32_ieee(&img1, 0));
+
+    // Album job (2 items) eagerly computes SIMD CRC32
     let album_payload = json!({
         "source_url": "https://www.facebook.com/media/set/123",
         "title": "My Album",
@@ -316,27 +428,23 @@ async fn direct_single_and_album_upload_to_object_storage_and_cleanup_temp_dir()
     let album_done = poll_until_terminal(&env.app, album_created.id).await;
     assert_eq!(album_done.status, JobStatus::Completed);
     assert_eq!(album_done.output_files.len(), 2);
+    assert_eq!(album_done.output_files[0].crc32, Some(crc32_ieee(&img1, 0)));
+    assert_eq!(album_done.output_files[1].crc32, Some(crc32_ieee(&img2, 0)));
     assert_eq!(
-        env.storage.get_bytes(&album_done.output_files[0].object_key),
+        env.storage.get_bytes(&album_done.output_files[0].storage_key),
         Some(img1)
     );
     assert_eq!(
-        env.storage.get_bytes(&album_done.output_files[1].object_key),
+        env.storage.get_bytes(&album_done.output_files[1].storage_key),
         Some(img2)
     );
 
-    // Verify broadcast events included Uploading & Completed
+    // Broadcast events contain Created & Completed (no Uploading state)
     let mut saw_created = false;
-    let mut saw_uploading = false;
     let mut saw_completed = false;
     while let Ok(evt) = rx.try_recv() {
         match evt {
             JobEvent::JobCreated { job } if job.id == created.id => saw_created = true,
-            JobEvent::JobUpdated { job }
-                if job.id == created.id && job.status == JobStatus::Uploading =>
-            {
-                saw_uploading = true
-            }
             JobEvent::JobUpdated { job }
                 if job.id == created.id && job.status == JobStatus::Completed =>
             {
@@ -346,16 +454,15 @@ async fn direct_single_and_album_upload_to_object_storage_and_cleanup_temp_dir()
         }
     }
     assert!(saw_created);
-    assert!(saw_uploading);
     assert!(saw_completed);
 }
 
 #[tokio::test]
-async fn partial_upload_failure_rolls_back_object_storage_and_temp_dir() {
-    let img1 = b"UPLOAD_ROLLBACK_TEST".to_vec();
+async fn commit_failure_cleans_up_storage_and_temp_dir() {
+    let img1 = b"COMMIT_ROLLBACK_TEST".to_vec();
     let (base_url, _server) = start_mock_media_server(img1.clone(), img1).await;
     let env = TestEnv::new();
-    env.storage.set_fail_uploads(true);
+    env.storage.set_fail_commits(true);
 
     let payload = json!({
         "source_url": "https://www.instagram.com/p/fail/",
@@ -374,7 +481,7 @@ async fn partial_upload_failure_rolls_back_object_storage_and_temp_dir() {
     let created: Job = serde_json::from_value(json).expect("created");
     let done = poll_until_terminal(&env.app, created.id).await;
     assert_eq!(done.status, JobStatus::Failed);
-    assert!(env.storage.keys().is_empty());
+    assert!(env.storage.list_files().await.expect("list").is_empty());
     assert!(
         std::fs::read_dir(&env.state.config.temp_dir)
             .expect("read temp_dir")
@@ -387,9 +494,8 @@ async fn partial_upload_failure_rolls_back_object_storage_and_temp_dir() {
 async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
     let env = TestEnv::new();
     let media_bytes = b"0123456789ABCDEF".to_vec();
-    let key = "jobs/test/000_video.mp4";
-    env.storage
-        .put_raw(key, media_bytes.clone(), "video/mp4", now_epoch_ms());
+    let key = "test/000_video.mp4";
+    env.storage.put_raw(key, &media_bytes);
 
     let id = Uuid::new_v4();
     env.state
@@ -411,11 +517,11 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
             JobPatch {
                 status: Some(JobStatus::Completed),
                 output_files: Some(vec![StoredFile {
-                    object_key: key.to_string(),
+                    storage_key: key.to_string(),
                     filename: "Video_tiếng_Việt.mp4".to_string(),
                     content_type: "video/mp4".to_string(),
                     size_bytes: media_bytes.len() as u64,
-                    crc32: crc32_ieee(&media_bytes, 0),
+                    crc32: None,
                 }]),
                 expires_at_ms: Some(Some(now_epoch_ms() + 3_600_000)),
                 ..JobPatch::default()
@@ -433,7 +539,7 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(link_json["mode"], "signed_proxy");
+    assert_eq!(link_json["mode"], "signed_local");
     let link_url = link_json["url"].as_str().expect("url string");
     assert!(link_url.starts_with(&format!("/dl/file/{id}/0?exp=")));
     assert!(!link_url.contains(TEST_TOKEN));
@@ -482,8 +588,32 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
         .await
         .expect("res");
     assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res.headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 0-3/16")
+    );
     let body = res.into_body().collect().await.expect("body").to_bytes();
     assert_eq!(&body[..], b"0123");
+
+    // Suffix range request -> 206 Partial Content
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(link_url)
+                .header(header::RANGE, "bytes=-4")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(&body[..], b"CDEF");
 
     // Tampered signature -> 401
     let tampered = format!("{link_url}0");
@@ -540,12 +670,11 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
 }
 
 #[tokio::test]
-async fn presigned_s3_mode_returns_direct_url_and_legacy_routes_404() {
-    let env = TestEnv::with_public_s3("https://s3.example.com");
-    let media_bytes = b"PRESIGNED_BYTES".to_vec();
-    let key = "jobs/pre/000_clip.mp4";
-    env.storage
-        .put_raw(key, media_bytes.clone(), "video/mp4", now_epoch_ms());
+async fn signed_local_mode_and_legacy_routes_404() {
+    let env = TestEnv::new();
+    let media_bytes = b"LOCAL_FILE_BYTES".to_vec();
+    let key = "pre/000_clip.mp4";
+    env.storage.put_raw(key, &media_bytes);
 
     let id = Uuid::new_v4();
     env.state
@@ -556,7 +685,7 @@ async fn presigned_s3_mode_returns_direct_url_and_legacy_routes_404() {
             platform: Platform::Tiktok,
             lane: JobLane::Direct,
             media_kind: MediaKind::Video,
-            title: Some("Presigned".to_string()),
+            title: Some("Local".to_string()),
         })
         .await
         .expect("insert");
@@ -567,11 +696,11 @@ async fn presigned_s3_mode_returns_direct_url_and_legacy_routes_404() {
             JobPatch {
                 status: Some(JobStatus::Completed),
                 output_files: Some(vec![StoredFile {
-                    object_key: key.to_string(),
+                    storage_key: key.to_string(),
                     filename: "clip.mp4".to_string(),
                     content_type: "video/mp4".to_string(),
                     size_bytes: media_bytes.len() as u64,
-                    crc32: crc32_ieee(&media_bytes, 0),
+                    crc32: None,
                 }]),
                 expires_at_ms: Some(Some(now_epoch_ms() + 1_800_000)),
                 ..JobPatch::default()
@@ -588,9 +717,7 @@ async fn presigned_s3_mode_returns_direct_url_and_legacy_routes_404() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(link_json["mode"], "presigned_s3");
-    let url = link_json["url"].as_str().expect("presigned url");
-    assert!(url.starts_with("https://s3.example.com/smf-temp-downloads/jobs/pre/000_clip.mp4?"));
+    assert_eq!(link_json["mode"], "signed_local");
     let exp_in = link_json["expires_in_seconds"].as_u64().expect("expires_in");
     assert!((1790..=1800).contains(&exp_in));
 
@@ -686,7 +813,7 @@ async fn cancel_slow_download_and_idempotent_cancel_completed() {
         .await
         .expect("get after");
     assert_eq!(after.status, JobStatus::Canceled);
-    assert!(env.storage.keys().is_empty());
+    assert!(env.storage.list_files().await.expect("list").is_empty());
 
     let done_id = Uuid::new_v4();
     env.state
@@ -727,12 +854,12 @@ async fn cancel_slow_download_and_idempotent_cancel_completed() {
 }
 
 #[tokio::test]
-async fn delete_job_always_removes_objects_from_storage() {
+async fn delete_job_always_removes_files_from_storage() {
     let env = TestEnv::new();
-    let key1 = "jobs/del/000_a.mp4";
-    let key2 = "jobs/del/001_b.mp4";
-    env.storage.put_raw(key1, b"AAA".to_vec(), "video/mp4", now_epoch_ms());
-    env.storage.put_raw(key2, b"BBB".to_vec(), "video/mp4", now_epoch_ms());
+    let key1 = "del/000_a.mp4";
+    let key2 = "del/001_b.mp4";
+    env.storage.put_raw(key1, b"AAA");
+    env.storage.put_raw(key2, b"BBB");
 
     let id = Uuid::new_v4();
     env.state
@@ -755,18 +882,18 @@ async fn delete_job_always_removes_objects_from_storage() {
                 status: Some(JobStatus::Completed),
                 output_files: Some(vec![
                     StoredFile {
-                        object_key: key1.to_string(),
+                        storage_key: key1.to_string(),
                         filename: "a.mp4".to_string(),
                         content_type: "video/mp4".to_string(),
                         size_bytes: 3,
-                        crc32: crc32_ieee(b"AAA", 0),
+                        crc32: Some(crc32_ieee(b"AAA", 0)),
                     },
                     StoredFile {
-                        object_key: key2.to_string(),
+                        storage_key: key2.to_string(),
                         filename: "b.mp4".to_string(),
                         content_type: "video/mp4".to_string(),
                         size_bytes: 3,
-                        crc32: crc32_ieee(b"BBB", 0),
+                        crc32: Some(crc32_ieee(b"BBB", 0)),
                     },
                 ]),
                 expires_at_ms: Some(Some(now_epoch_ms() + 3_600_000)),
@@ -781,6 +908,7 @@ async fn delete_job_always_removes_objects_from_storage() {
     assert_eq!(json["deleted"], true);
     assert!(!env.storage.contains_key(key1));
     assert!(!env.storage.contains_key(key2));
+    assert!(!env.state.config.storage_dir.join("del").exists());
     assert!(env.state.store.get_job(id).await.expect("get").is_none());
 }
 
@@ -846,7 +974,7 @@ async fn update_ytdlp_missing_binary_returns_502() {
 }
 
 #[tokio::test]
-async fn download_job_archive_streams_valid_zip_from_object_storage() {
+async fn download_job_archive_streams_valid_zip_from_local_storage() {
     assert_eq!(crc32_ieee(b"123456789", 0), 0xCBF4_3926);
 
     let env = TestEnv::new();
@@ -854,12 +982,12 @@ async fn download_job_archive_streams_valid_zip_from_object_storage() {
     let data2 = b"INSTAGRAM_PHOTO_BYTES_22222222".to_vec();
     let data3 = b"VIETNAMESE_UTF8_FILE_333".to_vec();
 
-    let key1 = "jobs/alb/000_photo.jpg";
-    let key2 = "jobs/alb/001_photo.jpg";
-    let key3 = "jobs/alb/002_anh_dep.jpg";
-    env.storage.put_raw(key1, data1.clone(), "image/jpeg", now_epoch_ms());
-    env.storage.put_raw(key2, data2.clone(), "image/jpeg", now_epoch_ms());
-    env.storage.put_raw(key3, data3.clone(), "image/jpeg", now_epoch_ms());
+    let key1 = "alb/000_photo.jpg";
+    let key2 = "alb/001_photo.jpg";
+    let key3 = "alb/002_anh_dep.jpg";
+    env.storage.put_raw(key1, &data1);
+    env.storage.put_raw(key2, &data2);
+    env.storage.put_raw(key3, &data3);
 
     let album_id = Uuid::new_v4();
     env.state
@@ -882,25 +1010,25 @@ async fn download_job_archive_streams_valid_zip_from_object_storage() {
                 status: Some(JobStatus::Completed),
                 output_files: Some(vec![
                     StoredFile {
-                        object_key: key1.to_string(),
+                        storage_key: key1.to_string(),
                         filename: "photo.jpg".to_string(),
                         content_type: "image/jpeg".to_string(),
                         size_bytes: data1.len() as u64,
-                        crc32: crc32_ieee(&data1, 0),
+                        crc32: Some(crc32_ieee(&data1, 0)),
                     },
                     StoredFile {
-                        object_key: key2.to_string(),
+                        storage_key: key2.to_string(),
                         filename: "photo.jpg".to_string(),
                         content_type: "image/jpeg".to_string(),
                         size_bytes: data2.len() as u64,
-                        crc32: crc32_ieee(&data2, 0),
+                        crc32: None, // exercise lazy CRC32 computation in archive handler
                     },
                     StoredFile {
-                        object_key: key3.to_string(),
+                        storage_key: key3.to_string(),
                         filename: "ảnh_đẹp.jpg".to_string(),
                         content_type: "image/jpeg".to_string(),
                         size_bytes: data3.len() as u64,
-                        crc32: crc32_ieee(&data3, 0),
+                        crc32: Some(crc32_ieee(&data3, 0)),
                     },
                 ]),
                 expires_at_ms: Some(Some(now_epoch_ms() + 3_600_000)),
@@ -910,7 +1038,6 @@ async fn download_job_archive_streams_valid_zip_from_object_storage() {
         .await
         .expect("update album");
 
-    // Get signed archive link
     let (status, link_json) = send_json(
         &env.app,
         Method::GET,
@@ -919,11 +1046,11 @@ async fn download_job_archive_streams_valid_zip_from_object_storage() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(link_json["mode"], "signed_local");
     let archive_url = link_json["url"].as_str().expect("archive url");
     assert!(archive_url.starts_with(&format!("/dl/archive/{album_id}?exp=")));
     assert!(!archive_url.contains(TEST_TOKEN));
 
-    // Fetch public signed archive URL without API_TOKEN
     let res = env
         .app
         .clone()
@@ -1030,13 +1157,15 @@ async fn download_job_archive_streams_valid_zip_from_object_storage() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_uploads() {
+async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_commits() {
     use std::os::unix::fs::PermissionsExt;
 
     let (base_url, server) = start_mock_media_server(b"GALLERY_DL_IMG".to_vec(), Vec::new()).await;
     let dir = std::env::temp_dir().join(format!("smf-gdl-fallback-{}", Uuid::new_v4()));
     let temp_dir = dir.join("work");
+    let storage_dir = dir.join("files");
     std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+    std::fs::create_dir_all(&storage_dir).expect("create storage dir");
 
     let ytdlp_script = dir.join("mock-ytdlp-fail.sh");
     std::fs::write(
@@ -1059,12 +1188,13 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_uploads() {
     gperms.set_mode(0o755);
     std::fs::set_permissions(&gdl_script, gperms).expect("chmod");
 
-    let storage = Arc::new(InMemoryObjectStorage::new("smf-temp-downloads"));
+    let storage = Arc::new(TestStorage::new(storage_dir.clone()));
     let config = AppConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
         api_token: TEST_TOKEN.to_string(),
         temp_dir: temp_dir.clone(),
+        storage_dir,
         db_path: PathBuf::from(":memory:"),
         ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
         gallery_dl_path: gdl_script.to_string_lossy().into_owned(),
@@ -1075,14 +1205,6 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_uploads() {
         file_ttl_seconds: 3600,
         cleanup_interval_seconds: 60,
         max_storage_mb: 20480,
-        s3_endpoint: "http://memory.local:8333".to_string(),
-        s3_public_endpoint: None,
-        s3_bucket: "smf-temp-downloads".to_string(),
-        s3_region: "us-east-1".to_string(),
-        s3_access_key_id: "test-access-key".to_string(),
-        s3_secret_access_key: "test-secret-key".to_string(),
-        s3_force_path_style: true,
-        s3_key_prefix: "jobs".to_string(),
     };
     let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
     let state = AppState::new(config, store, storage.clone()).expect("app state");
@@ -1101,7 +1223,7 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_uploads() {
     assert_eq!(done.status, JobStatus::Completed);
     assert_eq!(done.output_files.len(), 1);
     assert_eq!(
-        storage.get_bytes(&done.output_files[0].object_key),
+        storage.get_bytes(&done.output_files[0].storage_key),
         Some(b"GALLERY_DL_IMG".to_vec())
     );
     assert!(std::fs::read_dir(&temp_dir).expect("read").next().is_none());

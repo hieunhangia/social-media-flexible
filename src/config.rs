@@ -1,12 +1,13 @@
 use std::env;
+use std::path::Component;
+use std::path::Path;
 use std::path::PathBuf;
 
 use crate::core::error::AppError;
 
 const DEFAULT_HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 8787;
-const DEFAULT_TEMP_DIR: &str = "/tmp/smf-work";
-const DEFAULT_DB_PATH: &str = "/data/social_media_flexible.db";
+const DEFAULT_DATA_DIR: &str = "/data";
 const DEFAULT_YTDLP_PATH: &str = "/app/bin/yt-dlp";
 const DEFAULT_GALLERY_DL_PATH: &str = "/app/bin/gallery-dl";
 const DEFAULT_FFMPEG_PATH: &str = "ffmpeg";
@@ -17,9 +18,6 @@ const MAX_FILE_TTL_SECONDS: u64 = 604_800;
 const DEFAULT_CLEANUP_INTERVAL_SECONDS: u64 = 60;
 const MIN_CLEANUP_INTERVAL_SECONDS: u64 = 10;
 const DEFAULT_MAX_STORAGE_MB: u64 = 20480;
-const DEFAULT_S3_BUCKET: &str = "smf-temp-downloads";
-const DEFAULT_S3_REGION: &str = "us-east-1";
-const DEFAULT_S3_KEY_PREFIX: &str = "jobs";
 const FORBIDDEN_DEFAULT_TOKEN: &str = "change-me-local-token";
 
 #[derive(Debug, Clone)]
@@ -28,6 +26,7 @@ pub struct AppConfig {
     pub port: u16,
     pub api_token: String,
     pub temp_dir: PathBuf,
+    pub storage_dir: PathBuf,
     pub db_path: PathBuf,
     pub ytdlp_path: String,
     pub gallery_dl_path: String,
@@ -38,14 +37,6 @@ pub struct AppConfig {
     pub file_ttl_seconds: u64,
     pub cleanup_interval_seconds: u64,
     pub max_storage_mb: u64,
-    pub s3_endpoint: String,
-    pub s3_public_endpoint: Option<String>,
-    pub s3_bucket: String,
-    pub s3_region: String,
-    pub s3_access_key_id: String,
-    pub s3_secret_access_key: String,
-    pub s3_force_path_style: bool,
-    pub s3_key_prefix: String,
 }
 
 impl AppConfig {
@@ -72,10 +63,22 @@ impl AppConfig {
         let port = non_empty("PORT")
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(DEFAULT_PORT);
-        let temp_dir =
-            PathBuf::from(non_empty("TEMP_DIR").unwrap_or_else(|| DEFAULT_TEMP_DIR.to_owned()));
-        let db_path =
-            PathBuf::from(non_empty("DB_PATH").unwrap_or_else(|| DEFAULT_DB_PATH.to_owned()));
+
+        let data_dir = PathBuf::from(
+            non_empty("DATA_DIR").unwrap_or_else(|| DEFAULT_DATA_DIR.to_owned()),
+        );
+        let temp_dir = non_empty("TEMP_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("work"));
+        let storage_dir = non_empty("STORAGE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("files"));
+        let db_path = non_empty("DB_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("social_media_flexible.db"));
+
+        validate_storage_paths(&temp_dir, &storage_dir, &db_path)?;
+
         let ytdlp_path = non_empty("YTDLP_PATH").unwrap_or_else(|| DEFAULT_YTDLP_PATH.to_owned());
         let gallery_dl_path =
             non_empty("GALLERY_DL_PATH").unwrap_or_else(|| DEFAULT_GALLERY_DL_PATH.to_owned());
@@ -127,59 +130,12 @@ impl AppConfig {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_MAX_STORAGE_MB);
 
-        let s3_endpoint = match non_empty("S3_ENDPOINT") {
-            Some(raw) => validate_http_url("S3_ENDPOINT", &raw)?,
-            None => {
-                return Err(AppError::BadRequest(
-                    "S3_ENDPOINT env var must be set (e.g. http://seaweedfs:8333)".to_owned(),
-                ));
-            }
-        };
-
-        let s3_public_endpoint = match non_empty("S3_PUBLIC_ENDPOINT") {
-            Some(raw) => Some(validate_http_url("S3_PUBLIC_ENDPOINT", &raw)?),
-            None => None,
-        };
-
-        let s3_bucket = non_empty("S3_BUCKET").unwrap_or_else(|| DEFAULT_S3_BUCKET.to_owned());
-        if s3_bucket.is_empty() {
-            return Err(AppError::BadRequest(
-                "S3_BUCKET env var must not be empty".to_owned(),
-            ));
-        }
-
-        let s3_region = non_empty("S3_REGION").unwrap_or_else(|| DEFAULT_S3_REGION.to_owned());
-
-        let s3_access_key_id = non_empty("S3_ACCESS_KEY_ID").ok_or_else(|| {
-            AppError::BadRequest("S3_ACCESS_KEY_ID env var must be set".to_owned())
-        })?;
-        let s3_secret_access_key = non_empty("S3_SECRET_ACCESS_KEY").ok_or_else(|| {
-            AppError::BadRequest("S3_SECRET_ACCESS_KEY env var must be set".to_owned())
-        })?;
-
-        let s3_force_path_style = match non_empty("S3_FORCE_PATH_STYLE") {
-            Some(raw) => match raw.to_ascii_lowercase().as_str() {
-                "true" | "1" | "yes" => true,
-                "false" | "0" | "no" => false,
-                _ => {
-                    return Err(AppError::BadRequest(
-                        "S3_FORCE_PATH_STYLE must be true or false".to_owned(),
-                    ));
-                }
-            },
-            None => true,
-        };
-
-        let s3_key_prefix = non_empty("S3_KEY_PREFIX")
-            .unwrap_or_else(|| DEFAULT_S3_KEY_PREFIX.to_owned())
-            .trim_matches('/')
-            .to_owned();
-
         Ok(Self {
             host,
             port,
             api_token,
             temp_dir,
+            storage_dir,
             db_path,
             ytdlp_path,
             gallery_dl_path,
@@ -190,16 +146,60 @@ impl AppConfig {
             file_ttl_seconds,
             cleanup_interval_seconds,
             max_storage_mb,
-            s3_endpoint,
-            s3_public_endpoint,
-            s3_bucket,
-            s3_region,
-            s3_access_key_id,
-            s3_secret_access_key,
-            s3_force_path_style,
-            s3_key_prefix,
         })
     }
+}
+
+fn validate_storage_paths(
+    temp_dir: &Path,
+    storage_dir: &Path,
+    db_path: &Path,
+) -> Result<(), AppError> {
+    let norm_temp = normalize_lexical(temp_dir);
+    let norm_storage = normalize_lexical(storage_dir);
+
+    if norm_temp == norm_storage
+        || norm_temp.starts_with(&norm_storage)
+        || norm_storage.starts_with(&norm_temp)
+    {
+        return Err(AppError::BadRequest(
+            "TEMP_DIR and STORAGE_DIR must not be equal or nested inside each other".to_owned(),
+        ));
+    }
+
+    if db_path != Path::new(":memory:") {
+        let norm_db = normalize_lexical(db_path);
+        if norm_db == norm_temp || norm_db.starts_with(&norm_temp) {
+            return Err(AppError::BadRequest(
+                "DB_PATH must not be placed inside TEMP_DIR".to_owned(),
+            ));
+        }
+        if norm_db == norm_storage || norm_db.starts_with(&norm_storage) {
+            return Err(AppError::BadRequest(
+                "DB_PATH must not be placed inside STORAGE_DIR".to_owned(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
 }
 
 fn validate_http_url(name: &str, raw: &str) -> Result<String, AppError> {

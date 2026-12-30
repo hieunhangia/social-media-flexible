@@ -33,12 +33,10 @@ pub struct BinariesStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageStatus {
     pub provider: String,
-    pub endpoint: String,
-    pub public_endpoint: Option<String>,
-    pub bucket: String,
+    pub root_dir: String,
     pub healthy: bool,
     pub error: Option<String>,
-    pub object_count: usize,
+    pub file_count: usize,
     pub used_bytes: u64,
     pub max_storage_mb: u64,
     pub file_ttl_seconds: u64,
@@ -95,17 +93,14 @@ pub async fn system_status(State(state): State<AppState>) -> Json<SystemStatusRe
         probe_binary(&state.config.gallery_dl_path, "--version"),
         probe_binary(&state.config.ffmpeg_path, "-version"),
         probe_binary(&state.config.deno_path, "--version"),
-        state.object_storage.health_check(),
-        calculate_storage_usage(
-            state.object_storage.as_ref(),
-            &state.config.s3_key_prefix,
-        ),
+        state.file_storage.health_check(),
+        calculate_storage_usage(state.file_storage.as_ref()),
     );
 
-    let (used_bytes, object_count) = match usage_res {
+    let (used_bytes, file_count) = match usage_res {
         Ok(usage) => usage,
         Err(err) => {
-            tracing::warn!("Failed to calculate object storage usage: {err}");
+            tracing::warn!("Failed to calculate storage usage: {err}");
             (0, 0)
         }
     };
@@ -120,12 +115,10 @@ pub async fn system_status(State(state): State<AppState>) -> Json<SystemStatusRe
         },
         storage: StorageStatus {
             provider: storage_info.provider,
-            endpoint: storage_info.endpoint,
-            public_endpoint: storage_info.public_endpoint,
-            bucket: storage_info.bucket,
+            root_dir: storage_info.root_dir,
             healthy: storage_info.healthy,
             error: storage_info.error,
-            object_count,
+            file_count,
             used_bytes,
             max_storage_mb: state.config.max_storage_mb,
             file_ttl_seconds: state.config.file_ttl_seconds,

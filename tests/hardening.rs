@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::Router;
@@ -25,8 +27,13 @@ use social_media_flexible::core::models::StoredFile;
 use social_media_flexible::core::models::now_epoch_ms;
 use social_media_flexible::core::retention::calculate_storage_usage;
 use social_media_flexible::core::retention::prune_storage;
-use social_media_flexible::storage::InMemoryObjectStorage;
+use social_media_flexible::storage::BoxFuture;
+use social_media_flexible::storage::FileStorage;
+use social_media_flexible::storage::LocalFileStorage;
+use social_media_flexible::storage::OpenedFile;
 use social_media_flexible::storage::SqliteStore;
+use social_media_flexible::storage::StorageInfo;
+use social_media_flexible::storage::StoredFileSummary;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -54,13 +61,91 @@ impl Drop for TempDir {
     }
 }
 
-fn make_state(temp_dir: PathBuf, ytdlp_path: String) -> (AppState, Arc<InMemoryObjectStorage>) {
-    let storage = Arc::new(InMemoryObjectStorage::new("smf-temp-downloads"));
+#[derive(Clone)]
+struct FaultInjectStorage {
+    inner: LocalFileStorage,
+    fail_deletes: Arc<AtomicBool>,
+}
+
+impl FaultInjectStorage {
+    fn new(root_dir: PathBuf) -> Self {
+        Self {
+            inner: LocalFileStorage::new(root_dir),
+            fail_deletes: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn set_fail_deletes(&self, fail: bool) {
+        self.fail_deletes.store(fail, Ordering::Relaxed);
+    }
+
+    fn write_raw(&self, key: &str, bytes: &[u8], age_ms: u64) {
+        let dest = self.inner.resolve_key(key).expect("resolve key");
+        std::fs::create_dir_all(dest.parent().expect("parent")).expect("create parent");
+        std::fs::write(&dest, bytes).expect("write raw file");
+        let modified = std::time::SystemTime::now() - Duration::from_millis(age_ms);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dest)
+            .expect("open for mtime");
+        file.set_modified(modified).expect("set mtime");
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.inner.resolve_key(key).is_ok_and(|p| p.exists())
+    }
+}
+
+impl FileStorage for FaultInjectStorage {
+    fn init(&self) -> BoxFuture<'_, Result<(), AppError>> {
+        self.inner.init()
+    }
+
+    fn health_check(&self) -> BoxFuture<'_, StorageInfo> {
+        self.inner.health_check()
+    }
+
+    fn commit_file(&self, key: &str, source_path: &Path) -> BoxFuture<'_, Result<u64, AppError>> {
+        self.inner.commit_file(key, source_path)
+    }
+
+    fn open_file(
+        &self,
+        key: &str,
+        range: Option<&str>,
+    ) -> BoxFuture<'_, Result<OpenedFile, AppError>> {
+        self.inner.open_file(key, range)
+    }
+
+    fn delete_files(&self, keys: &[String]) -> BoxFuture<'_, Result<usize, AppError>> {
+        if self.fail_deletes.load(Ordering::Relaxed) {
+            return Box::pin(async { Err(AppError::Storage("simulated delete failure".to_owned())) });
+        }
+        self.inner.delete_files(keys)
+    }
+
+    fn list_files(&self) -> BoxFuture<'_, Result<Vec<StoredFileSummary>, AppError>> {
+        self.inner.list_files()
+    }
+
+    fn compute_crc32(&self, key: &str) -> BoxFuture<'_, Result<u32, AppError>> {
+        self.inner.compute_crc32(key)
+    }
+}
+
+fn make_state(
+    temp_dir: PathBuf,
+    storage_dir: PathBuf,
+    ytdlp_path: String,
+) -> (AppState, Arc<FaultInjectStorage>) {
+    std::fs::create_dir_all(&storage_dir).expect("create storage dir");
+    let storage = Arc::new(FaultInjectStorage::new(storage_dir.clone()));
     let config = AppConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
         api_token: "hardening-test-token".to_string(),
         temp_dir,
+        storage_dir,
         db_path: PathBuf::from(":memory:"),
         ytdlp_path,
         gallery_dl_path: "definitely-missing-gallery-dl".to_string(),
@@ -71,14 +156,6 @@ fn make_state(temp_dir: PathBuf, ytdlp_path: String) -> (AppState, Arc<InMemoryO
         file_ttl_seconds: 3600,
         cleanup_interval_seconds: 60,
         max_storage_mb: 20480,
-        s3_endpoint: "http://memory.local:8333".to_string(),
-        s3_public_endpoint: None,
-        s3_bucket: "smf-temp-downloads".to_string(),
-        s3_region: "us-east-1".to_string(),
-        s3_access_key_id: "test-access-key".to_string(),
-        s3_secret_access_key: "test-secret-key".to_string(),
-        s3_force_path_style: true,
-        s3_key_prefix: "jobs".to_string(),
     };
     let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
     let state = AppState::new(config, store, storage.clone()).expect("app state");
@@ -154,12 +231,9 @@ async fn start_fast_media_server(payload: Vec<u8>) -> (String, tokio::task::Join
 }
 
 #[test]
-fn app_config_from_lookup_enforces_token_s3_and_ttl_defaults() {
+fn app_config_from_lookup_derives_data_dir_and_rejects_overlapping_paths() {
     let base = |key: &str| match key {
         "API_TOKEN" => Some("super-strong-secret-token-2026".to_owned()),
-        "S3_ENDPOINT" => Some("http://seaweedfs:8333/".to_owned()),
-        "S3_ACCESS_KEY_ID" => Some("my-access-key".to_owned()),
-        "S3_SECRET_ACCESS_KEY" => Some("my-secret-key".to_owned()),
         _ => None,
     };
 
@@ -172,12 +246,6 @@ fn app_config_from_lookup_enforces_token_s3_and_ttl_defaults() {
             }
         })
         .expect_err("weak or missing API_TOKEN must be rejected");
-        assert!(matches!(err, AppError::BadRequest(_)));
-    }
-
-    for missing in ["S3_ENDPOINT", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"] {
-        let err = AppConfig::from_lookup(|key| if key == missing { None } else { base(key) })
-            .expect_err("missing S3 env var must be rejected");
         assert!(matches!(err, AppError::BadRequest(_)));
     }
 
@@ -197,18 +265,51 @@ fn app_config_from_lookup_enforces_token_s3_and_ttl_defaults() {
     assert_eq!(cfg.host, "0.0.0.0");
     assert_eq!(cfg.port, 8787);
     assert_eq!(cfg.api_token, "super-strong-secret-token-2026");
-    assert_eq!(cfg.temp_dir, PathBuf::from("/tmp/smf-work"));
+    assert_eq!(cfg.temp_dir, PathBuf::from("/data/work"));
+    assert_eq!(cfg.storage_dir, PathBuf::from("/data/files"));
     assert_eq!(cfg.db_path, PathBuf::from("/data/social_media_flexible.db"));
-    assert_eq!(cfg.s3_endpoint, "http://seaweedfs:8333");
-    assert_eq!(cfg.s3_public_endpoint, None);
-    assert_eq!(cfg.s3_bucket, "smf-temp-downloads");
-    assert_eq!(cfg.s3_region, "us-east-1");
-    assert!(cfg.s3_force_path_style);
-    assert_eq!(cfg.s3_key_prefix, "jobs");
     assert_eq!(cfg.file_ttl_seconds, 3600);
     assert_eq!(cfg.cleanup_interval_seconds, 60);
     assert_eq!(cfg.max_storage_mb, 20480);
     assert!(cfg.allowed_origins.is_empty());
+
+    // Custom DATA_DIR propagates to derived paths
+    let custom = AppConfig::from_lookup(|key| match key {
+        "API_TOKEN" => Some("strong-token".to_owned()),
+        "DATA_DIR" => Some("/srv/smf".to_owned()),
+        _ => None,
+    })
+    .expect("custom data dir");
+    assert_eq!(custom.temp_dir, PathBuf::from("/srv/smf/work"));
+    assert_eq!(custom.storage_dir, PathBuf::from("/srv/smf/files"));
+    assert_eq!(
+        custom.db_path,
+        PathBuf::from("/srv/smf/social_media_flexible.db")
+    );
+
+    // Reject equal or nested TEMP_DIR / STORAGE_DIR / DB_PATH
+    let invalid_cases = [
+        ("/data/same", "/data/same", "/data/app.db"),
+        ("/data/work", "/data/work/files", "/data/app.db"),
+        ("/data/files/work", "/data/files", "/data/app.db"),
+        ("/data/work", "/data/files", "/data/work/app.db"),
+        ("/data/work", "/data/files", "/data/files/app.db"),
+        ("/data/a/../work", "/data/work", "/data/app.db"),
+    ];
+    for (temp, storage, db) in invalid_cases {
+        let err = AppConfig::from_lookup(|key| match key {
+            "API_TOKEN" => Some("strong-token".to_owned()),
+            "TEMP_DIR" => Some(temp.to_owned()),
+            "STORAGE_DIR" => Some(storage.to_owned()),
+            "DB_PATH" => Some(db.to_owned()),
+            _ => None,
+        })
+        .expect_err("overlapping paths must be rejected");
+        assert!(
+            matches!(err, AppError::BadRequest(_)),
+            "expected BadRequest for temp={temp} storage={storage} db={db}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -228,10 +329,11 @@ async fn cleanup_temp_dir_removes_all_leftover_entries() {
 async fn shutdown_cancels_inflight_download_and_cleans_temp_dir() {
     let dir = TempDir::new("smf-shutdown-test");
     let temp_dir = dir.path().join("work");
+    let storage_dir = dir.path().join("files");
     std::fs::create_dir_all(&temp_dir).expect("create temp dir");
 
     let (base_url, server_handle) = start_slow_server().await;
-    let (state, storage) = make_state(temp_dir.clone(), "missing-yt-dlp".to_string());
+    let (state, storage) = make_state(temp_dir.clone(), storage_dir, "missing-yt-dlp".to_string());
 
     let job = state
         .manager
@@ -271,8 +373,8 @@ async fn shutdown_cancels_inflight_download_and_cleans_temp_dir() {
         "expected empty scratch dir after shutdown"
     );
     assert!(
-        storage.keys().is_empty(),
-        "expected no uploaded objects after canceled shutdown"
+        storage.list_files().await.expect("list").is_empty(),
+        "expected no committed files after canceled shutdown"
     );
 
     let after = state.manager.get_job(job.id).await.expect("get job");
@@ -286,6 +388,7 @@ async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
 
     let dir = TempDir::new("smf-cancel-retry-test");
     let temp_dir = dir.path().join("work");
+    let storage_dir = dir.path().join("files");
     std::fs::create_dir_all(&temp_dir).expect("create temp dir");
 
     let (base_url, server_handle) = start_fast_media_server(b"fake-mp4-bytes".to_vec()).await;
@@ -310,7 +413,11 @@ async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
     perms.set_mode(0o755);
     std::fs::set_permissions(&script_path, perms).expect("chmod mock yt-dlp");
 
-    let (state, storage) = make_state(temp_dir.clone(), script_path.to_string_lossy().into_owned());
+    let (state, storage) = make_state(
+        temp_dir.clone(),
+        storage_dir,
+        script_path.to_string_lossy().into_owned(),
+    );
     let mut rx = state.manager.subscribe();
 
     let job = state
@@ -373,7 +480,7 @@ async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
     let stored = state.manager.get_job(job.id).await.expect("get final job");
     assert_eq!(stored.status, JobStatus::Completed);
     assert_eq!(stored.output_files.len(), 1);
-    assert!(storage.contains_key(&stored.output_files[0].object_key));
+    assert!(storage.contains_key(&stored.output_files[0].storage_key));
     assert!(is_dir_empty(&temp_dir));
 }
 
@@ -381,16 +488,21 @@ async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
 async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience() {
     let dir = TempDir::new("smf-retention-test");
     let temp_dir = dir.path().join("work");
+    let storage_dir = dir.path().join("files");
     std::fs::create_dir_all(&temp_dir).expect("create temp dir");
 
-    let (state, storage) = make_state(temp_dir, "definitely-missing-yt-dlp".to_string());
+    let (state, storage) = make_state(
+        temp_dir,
+        storage_dir.clone(),
+        "definitely-missing-yt-dlp".to_string(),
+    );
     let store = state.store.clone();
     let mut rx = state.manager.subscribe();
     let now = now_epoch_ms();
 
     // 1. Expired completed job (expired 5m ago)
-    let expired_key = "jobs/expired/000_expired.mp4";
-    storage.put_raw(expired_key, vec![1u8; 100 * 1024], "video/mp4", now - 4_000_000);
+    let expired_key = "expired/000_expired.mp4";
+    storage.write_raw(expired_key, &vec![1u8; 100 * 1024], 4_000_000);
     let expired_id = Uuid::new_v4();
     store
         .insert_job(NewJobRecord {
@@ -410,11 +522,11 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
             JobPatch {
                 status: Some(JobStatus::Completed),
                 output_files: Some(vec![StoredFile {
-                    object_key: expired_key.to_string(),
+                    storage_key: expired_key.to_string(),
                     filename: "expired.mp4".to_string(),
                     content_type: "video/mp4".to_string(),
                     size_bytes: 100 * 1024,
-                    crc32: 1,
+                    crc32: None,
                 }]),
                 expires_at_ms: Some(Some(expired_at)),
                 ..JobPatch::default()
@@ -423,9 +535,9 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
         .await
         .expect("update expired");
 
-    // 2. Active (uploading) job -> NEVER pruned
-    let active_key = "jobs/active/000_active.mp4";
-    storage.put_raw(active_key, vec![2u8; 50 * 1024], "video/mp4", now - 7_200_000);
+    // 2. Active (remuxing) job -> NEVER pruned
+    let active_key = "active/000_active.mp4";
+    storage.write_raw(active_key, &vec![2u8; 50 * 1024], 7_200_000);
     let active_id = Uuid::new_v4();
     store
         .insert_job(NewJobRecord {
@@ -442,13 +554,13 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
         .update_job(
             active_id,
             JobPatch {
-                status: Some(JobStatus::Uploading),
+                status: Some(JobStatus::Remuxing),
                 output_files: Some(vec![StoredFile {
-                    object_key: active_key.to_string(),
+                    storage_key: active_key.to_string(),
                     filename: "active.mp4".to_string(),
                     content_type: "video/mp4".to_string(),
                     size_bytes: 50 * 1024,
-                    crc32: 2,
+                    crc32: None,
                 }]),
                 expires_at_ms: Some(Some(now - 3_600_000)),
                 ..JobPatch::default()
@@ -458,8 +570,8 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
         .expect("update active");
 
     // 3. Old unexpired job (700 KiB, expires in 10m) & new unexpired job (700 KiB, expires in 55m)
-    let quota_old_key = "jobs/old/000_old.mp4";
-    storage.put_raw(quota_old_key, vec![3u8; 700 * 1024], "video/mp4", now - 3_000_000);
+    let quota_old_key = "old/000_old.mp4";
+    storage.write_raw(quota_old_key, &vec![3u8; 700 * 1024], 3_000_000);
     let quota_old_id = Uuid::new_v4();
     store
         .insert_job(NewJobRecord {
@@ -478,11 +590,11 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
             JobPatch {
                 status: Some(JobStatus::Completed),
                 output_files: Some(vec![StoredFile {
-                    object_key: quota_old_key.to_string(),
+                    storage_key: quota_old_key.to_string(),
                     filename: "old.mp4".to_string(),
                     content_type: "video/mp4".to_string(),
                     size_bytes: 700 * 1024,
-                    crc32: 3,
+                    crc32: None,
                 }]),
                 expires_at_ms: Some(Some(now + 600_000)),
                 ..JobPatch::default()
@@ -491,8 +603,8 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
         .await
         .expect("update quota old");
 
-    let quota_new_key = "jobs/new/000_new.mp4";
-    storage.put_raw(quota_new_key, vec![4u8; 700 * 1024], "video/mp4", now - 60_000);
+    let quota_new_key = "new/000_new.mp4";
+    storage.write_raw(quota_new_key, &vec![4u8; 700 * 1024], 60_000);
     let quota_new_id = Uuid::new_v4();
     store
         .insert_job(NewJobRecord {
@@ -511,11 +623,11 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
             JobPatch {
                 status: Some(JobStatus::Completed),
                 output_files: Some(vec![StoredFile {
-                    object_key: quota_new_key.to_string(),
+                    storage_key: quota_new_key.to_string(),
                     filename: "new.mp4".to_string(),
                     content_type: "video/mp4".to_string(),
                     size_bytes: 700 * 1024,
-                    crc32: 4,
+                    crc32: None,
                 }]),
                 expires_at_ms: Some(Some(now + 3_300_000)),
                 ..JobPatch::default()
@@ -524,25 +636,24 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
         .await
         .expect("update quota new");
 
-    // 4. Orphan object older than 1h (should be swept) & fresh orphan object (should stay)
-    let orphan_old_key = "jobs/orphan/old.mp4";
-    storage.put_raw(orphan_old_key, vec![5u8; 10 * 1024], "video/mp4", now - 3_700_000);
-    let orphan_fresh_key = "jobs/orphan/fresh.mp4";
-    storage.put_raw(orphan_fresh_key, vec![6u8; 10 * 1024], "video/mp4", now - 10_000);
+    // 4. Orphan file older than 1h (should be swept) & fresh orphan file (should stay)
+    let orphan_old_key = "orphan/old.mp4";
+    storage.write_raw(orphan_old_key, &vec![5u8; 10 * 1024], 3_700_000);
+    let orphan_fresh_key = "orphan/fresh.mp4";
+    storage.write_raw(orphan_fresh_key, &vec![6u8; 10 * 1024], 10_000);
 
-    // 5. Object outside prefix must be untouched
-    let outside_key = "other/keep.txt";
-    storage.put_raw(outside_key, b"KEEP".to_vec(), "text/plain", now - 99_999_000);
+    // Hidden temp files are ignored by list_files
+    storage.write_raw(".tmp_in_progress", b"hidden", 3_700_000);
 
-    let (bytes_before, count_before) = calculate_storage_usage(storage.as_ref(), "jobs")
+    let (bytes_before, count_before) = calculate_storage_usage(storage.as_ref())
         .await
         .expect("usage");
     assert_eq!(count_before, 6);
     assert_eq!(bytes_before, (100 + 50 + 700 + 700 + 10 + 10) * 1024);
 
-    // S3 outage resilience: if deletes fail, SQLite output_files must NOT be cleared
+    // Delete failure resilience: SQLite output_files must NOT be cleared
     storage.set_fail_deletes(true);
-    let failed_sweep = prune_storage(&state.manager, storage.as_ref(), "jobs", 3600, 1)
+    let failed_sweep = prune_storage(&state.manager, storage.as_ref(), 3600, 1)
         .await
         .expect("sweep should tolerate delete failures");
     assert_eq!(failed_sweep.jobs_pruned, 0);
@@ -559,25 +670,25 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     storage.set_fail_deletes(false);
 
     // Real retention sweep (3600s TTL, 1 MiB quota)
-    let report = prune_storage(&state.manager, storage.as_ref(), "jobs", 3600, 1)
+    let report = prune_storage(&state.manager, storage.as_ref(), 3600, 1)
         .await
         .expect("prune storage");
-    assert_eq!(report.expired_objects_removed, 1);
-    assert_eq!(report.quota_objects_removed, 1);
-    assert_eq!(report.orphan_objects_removed, 1);
+    assert_eq!(report.expired_files_removed, 1);
+    assert_eq!(report.quota_files_removed, 1);
+    assert_eq!(report.orphan_files_removed, 1);
     assert_eq!(report.jobs_pruned, 2);
-    assert_eq!(report.remaining_objects, 3);
+    assert_eq!(report.remaining_files, 3);
     assert_eq!(report.remaining_bytes, (50 + 700 + 10) * 1024);
 
     assert!(!storage.contains_key(expired_key));
+    assert!(!storage_dir.join("expired").exists()); // empty parent pruned
     assert!(!storage.contains_key(quota_old_key));
+    assert!(!storage_dir.join("old").exists());
     assert!(!storage.contains_key(orphan_old_key));
     assert!(storage.contains_key(quota_new_key));
     assert!(storage.contains_key(active_key));
     assert!(storage.contains_key(orphan_fresh_key));
-    assert!(storage.contains_key(outside_key));
 
-    // Expired job cleared output_files while preserving expires_at_ms for UI notice
     let expired_after = store
         .get_job(expired_id)
         .await

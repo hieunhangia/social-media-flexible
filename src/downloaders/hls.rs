@@ -1,28 +1,38 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use reqwest::{StatusCode, Url};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
-use tokio::task::JoinSet;
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::core::cancel::CancelToken;
 use crate::core::error::AppError;
+use crate::downloaders::remux::{RemuxRequest, remux_lossless};
 use crate::downloaders::{DEFAULT_USER_AGENT, DownloadProgress, ProgressCallback};
 
+pub type PhaseCallback = Arc<dyn Fn() + Send + Sync>;
+
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(600);
+const PIPE_FINALIZE_TIMEOUT: Duration = Duration::from_secs(120);
+const BROKEN_PIPE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const FETCH_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MASTER_DEPTH: usize = 3;
-const SEGMENT_CONCURRENCY: usize = 8;
-const SEGMENT_WINDOW_AHEAD: usize = 16;
+const SEGMENT_CONCURRENCY: usize = 12;
+const SPLIT_VIDEO_CONCURRENCY: usize = 8;
+const SPLIT_AUDIO_CONCURRENCY: usize = 4;
+const SEGMENT_WINDOW_AHEAD: usize = 48;
+const MAX_READY_BYTES: usize = 96 * 1024 * 1024;
+const SPLIT_MAX_READY_BYTES: usize = 48 * 1024 * 1024;
 const SEGMENT_MAX_RETRIES: usize = 3;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_STDERR_CHARS: usize = 500;
@@ -44,8 +54,17 @@ pub struct ManifestDownloadRequest {
 }
 
 enum ResolvedManifest {
-    NativeHlsVod { segment_urls: Vec<String> },
-    Ffmpeg { url: String, format: ManifestFormat },
+    NativeHlsVod {
+        segment_urls: Vec<String>,
+    },
+    NativeHlsVodSplit {
+        video_segments: Vec<String>,
+        audio_segments: Vec<String>,
+    },
+    Ffmpeg {
+        url: String,
+        format: ManifestFormat,
+    },
 }
 
 struct MasterVariant {
@@ -55,12 +74,40 @@ struct MasterVariant {
     audio_group: Option<String>,
 }
 
+struct AudioTrackOption {
+    url: String,
+    is_default: bool,
+    autoselect: bool,
+}
+
+impl AudioTrackOption {
+    fn rank(&self) -> u8 {
+        if self.is_default {
+            2
+        } else if self.autoselect {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+pub fn build_hls_client() -> Result<reqwest::Client, AppError> {
+    reqwest::Client::builder()
+        .connect_timeout(FETCH_CONNECT_TIMEOUT)
+        .pool_max_idle_per_host(32)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .map_err(|err| AppError::Internal(format!("failed to build manifest HTTP client: {err}")))
+}
+
 pub fn strip_disguised_ts_prefix(bytes: &[u8]) -> &[u8] {
     if bytes.is_empty() {
         return bytes;
     }
 
-    if bytes[0] == TS_SYNC_BYTE && (bytes.len() <= TS_PACKET_SIZE || bytes[TS_PACKET_SIZE] == TS_SYNC_BYTE)
+    if bytes[0] == TS_SYNC_BYTE
+        && (bytes.len() <= TS_PACKET_SIZE || bytes[TS_PACKET_SIZE] == TS_SYNC_BYTE)
     {
         return bytes;
     }
@@ -70,7 +117,8 @@ pub fn strip_disguised_ts_prefix(bytes: &[u8]) -> &[u8] {
         if bytes[i] != TS_SYNC_BYTE {
             continue;
         }
-        let has_second = i + TS_PACKET_SIZE < bytes.len() && bytes[i + TS_PACKET_SIZE] == TS_SYNC_BYTE;
+        let has_second =
+            i + TS_PACKET_SIZE < bytes.len() && bytes[i + TS_PACKET_SIZE] == TS_SYNC_BYTE;
         let has_third =
             i + TS_PACKET_SIZE * 2 < bytes.len() && bytes[i + TS_PACKET_SIZE * 2] == TS_SYNC_BYTE;
 
@@ -80,6 +128,24 @@ pub fn strip_disguised_ts_prefix(bytes: &[u8]) -> &[u8] {
     }
 
     bytes
+}
+
+pub fn build_pipe_ffmpeg_args(temp_output_path: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("-y"),
+        OsString::from("-hide_banner"),
+        OsString::from("-loglevel"),
+        OsString::from("error"),
+        OsString::from("-f"),
+        OsString::from("mpegts"),
+        OsString::from("-fflags"),
+        OsString::from("+genpts"),
+        OsString::from("-i"),
+        OsString::from("pipe:0"),
+        OsString::from("-c"),
+        OsString::from("copy"),
+        temp_output_path.as_os_str().to_os_string(),
+    ]
 }
 
 pub fn build_manifest_ffmpeg_args(
@@ -133,12 +199,6 @@ pub fn build_manifest_ffmpeg_args(
     args.push(OsString::from(&req.url));
     args.push(OsString::from("-c"));
     args.push(OsString::from("copy"));
-
-    if is_mp4_family(temp_output_path) {
-        args.push(OsString::from("-movflags"));
-        args.push(OsString::from("+faststart"));
-    }
-
     args.push(temp_output_path.as_os_str().to_os_string());
     args
 }
@@ -148,6 +208,18 @@ pub async fn download_manifest(
     req: ManifestDownloadRequest,
     cancel: CancelToken,
     on_progress: Option<ProgressCallback>,
+) -> Result<PathBuf, AppError> {
+    let client = build_hls_client()?;
+    download_manifest_with_client(&client, ffmpeg_path, req, cancel, on_progress, None).await
+}
+
+pub async fn download_manifest_with_client(
+    client: &reqwest::Client,
+    ffmpeg_path: &str,
+    req: ManifestDownloadRequest,
+    cancel: CancelToken,
+    on_progress: Option<ProgressCallback>,
+    on_remux_start: Option<PhaseCallback>,
 ) -> Result<PathBuf, AppError> {
     if cancel.is_canceled() {
         return Err(AppError::Canceled(
@@ -170,15 +242,8 @@ pub async fn download_manifest(
         })?;
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(FETCH_CONNECT_TIMEOUT)
-        .pool_max_idle_per_host(SEGMENT_CONCURRENCY * 2)
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .map_err(|err| AppError::Internal(format!("failed to build manifest HTTP client: {err}")))?;
-
     let req_headers = build_reqwest_headers(&req.headers)?;
-    let resolved = resolve_manifest(&client, trimmed_url, &req_headers, &cancel).await?;
+    let resolved = resolve_manifest(client, trimmed_url, &req_headers, &cancel).await?;
 
     let temp_output_path = make_temp_output_path(&req.output_path, "remuxing");
     remove_file_if_exists(&temp_output_path).await;
@@ -186,7 +251,7 @@ pub async fn download_manifest(
     match resolved {
         ResolvedManifest::NativeHlsVod { segment_urls } => {
             download_native_hls_vod(
-                &client,
+                client,
                 ffmpeg_path,
                 &req_headers,
                 segment_urls,
@@ -194,6 +259,24 @@ pub async fn download_manifest(
                 &req.output_path,
                 cancel,
                 on_progress,
+                on_remux_start,
+            )
+            .await
+        }
+        ResolvedManifest::NativeHlsVodSplit {
+            video_segments,
+            audio_segments,
+        } => {
+            download_native_hls_vod_split(
+                client,
+                ffmpeg_path,
+                &req_headers,
+                video_segments,
+                audio_segments,
+                &req.output_path,
+                cancel,
+                on_progress,
+                on_remux_start,
             )
             .await
         }
@@ -204,8 +287,14 @@ pub async fn download_manifest(
                 headers: req.headers,
             };
             let args = build_manifest_ffmpeg_args(&ffmpeg_req, format, &temp_output_path);
-            run_ffmpeg_and_finalize(ffmpeg_path, &args, &temp_output_path, &req.output_path, cancel)
-                .await
+            run_ffmpeg_and_finalize(
+                ffmpeg_path,
+                &args,
+                &temp_output_path,
+                &req.output_path,
+                cancel,
+            )
+            .await
         }
     }
 }
@@ -232,7 +321,7 @@ async fn resolve_manifest(
         };
 
         let trimmed = fetched.trim_start_matches('\u{feff}').trim_start();
-        if trimmed.starts_with("<") || trimmed.contains("<MPD") {
+        if trimmed.starts_with('<') || trimmed.contains("<MPD") {
             return Ok(ResolvedManifest::Ffmpeg {
                 url: current_url,
                 format: ManifestFormat::Dash,
@@ -250,6 +339,32 @@ async fn resolve_manifest(
                 MasterDecision::Follow(next_url) => {
                     current_url = next_url;
                     continue;
+                }
+                MasterDecision::FollowWithAudio {
+                    video_url,
+                    audio_url,
+                } => {
+                    let (video_text, audio_text) = tokio::try_join!(
+                        fetch_playlist_text(client, &video_url, headers, cancel),
+                        fetch_playlist_text(client, &audio_url, headers, cancel),
+                    )?;
+                    if let (Some(v_text), Some(a_text)) = (video_text, audio_text) {
+                        let v_trimmed = v_text.trim_start_matches('\u{feff}').trim_start();
+                        let a_trimmed = a_text.trim_start_matches('\u{feff}').trim_start();
+                        if let (Some(video_segments), Some(audio_segments)) = (
+                            parse_media_playlist(&video_url, v_trimmed),
+                            parse_media_playlist(&audio_url, a_trimmed),
+                        ) {
+                            return Ok(ResolvedManifest::NativeHlsVodSplit {
+                                video_segments,
+                                audio_segments,
+                            });
+                        }
+                    }
+                    return Ok(ResolvedManifest::Ffmpeg {
+                        url: current_url,
+                        format: ManifestFormat::Hls,
+                    });
                 }
                 MasterDecision::UseFfmpeg => {
                     return Ok(ResolvedManifest::Ffmpeg {
@@ -327,12 +442,17 @@ async fn fetch_playlist_text(
 
 enum MasterDecision {
     Follow(String),
+    FollowWithAudio {
+        video_url: String,
+        audio_url: String,
+    },
     UseFfmpeg,
 }
 
 fn parse_master_playlist(base_url: &str, text: &str) -> Option<MasterDecision> {
     let base = Url::parse(base_url).ok()?;
     let mut has_external_audio_uri = false;
+    let mut audio_groups: HashMap<String, AudioTrackOption> = HashMap::new();
     let mut variants = Vec::new();
     let mut pending_info: Option<(u64, u64, Option<String>)> = None;
 
@@ -341,10 +461,34 @@ fn parse_master_playlist(base_url: &str, text: &str) -> Option<MasterDecision> {
         if line.is_empty() {
             continue;
         }
-        if line.starts_with("#EXT-X-MEDIA:") {
-            let upper = line.to_ascii_uppercase();
-            if upper.contains("TYPE=AUDIO") && upper.contains("URI=") {
+        if let Some(attrs) = line.strip_prefix("#EXT-X-MEDIA:") {
+            let media_type = parse_unquoted_or_quoted_attr(attrs, "TYPE");
+            if media_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("AUDIO"))
+                && let Some(uri) = parse_quoted_attr(attrs, "URI")
+            {
                 has_external_audio_uri = true;
+                if let (Some(group_id), Some(resolved)) = (
+                    parse_quoted_attr(attrs, "GROUP-ID"),
+                    resolve_http_url(&base, &uri),
+                ) {
+                    let is_default = parse_unquoted_or_quoted_attr(attrs, "DEFAULT")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("YES"));
+                    let autoselect = parse_unquoted_or_quoted_attr(attrs, "AUTOSELECT")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("YES"));
+                    let option = AudioTrackOption {
+                        url: resolved,
+                        is_default,
+                        autoselect,
+                    };
+                    let replace = audio_groups
+                        .get(&group_id)
+                        .is_none_or(|existing| option.rank() > existing.rank());
+                    if replace {
+                        audio_groups.insert(group_id, option);
+                    }
+                }
             }
             continue;
         }
@@ -376,6 +520,14 @@ fn parse_master_playlist(base_url: &str, text: &str) -> Option<MasterDecision> {
 
     variants.sort_by_key(|a| std::cmp::Reverse((a.height, a.bandwidth)));
     let best = &variants[0];
+    if let Some(group_id) = best.audio_group.as_deref()
+        && let Some(audio) = audio_groups.get(group_id)
+    {
+        return Some(MasterDecision::FollowWithAudio {
+            video_url: best.url.clone(),
+            audio_url: audio.url.clone(),
+        });
+    }
     if has_external_audio_uri && best.audio_group.is_some() {
         return Some(MasterDecision::UseFfmpeg);
     }
@@ -420,6 +572,105 @@ fn parse_media_playlist(base_url: &str, text: &str) -> Option<Vec<String>> {
     Some(segments)
 }
 
+enum SegmentSink {
+    Pipe {
+        child: Child,
+        stdin: ChildStdin,
+        stderr_task: Option<JoinHandle<Vec<u8>>>,
+    },
+    File {
+        file: File,
+        path: PathBuf,
+    },
+}
+
+impl SegmentSink {
+    async fn init(
+        first_chunk: &[u8],
+        ffmpeg_path: &str,
+        temp_output_path: &Path,
+        final_output_path: &Path,
+    ) -> Result<Self, AppError> {
+        if first_chunk.first() == Some(&TS_SYNC_BYTE) {
+            let args = build_pipe_ffmpeg_args(temp_output_path);
+            let mut child = match Command::new(ffmpeg_path)
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(err) => {
+                    remove_file_if_exists(temp_output_path).await;
+                    return Err(AppError::ExternalTool(format!(
+                        "failed to spawn ffmpeg '{ffmpeg_path}': {err}"
+                    )));
+                }
+            };
+
+            let Some(stdin) = child.stdin.take() else {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                remove_file_if_exists(temp_output_path).await;
+                return Err(AppError::ExternalTool(
+                    "failed to open ffmpeg stdin pipe".into(),
+                ));
+            };
+
+            let stderr_task = child.stderr.take().map(|mut stderr| {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let _ = stderr.read_to_end(&mut buf).await;
+                    buf
+                })
+            });
+
+            Ok(Self::Pipe {
+                child,
+                stdin,
+                stderr_task,
+            })
+        } else {
+            let fallback_path = make_temp_output_path(final_output_path, "segments")
+                .with_extension("bin");
+            remove_file_if_exists(&fallback_path).await;
+            let file = File::create(&fallback_path).await.map_err(|err| {
+                AppError::Download(format!("failed to create HLS temp file: {err}"))
+            })?;
+            Ok(Self::File {
+                file,
+                path: fallback_path,
+            })
+        }
+    }
+
+    async fn abort_and_cleanup(self, temp_output_path: &Path) {
+        match self {
+            Self::Pipe {
+                mut child,
+                stdin,
+                stderr_task,
+            } => {
+                drop(stdin);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if let Some(task) = stderr_task {
+                    task.abort();
+                    let _ = task.await;
+                }
+                remove_file_if_exists(temp_output_path).await;
+            }
+            Self::File { file, path } => {
+                drop(file);
+                remove_file_if_exists(&path).await;
+                remove_file_if_exists(temp_output_path).await;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_native_hls_vod(
     client: &reqwest::Client,
@@ -430,52 +681,453 @@ async fn download_native_hls_vod(
     final_output_path: &Path,
     cancel: CancelToken,
     on_progress: Option<ProgressCallback>,
+    on_remux_start: Option<PhaseCallback>,
 ) -> Result<PathBuf, AppError> {
     let total_segments = segment_urls.len();
-    let ts_path = make_temp_output_path(final_output_path, "segments");
-    let ts_path = ts_path.with_extension("ts");
-    remove_file_if_exists(&ts_path).await;
+    let urls = Arc::new(segment_urls);
+    let mut join_set: JoinSet<Result<(usize, Vec<u8>), AppError>> = JoinSet::new();
+    let mut ready: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    let mut ready_bytes: usize = 0;
+    let mut next_to_spawn = 0usize;
+    let mut next_to_write = 0usize;
+    let mut completed_segments = 0usize;
+    let mut written_bytes = 0u64;
+    let mut last_emit = Instant::now();
+    let mut last_bytes = 0u64;
+    let mut sink: Option<SegmentSink> = None;
 
-    let download_res = fetch_and_concat_segments(
-        client,
-        headers,
-        Arc::new(segment_urls),
-        &ts_path,
-        &cancel,
-        &on_progress,
-    )
-    .await;
+    while next_to_write < total_segments {
+        if cancel.is_canceled() {
+            abort_join_set(&mut join_set).await;
+            if let Some(s) = sink.take() {
+                s.abort_and_cleanup(temp_output_path).await;
+            }
+            return Err(AppError::Canceled("HLS download canceled".into()));
+        }
 
-    if let Err(err) = download_res {
-        remove_file_if_exists(&ts_path).await;
+        while next_to_spawn < total_segments
+            && join_set.len() < SEGMENT_CONCURRENCY
+            && next_to_spawn < next_to_write + SEGMENT_WINDOW_AHEAD
+            && (ready_bytes < MAX_READY_BYTES || next_to_spawn == next_to_write)
+        {
+            let idx = next_to_spawn;
+            next_to_spawn += 1;
+            let client = client.clone();
+            let headers = headers.clone();
+            let url = urls[idx].clone();
+            let cancel = cancel.clone();
+            join_set.spawn(async move {
+                let bytes = fetch_segment_with_retry(&client, &headers, &url, &cancel).await?;
+                Ok((idx, bytes))
+            });
+        }
+
+        let joined = tokio::select! {
+            _ = cancel.cancelled() => {
+                abort_join_set(&mut join_set).await;
+                if let Some(s) = sink.take() {
+                    s.abort_and_cleanup(temp_output_path).await;
+                }
+                return Err(AppError::Canceled("HLS download canceled".into()));
+            }
+            next = join_set.join_next() => match next {
+                Some(res) => res,
+                None => break,
+            }
+        };
+
+        let (idx, bytes) = match joined {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                abort_join_set(&mut join_set).await;
+                if let Some(s) = sink.take() {
+                    s.abort_and_cleanup(temp_output_path).await;
+                }
+                return Err(err);
+            }
+            Err(err) => {
+                abort_join_set(&mut join_set).await;
+                if let Some(s) = sink.take() {
+                    s.abort_and_cleanup(temp_output_path).await;
+                }
+                return Err(AppError::Download(format!("HLS segment task failed: {err}")));
+            }
+        };
+
+        completed_segments += 1;
+        ready_bytes = ready_bytes.saturating_add(bytes.len());
+        ready.insert(idx, bytes);
+
+        while let Some(seg_bytes) = ready.remove(&next_to_write) {
+            ready_bytes = ready_bytes.saturating_sub(seg_bytes.len());
+            let clean = strip_disguised_ts_prefix(&seg_bytes);
+
+            if sink.is_none() {
+                match SegmentSink::init(clean, ffmpeg_path, temp_output_path, final_output_path)
+                    .await
+                {
+                    Ok(created) => sink = Some(created),
+                    Err(err) => {
+                        abort_join_set(&mut join_set).await;
+                        return Err(err);
+                    }
+                }
+            }
+
+            let write_res = match sink.as_mut() {
+                Some(SegmentSink::Pipe { stdin, .. }) => {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            abort_join_set(&mut join_set).await;
+                            if let Some(s) = sink.take() {
+                                s.abort_and_cleanup(temp_output_path).await;
+                            }
+                            return Err(AppError::Canceled("HLS download canceled".into()));
+                        }
+                        res = stdin.write_all(clean) => res,
+                    }
+                }
+                Some(SegmentSink::File { file, .. }) => file.write_all(clean).await,
+                None => unreachable!("sink initialized above"),
+            };
+
+            if let Err(write_err) = write_res {
+                abort_join_set(&mut join_set).await;
+                if let Some(s) = sink.take() {
+                    return match s {
+                        SegmentSink::Pipe {
+                            mut child,
+                            stdin,
+                            stderr_task,
+                        } => {
+                            drop(stdin);
+                            let _ = tokio::time::timeout(BROKEN_PIPE_WAIT_TIMEOUT, child.wait())
+                                .await;
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            let stderr_bytes = match stderr_task {
+                                Some(task) => task.await.unwrap_or_default(),
+                                None => Vec::new(),
+                            };
+                            remove_file_if_exists(temp_output_path).await;
+                            let excerpt = trim_stderr(&stderr_bytes);
+                            let detail = if excerpt.is_empty() {
+                                format!("ffmpeg pipe write failed: {write_err}")
+                            } else {
+                                format!("ffmpeg pipe failed: {excerpt}")
+                            };
+                            Err(AppError::ExternalTool(detail))
+                        }
+                        SegmentSink::File { file, path } => {
+                            drop(file);
+                            remove_file_if_exists(&path).await;
+                            remove_file_if_exists(temp_output_path).await;
+                            Err(AppError::Download(format!(
+                                "failed to write HLS segment data: {write_err}"
+                            )))
+                        }
+                    };
+                }
+            }
+
+            written_bytes = written_bytes.saturating_add(clean.len() as u64);
+            next_to_write += 1;
+        }
+
+        if let Some(cb) = on_progress.as_ref()
+            && (last_emit.elapsed() >= PROGRESS_INTERVAL || next_to_write == total_segments)
+        {
+            let elapsed = last_emit.elapsed().as_secs_f64();
+            let delta = written_bytes.saturating_sub(last_bytes);
+            let speed_bps = if elapsed > 0.0 {
+                (delta as f64 / elapsed) as u64
+            } else {
+                0
+            };
+            last_emit = Instant::now();
+            last_bytes = written_bytes;
+            let estimated_total = if completed_segments > 0 && next_to_write > 0 {
+                let scaled = (written_bytes as u128).saturating_mul(total_segments as u128)
+                    / (next_to_write as u128);
+                Some(scaled.min(u64::MAX as u128) as u64)
+            } else {
+                None
+            };
+            cb(DownloadProgress {
+                downloaded_bytes: written_bytes,
+                total_bytes: estimated_total,
+                speed_bps,
+            });
+        }
+    }
+
+    if next_to_write != total_segments {
+        abort_join_set(&mut join_set).await;
+        if let Some(s) = sink.take() {
+            s.abort_and_cleanup(temp_output_path).await;
+        }
+        return Err(AppError::Download(format!(
+            "HLS download incomplete: wrote {next_to_write}/{total_segments} segments"
+        )));
+    }
+
+    let Some(active_sink) = sink.take() else {
+        return Err(AppError::Download("HLS playlist had no segment data".into()));
+    };
+
+    if let Some(cb) = on_remux_start {
+        cb();
+    }
+
+    match active_sink {
+        SegmentSink::Pipe {
+            mut child,
+            mut stdin,
+            stderr_task,
+        } => {
+            if let Err(err) = stdin.flush().await {
+                tracing::debug!("ffmpeg stdin flush error before EOF: {err}");
+            }
+            drop(stdin);
+
+            let outcome = tokio::select! {
+                _ = cancel.cancelled() => WaitOutcome::Canceled,
+                res = tokio::time::timeout(PIPE_FINALIZE_TIMEOUT, child.wait()) => match res {
+                    Ok(status_res) => WaitOutcome::Finished(status_res),
+                    Err(_) => WaitOutcome::TimedOut,
+                },
+            };
+
+            match outcome {
+                WaitOutcome::Canceled => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    if let Some(task) = stderr_task {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                    remove_file_if_exists(temp_output_path).await;
+                    return Err(AppError::Canceled("HLS remux canceled".into()));
+                }
+                WaitOutcome::TimedOut => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    if let Some(task) = stderr_task {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                    remove_file_if_exists(temp_output_path).await;
+                    return Err(AppError::ExternalTool(format!(
+                        "ffmpeg pipe finalization timed out after {}s",
+                        PIPE_FINALIZE_TIMEOUT.as_secs()
+                    )));
+                }
+                WaitOutcome::Finished(Ok(status)) => {
+                    let stderr_bytes = match stderr_task {
+                        Some(task) => task.await.unwrap_or_default(),
+                        None => Vec::new(),
+                    };
+                    if !status.success() {
+                        remove_file_if_exists(temp_output_path).await;
+                        let excerpt = trim_stderr(&stderr_bytes);
+                        let detail = if excerpt.is_empty() {
+                            format!("ffmpeg exited with status {status}")
+                        } else {
+                            format!("ffmpeg exited with status {status}: {excerpt}")
+                        };
+                        return Err(AppError::ExternalTool(detail));
+                    }
+                }
+                WaitOutcome::Finished(Err(err)) => {
+                    if let Some(task) = stderr_task {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                    remove_file_if_exists(temp_output_path).await;
+                    return Err(AppError::ExternalTool(format!(
+                        "failed waiting for ffmpeg: {err}"
+                    )));
+                }
+            }
+
+            finalize_output_file(temp_output_path, final_output_path).await?;
+        }
+        SegmentSink::File { mut file, path } => {
+            if let Err(err) = file.flush().await {
+                drop(file);
+                remove_file_if_exists(&path).await;
+                return Err(AppError::Download(format!(
+                    "failed to flush HLS temp file: {err}"
+                )));
+            }
+            drop(file);
+
+            let remux_args = vec![
+                OsString::from("-y"),
+                OsString::from("-hide_banner"),
+                OsString::from("-loglevel"),
+                OsString::from("error"),
+                OsString::from("-i"),
+                path.as_os_str().to_os_string(),
+                OsString::from("-c"),
+                OsString::from("copy"),
+                temp_output_path.as_os_str().to_os_string(),
+            ];
+            let remux_res = run_ffmpeg_and_finalize(
+                ffmpeg_path,
+                &remux_args,
+                temp_output_path,
+                final_output_path,
+                cancel,
+            )
+            .await;
+            remove_file_if_exists(&path).await;
+            remux_res?;
+        }
+    }
+
+    if let Some(cb) = on_progress {
+        let final_size = tokio::fs::metadata(final_output_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(written_bytes);
+        cb(DownloadProgress {
+            downloaded_bytes: final_size,
+            total_bytes: Some(final_size),
+            speed_bps: 0,
+        });
+    }
+
+    Ok(final_output_path.to_path_buf())
+}
+
+#[derive(Default)]
+struct SplitTrackState {
+    downloaded: AtomicU64,
+    estimated_total: AtomicU64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_native_hls_vod_split(
+    client: &reqwest::Client,
+    ffmpeg_path: &str,
+    headers: &HeaderMap,
+    video_segments: Vec<String>,
+    audio_segments: Vec<String>,
+    final_output_path: &Path,
+    cancel: CancelToken,
+    on_progress: Option<ProgressCallback>,
+    on_remux_start: Option<PhaseCallback>,
+) -> Result<PathBuf, AppError> {
+    let video_temp = make_temp_output_path(final_output_path, "hls_v").with_extension("raw");
+    let audio_temp = make_temp_output_path(final_output_path, "hls_a").with_extension("raw");
+    remove_file_if_exists(&video_temp).await;
+    remove_file_if_exists(&audio_temp).await;
+
+    let v_state = Arc::new(SplitTrackState::default());
+    let a_state = Arc::new(SplitTrackState::default());
+
+    let progress_task = on_progress.as_ref().map(|cb| {
+        let cb = Arc::clone(cb);
+        let v_state = Arc::clone(&v_state);
+        let a_state = Arc::clone(&a_state);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(PROGRESS_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_time = Instant::now();
+            let mut last_bytes = 0u64;
+            loop {
+                ticker.tick().await;
+                let now = Instant::now();
+                let v_dl = v_state.downloaded.load(Ordering::Relaxed);
+                let a_dl = a_state.downloaded.load(Ordering::Relaxed);
+                let v_tot = v_state.estimated_total.load(Ordering::Relaxed);
+                let a_tot = a_state.estimated_total.load(Ordering::Relaxed);
+                let total_dl = v_dl.saturating_add(a_dl);
+                let est_total = if v_tot > 0 && a_tot > 0 {
+                    Some(v_tot.saturating_add(a_tot))
+                } else {
+                    None
+                };
+                let elapsed = now.duration_since(last_time).as_secs_f64();
+                let delta = total_dl.saturating_sub(last_bytes);
+                let speed_bps = if elapsed > 0.0 {
+                    (delta as f64 / elapsed) as u64
+                } else {
+                    0
+                };
+                last_time = now;
+                last_bytes = total_dl;
+                cb(DownloadProgress {
+                    downloaded_bytes: total_dl,
+                    total_bytes: est_total,
+                    speed_bps,
+                });
+            }
+        })
+    });
+
+    let dl_res = tokio::try_join!(
+        fetch_segments_to_file(
+            client,
+            headers,
+            Arc::new(video_segments),
+            &video_temp,
+            SPLIT_VIDEO_CONCURRENCY,
+            &cancel,
+            Arc::clone(&v_state),
+        ),
+        fetch_segments_to_file(
+            client,
+            headers,
+            Arc::new(audio_segments),
+            &audio_temp,
+            SPLIT_AUDIO_CONCURRENCY,
+            &cancel,
+            Arc::clone(&a_state),
+        ),
+    );
+
+    if let Some(task) = progress_task {
+        task.abort();
+        let _ = task.await;
+    }
+
+    if let Err(err) = dl_res {
+        remove_file_if_exists(&video_temp).await;
+        remove_file_if_exists(&audio_temp).await;
         return Err(err);
     }
 
-    let mut remux_args = vec![
-        OsString::from("-y"),
-        OsString::from("-hide_banner"),
-        OsString::from("-loglevel"),
-        OsString::from("error"),
-        OsString::from("-i"),
-        ts_path.as_os_str().to_os_string(),
-        OsString::from("-c"),
-        OsString::from("copy"),
-    ];
-    if is_mp4_family(temp_output_path) {
-        remux_args.push(OsString::from("-movflags"));
-        remux_args.push(OsString::from("+faststart"));
+    if cancel.is_canceled() {
+        remove_file_if_exists(&video_temp).await;
+        remove_file_if_exists(&audio_temp).await;
+        return Err(AppError::Canceled("HLS download canceled".into()));
     }
-    remux_args.push(temp_output_path.as_os_str().to_os_string());
 
-    let remux_res =
-        run_ffmpeg_and_finalize(ffmpeg_path, &remux_args, temp_output_path, final_output_path, cancel)
-            .await;
+    if let Some(cb) = on_remux_start {
+        cb();
+    }
 
-    remove_file_if_exists(&ts_path).await;
+    let remux_res = remux_lossless(
+        ffmpeg_path,
+        RemuxRequest {
+            video_path: video_temp.clone(),
+            audio_path: audio_temp.clone(),
+            output_path: final_output_path.to_path_buf(),
+            delete_inputs: true,
+        },
+        cancel,
+    )
+    .await;
 
-    if let Ok(ref _path) = remux_res
-        && let Some(cb) = on_progress
-    {
+    if let Err(err) = remux_res {
+        remove_file_if_exists(&video_temp).await;
+        remove_file_if_exists(&audio_temp).await;
+        return Err(err);
+    }
+
+    if let Some(cb) = on_progress {
         let final_size = tokio::fs::metadata(final_output_path)
             .await
             .map(|m| m.len())
@@ -487,42 +1139,40 @@ async fn download_native_hls_vod(
         });
     }
 
-    let _ = total_segments;
     remux_res
 }
 
-async fn fetch_and_concat_segments(
+async fn fetch_segments_to_file(
     client: &reqwest::Client,
     headers: &HeaderMap,
     segment_urls: Arc<Vec<String>>,
-    ts_path: &Path,
+    dest_path: &Path,
+    concurrency: usize,
     cancel: &CancelToken,
-    on_progress: &Option<ProgressCallback>,
+    state: Arc<SplitTrackState>,
 ) -> Result<u64, AppError> {
     let total_segments = segment_urls.len();
-    let mut out_file = File::create(ts_path)
+    let mut out_file = File::create(dest_path)
         .await
         .map_err(|err| AppError::Download(format!("failed to create HLS temp file: {err}")))?;
 
     let mut join_set: JoinSet<Result<(usize, Vec<u8>), AppError>> = JoinSet::new();
-    let mut ready: std::collections::BTreeMap<usize, Vec<u8>> = std::collections::BTreeMap::new();
+    let mut ready: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    let mut ready_bytes: usize = 0;
     let mut next_to_spawn = 0usize;
     let mut next_to_write = 0usize;
-    let mut completed_segments = 0usize;
     let mut written_bytes = 0u64;
-    let mut last_emit = Instant::now();
-    let mut last_bytes = 0u64;
 
     while next_to_write < total_segments {
         if cancel.is_canceled() {
-            join_set.abort_all();
-            while join_set.join_next().await.is_some() {}
+            abort_join_set(&mut join_set).await;
             return Err(AppError::Canceled("HLS download canceled".into()));
         }
 
         while next_to_spawn < total_segments
-            && join_set.len() < SEGMENT_CONCURRENCY
+            && join_set.len() < concurrency
             && next_to_spawn < next_to_write + SEGMENT_WINDOW_AHEAD
+            && (ready_bytes < SPLIT_MAX_READY_BYTES || next_to_spawn == next_to_write)
         {
             let idx = next_to_spawn;
             next_to_spawn += 1;
@@ -538,8 +1188,7 @@ async fn fetch_and_concat_segments(
 
         let joined = tokio::select! {
             _ = cancel.cancelled() => {
-                join_set.abort_all();
-                while join_set.join_next().await.is_some() {}
+                abort_join_set(&mut join_set).await;
                 return Err(AppError::Canceled("HLS download canceled".into()));
             }
             next = join_set.join_next() => match next {
@@ -551,58 +1200,38 @@ async fn fetch_and_concat_segments(
         let (idx, bytes) = match joined {
             Ok(Ok(pair)) => pair,
             Ok(Err(err)) => {
-                join_set.abort_all();
-                while join_set.join_next().await.is_some() {}
+                abort_join_set(&mut join_set).await;
                 return Err(err);
             }
             Err(err) => {
-                join_set.abort_all();
-                while join_set.join_next().await.is_some() {}
+                abort_join_set(&mut join_set).await;
                 return Err(AppError::Download(format!("HLS segment task failed: {err}")));
             }
         };
 
-        completed_segments += 1;
+        ready_bytes = ready_bytes.saturating_add(bytes.len());
         ready.insert(idx, bytes);
 
         while let Some(seg_bytes) = ready.remove(&next_to_write) {
+            ready_bytes = ready_bytes.saturating_sub(seg_bytes.len());
             let clean = strip_disguised_ts_prefix(&seg_bytes);
             out_file.write_all(clean).await.map_err(|err| {
                 AppError::Download(format!("failed to write HLS segment data: {err}"))
             })?;
             written_bytes = written_bytes.saturating_add(clean.len() as u64);
             next_to_write += 1;
-        }
 
-        if let Some(cb) = on_progress
-            && (last_emit.elapsed() >= PROGRESS_INTERVAL || next_to_write == total_segments)
-        {
-            let elapsed = last_emit.elapsed().as_secs_f64();
-            let delta = written_bytes.saturating_sub(last_bytes);
-            let speed_bps = if elapsed > 0.0 {
-                (delta as f64 / elapsed) as u64
-            } else {
-                0
-            };
-            last_emit = Instant::now();
-            last_bytes = written_bytes;
-            let estimated_total = if completed_segments > 0 && next_to_write > 0 {
-                let scaled = (written_bytes as u128)
-                    .saturating_mul(total_segments as u128)
-                    / (next_to_write as u128);
-                Some(scaled.min(u64::MAX as u128) as u64)
-            } else {
-                None
-            };
-            cb(DownloadProgress {
-                downloaded_bytes: written_bytes,
-                total_bytes: estimated_total,
-                speed_bps,
-            });
+            let est = (written_bytes as u128).saturating_mul(total_segments as u128)
+                / (next_to_write as u128);
+            state.downloaded.store(written_bytes, Ordering::Relaxed);
+            state
+                .estimated_total
+                .store(est.min(u64::MAX as u128) as u64, Ordering::Relaxed);
         }
     }
 
     if next_to_write != total_segments {
+        abort_join_set(&mut join_set).await;
         return Err(AppError::Download(format!(
             "HLS download incomplete: wrote {next_to_write}/{total_segments} segments"
         )));
@@ -613,6 +1242,11 @@ async fn fetch_and_concat_segments(
         .await
         .map_err(|err| AppError::Download(format!("failed to flush HLS temp file: {err}")))?;
     Ok(written_bytes)
+}
+
+async fn abort_join_set<T: 'static>(join_set: &mut JoinSet<T>) {
+    join_set.abort_all();
+    while join_set.join_next().await.is_some() {}
 }
 
 async fn fetch_segment_with_retry(
@@ -681,6 +1315,12 @@ async fn fetch_segment_with_retry(
     )))
 }
 
+enum WaitOutcome {
+    Canceled,
+    TimedOut,
+    Finished(std::io::Result<std::process::ExitStatus>),
+}
+
 async fn run_ffmpeg_and_finalize(
     ffmpeg_path: &str,
     args: &[OsString],
@@ -712,12 +1352,6 @@ async fn run_ffmpeg_and_finalize(
             buf
         })
     });
-
-    enum WaitOutcome {
-        Canceled,
-        TimedOut,
-        Finished(std::io::Result<std::process::ExitStatus>),
-    }
 
     let outcome = tokio::select! {
         _ = cancel.cancelled() => WaitOutcome::Canceled,
@@ -779,6 +1413,14 @@ async fn run_ffmpeg_and_finalize(
         }
     }
 
+    finalize_output_file(temp_output_path, final_output_path).await?;
+    Ok(final_output_path.to_path_buf())
+}
+
+async fn finalize_output_file(
+    temp_output_path: &Path,
+    final_output_path: &Path,
+) -> Result<(), AppError> {
     match tokio::fs::remove_file(final_output_path).await {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -797,11 +1439,15 @@ async fn run_ffmpeg_and_finalize(
         )));
     }
 
-    Ok(final_output_path.to_path_buf())
+    Ok(())
 }
 
 fn infer_fallback_format(url: &str) -> ManifestFormat {
-    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
     if path.ends_with(".mpd") {
         ManifestFormat::Dash
     } else {
@@ -861,6 +1507,47 @@ fn parse_quoted_attr(attrs: &str, name: &str) -> Option<String> {
     }
 }
 
+fn parse_unquoted_or_quoted_attr(attrs: &str, name: &str) -> Option<String> {
+    let target = format!("{name}=");
+    for part in split_m3u8_attrs(attrs) {
+        let trimmed = part.trim();
+        if trimmed.len() > target.len()
+            && trimmed[..target.len()].eq_ignore_ascii_case(&target)
+        {
+            let raw = trimmed[target.len()..].trim();
+            let val = raw
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(raw)
+                .trim();
+            return if val.is_empty() {
+                None
+            } else {
+                Some(val.to_owned())
+            };
+        }
+    }
+    None
+}
+
+fn split_m3u8_attrs(attrs: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    for (i, ch) in attrs.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                parts.push(&attrs[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&attrs[start..]);
+    parts
+}
+
 fn build_reqwest_headers(raw: &HashMap<String, String>) -> Result<HeaderMap, AppError> {
     let mut map = HeaderMap::new();
     for (k, v) in raw {
@@ -869,8 +1556,9 @@ fn build_reqwest_headers(raw: &HashMap<String, String>) -> Result<HeaderMap, App
             continue;
         }
         let clean_v = strip_crlf(v);
-        let name = HeaderName::from_bytes(clean_k.as_bytes())
-            .map_err(|err| AppError::BadRequest(format!("invalid header name '{clean_k}': {err}")))?;
+        let name = HeaderName::from_bytes(clean_k.as_bytes()).map_err(|err| {
+            AppError::BadRequest(format!("invalid header name '{clean_k}': {err}"))
+        })?;
         let value = HeaderValue::from_str(&clean_v).map_err(|err| {
             AppError::BadRequest(format!("invalid header value for '{clean_k}': {err}"))
         })?;
@@ -913,17 +1601,6 @@ fn format_ffmpeg_headers(headers: &HashMap<String, String>) -> String {
         out.push_str("\r\n");
     }
     out
-}
-
-fn is_mp4_family(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "mp4" | "m4v" | "mov"
-            )
-        })
 }
 
 fn strip_crlf(input: &str) -> String {

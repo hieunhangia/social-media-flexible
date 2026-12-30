@@ -36,7 +36,8 @@ use crate::downloaders::ManifestDownloadRequest;
 use crate::downloaders::ProgressCallback;
 use crate::downloaders::RemuxRequest;
 use crate::downloaders::SegmentedDownloader;
-use crate::downloaders::download_manifest;
+use crate::downloaders::build_hls_client;
+use crate::downloaders::download_manifest_with_client;
 use crate::downloaders::remux_lossless;
 use crate::extractors::CookieItem;
 use crate::extractors::ExtractedMedia;
@@ -47,10 +48,8 @@ use crate::extractors::build_cookie_header_for_url;
 use crate::extractors::extract_direct;
 use crate::extractors::extract_with_gallery_dl;
 use crate::extractors::extract_with_ytdlp;
-use crate::storage::ObjectStorage;
+use crate::storage::FileStorage;
 use crate::storage::SqliteStore;
-use crate::storage::UploadObjectRequest;
-use crate::storage::normalize_object_prefix;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const BROADCAST_INTERVAL: Duration = Duration::from_millis(250);
@@ -91,8 +90,9 @@ struct ActiveRun {
 struct JobManagerInner {
     config: AppConfig,
     store: SqliteStore,
-    object_storage: Arc<dyn ObjectStorage>,
+    file_storage: Arc<dyn FileStorage>,
     downloader: SegmentedDownloader,
+    hls_client: reqwest::Client,
     semaphore: Arc<Semaphore>,
     active_runs: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
     events_tx: broadcast::Sender<JobEvent>,
@@ -159,17 +159,19 @@ impl JobManager {
     pub fn new(
         config: AppConfig,
         store: SqliteStore,
-        object_storage: Arc<dyn ObjectStorage>,
+        file_storage: Arc<dyn FileStorage>,
         downloader: SegmentedDownloader,
         max_concurrent: usize,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let hls_client = build_hls_client().unwrap_or_else(|_| reqwest::Client::new());
         Self {
             inner: Arc::new(JobManagerInner {
                 config,
                 store,
-                object_storage,
+                file_storage,
                 downloader,
+                hls_client,
                 semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
                 active_runs: Arc::new(Mutex::new(HashMap::new())),
                 events_tx,
@@ -189,8 +191,8 @@ impl JobManager {
         self.inner.store.list_jobs_with_stored_files().await
     }
 
-    pub async fn list_active_stored_object_keys(&self) -> Result<Vec<String>, AppError> {
-        self.inner.store.list_active_stored_object_keys().await
+    pub async fn list_active_stored_keys(&self) -> Result<Vec<String>, AppError> {
+        self.inner.store.list_active_stored_keys().await
     }
 
     pub async fn clear_job_outputs(&self, id: Uuid) -> Result<Option<Job>, AppError> {
@@ -320,9 +322,9 @@ impl JobManager {
             let old_keys: Vec<String> = job
                 .output_files
                 .iter()
-                .map(|f| f.object_key.clone())
+                .map(|f| f.storage_key.clone())
                 .collect();
-            let _ = self.inner.object_storage.delete_objects(&old_keys).await;
+            let _ = self.inner.file_storage.delete_files(&old_keys).await;
         }
 
         let updated = self
@@ -373,10 +375,10 @@ impl JobManager {
             let keys: Vec<String> = job
                 .output_files
                 .iter()
-                .map(|f| f.object_key.clone())
+                .map(|f| f.storage_key.clone())
                 .collect();
-            if let Err(err) = self.inner.object_storage.delete_objects(&keys).await {
-                tracing::warn!("Failed to delete objects for job {id}: {err}");
+            if let Err(err) = self.inner.file_storage.delete_files(&keys).await {
+                tracing::warn!("Failed to delete stored files for job {id}: {err}");
             }
         }
 
@@ -469,13 +471,13 @@ fn is_current_run(inner: &JobManagerInner, job_id: Uuid, run_id: Uuid) -> bool {
         .is_some_and(|entry| entry.run_id == run_id)
 }
 
-async fn rollback_uploaded_objects(inner: &JobManagerInner, keys: &[String]) {
+async fn rollback_committed_files(inner: &JobManagerInner, keys: &[String]) {
     if keys.is_empty() {
         return;
     }
-    if let Err(err) = inner.object_storage.delete_objects(keys).await {
+    if let Err(err) = inner.file_storage.delete_files(keys).await {
         tracing::warn!(
-            "Failed to roll back {} uploaded object(s): {err}",
+            "Failed to roll back {} committed file(s): {err}",
             keys.len()
         );
     }
@@ -637,13 +639,12 @@ async fn run_job(
 
     let total_items = extracted.items.len().max(1);
     let mut output_files = Vec::with_capacity(extracted.items.len());
-    let mut uploaded_keys: Vec<String> = Vec::with_capacity(extracted.items.len());
-    let mut total_uploaded_bytes: u64 = 0;
-    let key_prefix = normalize_object_prefix(&inner.config.s3_key_prefix);
+    let mut committed_keys: Vec<String> = Vec::with_capacity(extracted.items.len());
+    let mut total_stored_bytes: u64 = 0;
 
     for (idx, item) in extracted.items.into_iter().enumerate() {
         if cancel.is_canceled() {
-            rollback_uploaded_objects(&inner, &uploaded_keys).await;
+            rollback_committed_files(&inner, &committed_keys).await;
             mark_canceled(&inner, job.id, run_id).await;
             return;
         }
@@ -663,7 +664,7 @@ async fn run_job(
             {
                 job = updated;
             } else {
-                rollback_uploaded_objects(&inner, &uploaded_keys).await;
+                rollback_committed_files(&inner, &committed_keys).await;
                 return;
             }
         }
@@ -700,82 +701,55 @@ async fn run_job(
         };
 
         if let Err(err) = result {
-            rollback_uploaded_objects(&inner, &uploaded_keys).await;
+            rollback_committed_files(&inner, &committed_keys).await;
             handle_job_error(&inner, job.id, run_id, &cancel, err).await;
             return;
         }
 
         if cancel.is_canceled() {
             remove_file_if_exists(&local_path).await;
-            rollback_uploaded_objects(&inner, &uploaded_keys).await;
+            rollback_committed_files(&inner, &committed_keys).await;
             mark_canceled(&inner, job.id, run_id).await;
             return;
         }
 
-        // Transition to Uploading and push to Object Storage
-        if let Some(updated) = update_and_broadcast(
-            &inner,
-            job.id,
-            run_id,
-            JobPatch {
-                status: Some(JobStatus::Uploading),
-                speed_bps: Some(0),
-                ..JobPatch::default()
-            },
-        )
-        .await
-        {
-            job = updated;
-        } else {
-            remove_file_if_exists(&local_path).await;
-            rollback_uploaded_objects(&inner, &uploaded_keys).await;
-            return;
-        }
-
-        let (size_bytes, crc32) = match compute_file_size_and_crc32(&local_path).await {
-            Ok(stats) => stats,
-            Err(err) => {
-                remove_file_if_exists(&local_path).await;
-                rollback_uploaded_objects(&inner, &uploaded_keys).await;
-                handle_job_error(&inner, job.id, run_id, &cancel, err).await;
-                return;
+        // Only compute CRC32 eagerly for multi-file albums (used for streaming ZIP).
+        // Single-file jobs skip reading the file back from disk; ZIP falls back to lazy SIMD CRC32.
+        let crc32 = if total_items > 1 {
+            match compute_file_size_and_crc32(&local_path).await {
+                Ok((_, crc)) => Some(crc),
+                Err(err) => {
+                    remove_file_if_exists(&local_path).await;
+                    rollback_committed_files(&inner, &committed_keys).await;
+                    handle_job_error(&inner, job.id, run_id, &cancel, err).await;
+                    return;
+                }
             }
+        } else {
+            None
         };
 
         let content_type = mime_guess::from_path(&display_filename)
             .first_or_octet_stream()
             .as_ref()
             .to_owned();
-        let safe_key_name = sanitize_object_key_segment(&display_filename);
-        let object_key = format!("{key_prefix}{}/{idx:03}_{safe_key_name}", job.id);
+        let safe_key_name = sanitize_storage_key_segment(&display_filename);
+        let storage_key = format!("{}/{idx:03}_{safe_key_name}", job.id);
 
-        let upload_res = inner
-            .object_storage
-            .upload_file(
-                UploadObjectRequest {
-                    key: &object_key,
-                    file_path: &local_path,
-                    content_type: &content_type,
-                    download_filename: &display_filename,
-                    size_bytes,
-                },
-                cancel.clone(),
-            )
-            .await;
+        let size_bytes = match inner.file_storage.commit_file(&storage_key, &local_path).await {
+            Ok(size) => size,
+            Err(err) => {
+                remove_file_if_exists(&local_path).await;
+                rollback_committed_files(&inner, &committed_keys).await;
+                handle_job_error(&inner, job.id, run_id, &cancel, err).await;
+                return;
+            }
+        };
 
-        // Always remove local scratch file immediately after upload attempt.
-        remove_file_if_exists(&local_path).await;
-
-        if let Err(err) = upload_res {
-            rollback_uploaded_objects(&inner, &uploaded_keys).await;
-            handle_job_error(&inner, job.id, run_id, &cancel, err).await;
-            return;
-        }
-
-        total_uploaded_bytes = total_uploaded_bytes.saturating_add(size_bytes);
-        uploaded_keys.push(object_key.clone());
+        total_stored_bytes = total_stored_bytes.saturating_add(size_bytes);
+        committed_keys.push(storage_key.clone());
         output_files.push(StoredFile {
-            object_key,
+            storage_key,
             filename: display_filename,
             content_type,
             size_bytes,
@@ -787,7 +761,7 @@ async fn run_job(
     let _ = tokio::fs::remove_dir_all(&work_dir).await;
 
     if cancel.is_canceled() {
-        rollback_uploaded_objects(&inner, &uploaded_keys).await;
+        rollback_committed_files(&inner, &committed_keys).await;
         mark_canceled(&inner, job.id, run_id).await;
         return;
     }
@@ -804,8 +778,8 @@ async fn run_job(
         JobPatch {
             status: Some(JobStatus::Completed),
             progress_percent: Some(100.0),
-            downloaded_bytes: Some(total_uploaded_bytes),
-            total_bytes: Some(Some(total_uploaded_bytes)),
+            downloaded_bytes: Some(total_stored_bytes),
+            total_bytes: Some(Some(total_stored_bytes)),
             speed_bps: Some(0),
             output_files: Some(output_files),
             expires_at_ms: Some(Some(expires_at_ms)),
@@ -816,7 +790,7 @@ async fn run_job(
     .await;
 
     if updated.is_none() {
-        rollback_uploaded_objects(&inner, &uploaded_keys).await;
+        rollback_committed_files(&inner, &committed_keys).await;
     }
 }
 
@@ -853,6 +827,7 @@ async fn download_and_remux_item(
         total_items,
         Arc::clone(&v_atomics),
         Some(Arc::clone(&a_atomics)),
+        None,
     );
 
     let v_req = DownloadRequest {
@@ -942,6 +917,7 @@ async fn download_single_item(
     cancel: &CancelToken,
 ) -> Result<(), AppError> {
     let atomics = Arc::new(TrackProgressAtomics::new());
+    let remux_notify = Arc::new(tokio::sync::Notify::new());
     let emitter = spawn_progress_emitter(
         Arc::clone(inner),
         job.clone(),
@@ -950,10 +926,13 @@ async fn download_single_item(
         total_items,
         Arc::clone(&atomics),
         None,
+        Some(Arc::clone(&remux_notify)),
     );
 
     let dl_res = if item.primary.delivery == TrackDelivery::ManifestFfmpeg {
-        download_manifest(
+        let notify = Arc::clone(&remux_notify);
+        download_manifest_with_client(
+            &inner.hls_client,
             &inner.config.ffmpeg_path,
             ManifestDownloadRequest {
                 url: item.primary.url,
@@ -962,6 +941,9 @@ async fn download_single_item(
             },
             cancel.clone(),
             Some(atomics.callback()),
+            Some(Arc::new(move || {
+                notify.notify_one();
+            })),
         )
         .await
         .map(|_| ())
@@ -1010,6 +992,7 @@ fn attach_cookie_header_to_track(track: &mut ExtractedTrack, cookies: &[CookieIt
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_progress_emitter(
     inner: Arc<JobManagerInner>,
     mut base_job: Job,
@@ -1018,6 +1001,7 @@ fn spawn_progress_emitter(
     total_items: usize,
     primary: Arc<TrackProgressAtomics>,
     secondary: Option<Arc<TrackProgressAtomics>>,
+    remux_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(BROADCAST_INTERVAL);
@@ -1025,7 +1009,31 @@ fn spawn_progress_emitter(
         let mut last_persist = Instant::now();
 
         loop {
-            ticker.tick().await;
+            match &remux_notify {
+                Some(notify) => {
+                    tokio::select! {
+                        _ = notify.notified() => {
+                            let _ = update_and_broadcast(
+                                &inner,
+                                base_job.id,
+                                run_id,
+                                JobPatch {
+                                    status: Some(JobStatus::Remuxing),
+                                    progress_percent: Some(100.0),
+                                    speed_bps: Some(0),
+                                    ..JobPatch::default()
+                                },
+                            )
+                            .await;
+                            break;
+                        }
+                        _ = ticker.tick() => {}
+                    }
+                }
+                None => {
+                    ticker.tick().await;
+                }
+            }
 
             if !is_current_run(&inner, base_job.id, run_id) {
                 break;
@@ -1206,7 +1214,7 @@ fn build_display_filename(stem: &str, ext: &str) -> String {
     }
 }
 
-fn sanitize_object_key_segment(raw: &str) -> String {
+fn sanitize_storage_key_segment(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {

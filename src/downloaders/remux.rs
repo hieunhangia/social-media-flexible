@@ -25,7 +25,7 @@ pub fn build_ffmpeg_args(
     audio_path: &Path,
     temp_output_path: &Path,
 ) -> Vec<OsString> {
-    let mut args = vec![
+    vec![
         OsString::from("-y"),
         OsString::from("-hide_banner"),
         OsString::from("-loglevel"),
@@ -40,23 +40,8 @@ pub fn build_ffmpeg_args(
         OsString::from("1:a:0"),
         OsString::from("-c"),
         OsString::from("copy"),
-    ];
-
-    let needs_faststart = temp_output_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            let lower = ext.to_ascii_lowercase();
-            matches!(lower.as_str(), "mp4" | "m4v" | "mov")
-        });
-
-    if needs_faststart {
-        args.push(OsString::from("-movflags"));
-        args.push(OsString::from("+faststart"));
-    }
-
-    args.push(temp_output_path.as_os_str().to_os_string());
-    args
+        temp_output_path.as_os_str().to_os_string(),
+    ]
 }
 
 pub async fn remux_lossless(

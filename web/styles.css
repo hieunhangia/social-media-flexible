@@ -222,8 +222,7 @@ a:focus-visible {
   background: var(--info-bg);
 }
 
-.badge.status-remuxing,
-.badge.status-uploading {
+.badge.status-remuxing {
   color: var(--purple);
   border-color: rgba(167, 139, 250, 0.45);
   background: var(--purple-bg);
@@ -590,8 +589,7 @@ a.job-url {
   background: #64748b;
 }
 
-.progress-fill.status-remuxing,
-.progress-fill.status-uploading {
+.progress-fill.status-remuxing {
   background: var(--purple);
 }
 

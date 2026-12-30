@@ -113,7 +113,6 @@ pub enum JobStatus {
     Extracting,
     Downloading,
     Remuxing,
-    Uploading,
     Completed,
     Failed,
     Canceled,
@@ -126,7 +125,6 @@ impl JobStatus {
             Self::Extracting => "extracting",
             Self::Downloading => "downloading",
             Self::Remuxing => "remuxing",
-            Self::Uploading => "uploading",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Canceled => "canceled",
@@ -143,7 +141,6 @@ impl FromStr for JobStatus {
             "extracting" => Ok(Self::Extracting),
             "downloading" => Ok(Self::Downloading),
             "remuxing" => Ok(Self::Remuxing),
-            "uploading" => Ok(Self::Uploading),
             "completed" => Ok(Self::Completed),
             "failed" => Ok(Self::Failed),
             "canceled" => Ok(Self::Canceled),
@@ -173,11 +170,11 @@ pub struct DirectMediaItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredFile {
-    pub object_key: String,
+    pub storage_key: String,
     pub filename: String,
     pub content_type: String,
     pub size_bytes: u64,
-    pub crc32: u32,
+    pub crc32: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

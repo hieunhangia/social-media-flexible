@@ -145,7 +145,6 @@ const STATUS_LABELS = Object.freeze({
   extracting: "Đang phân tích",
   downloading: "Đang tải",
   remuxing: "Đang ghép",
-  uploading: "Đang tải lên kho",
   completed: "Hoàn thành",
   failed: "Lỗi",
   canceled: "Đã hủy",

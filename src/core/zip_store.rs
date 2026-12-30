@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,9 +11,9 @@ use tokio_util::io::StreamReader;
 
 use crate::core::error::AppError;
 use crate::core::models::StoredFile;
-use crate::storage::ObjectStorage;
+use crate::storage::FileStorage;
 
-const CHUNK_SIZE: usize = 64 * 1024;
+const CHUNK_SIZE: usize = 256 * 1024;
 const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
 const CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
 const END_OF_CENTRAL_DIR_SIG: u32 = 0x0605_4b50;
@@ -20,69 +21,49 @@ const ZIP_VERSION_20: u16 = 20;
 const UTF8_FLAG: u16 = 0x0800;
 const COMPRESSION_STORE: u16 = 0;
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
 #[derive(Debug, Clone)]
-pub struct ObjectZipEntrySpec {
-    pub object_key: String,
+pub struct ZipEntrySpec {
+    pub storage_key: String,
     pub archive_name: String,
     pub size: u32,
     pub crc32: u32,
 }
 
 pub fn crc32_ieee(bytes: &[u8], initial: u32) -> u32 {
-    let mut crc = !initial;
-    for &byte in bytes {
-        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    !crc
+    let mut hasher = crc32fast::Hasher::new_with_initial(initial);
+    hasher.update(bytes);
+    hasher.finalize()
 }
 
 pub async fn compute_file_size_and_crc32(path: &Path) -> Result<(u64, u32), AppError> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to open file for checksum: {e}")))?;
-    let mut buf = vec![0u8; CHUNK_SIZE];
-    let mut size: u64 = 0;
-    let mut crc: u32 = 0;
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(&path)
+            .map_err(|e| AppError::Internal(format!("failed to open file for checksum: {e}")))?;
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut size: u64 = 0;
+        let mut hasher = crc32fast::Hasher::new();
 
-    loop {
-        let n = file
-            .read(&mut buf)
-            .await
-            .map_err(|e| AppError::Internal(format!("failed to read file for checksum: {e}")))?;
-        if n == 0 {
-            break;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| AppError::Internal(format!("failed to read file for checksum: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            size = size.saturating_add(n as u64);
+            hasher.update(&buf[..n]);
         }
-        size = size.saturating_add(n as u64);
-        crc = crc32_ieee(&buf[..n], crc);
-    }
 
-    Ok((size, crc))
+        Ok((size, hasher.finalize()))
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("checksum task failed: {e}")))?
 }
 
 pub fn prepare_zip_entries_from_stored_files(
     files: &[StoredFile],
-) -> Result<(Vec<ObjectZipEntrySpec>, u64), AppError> {
+) -> Result<(Vec<ZipEntrySpec>, u64), AppError> {
     let mut used_names = HashSet::new();
     let mut entries = Vec::new();
     let mut local_section_len: u64 = 0;
@@ -90,7 +71,7 @@ pub fn prepare_zip_entries_from_stored_files(
     let mut total_file_bytes: u64 = 0;
 
     for file in files {
-        if file.object_key.trim().is_empty() {
+        if file.storage_key.trim().is_empty() {
             continue;
         }
         if file.size_bytes > u64::from(u32::MAX) {
@@ -125,11 +106,11 @@ pub fn prepare_zip_entries_from_stored_files(
             .saturating_add(46)
             .saturating_add(name_len_u64);
 
-        entries.push(ObjectZipEntrySpec {
-            object_key: file.object_key.clone(),
+        entries.push(ZipEntrySpec {
+            storage_key: file.storage_key.clone(),
             archive_name,
             size,
-            crc32: file.crc32,
+            crc32: file.crc32.unwrap_or(0),
         });
     }
 
@@ -162,13 +143,13 @@ pub fn prepare_zip_entries_from_stored_files(
 }
 
 pub fn stream_zip_archive_from_storage(
-    storage: Arc<dyn ObjectStorage>,
-    entries: Vec<ObjectZipEntrySpec>,
+    storage: Arc<dyn FileStorage>,
+    entries: Vec<ZipEntrySpec>,
 ) -> Body {
     let (mut writer, reader) = tokio::io::duplex(CHUNK_SIZE);
 
     tokio::spawn(async move {
-        let mut central_records: Vec<(ObjectZipEntrySpec, u32)> = Vec::with_capacity(entries.len());
+        let mut central_records: Vec<(ZipEntrySpec, u32)> = Vec::with_capacity(entries.len());
         let mut offset: u64 = 0;
 
         for entry in entries {
@@ -180,12 +161,12 @@ pub fn stream_zip_archive_from_storage(
                 return;
             };
 
-            let fetched = match storage.get_object(&entry.object_key, None).await {
-                Ok(obj) => obj,
+            let opened = match storage.open_file(&entry.storage_key, None).await {
+                Ok(file) => file,
                 Err(err) => {
                     tracing::warn!(
-                        "Failed to fetch object '{}' while streaming ZIP: {err}",
-                        entry.object_key
+                        "Failed to open stored file '{}' while streaming ZIP: {err}",
+                        entry.storage_key
                     );
                     return;
                 }
@@ -196,13 +177,13 @@ pub fn stream_zip_archive_from_storage(
             header.extend_from_slice(&ZIP_VERSION_20.to_le_bytes());
             header.extend_from_slice(&UTF8_FLAG.to_le_bytes());
             header.extend_from_slice(&COMPRESSION_STORE.to_le_bytes());
-            header.extend_from_slice(&0u16.to_le_bytes()); // mod time
-            header.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            header.extend_from_slice(&0u16.to_le_bytes());
+            header.extend_from_slice(&0u16.to_le_bytes());
             header.extend_from_slice(&entry.crc32.to_le_bytes());
-            header.extend_from_slice(&entry.size.to_le_bytes()); // compressed size
-            header.extend_from_slice(&entry.size.to_le_bytes()); // uncompressed size
+            header.extend_from_slice(&entry.size.to_le_bytes());
+            header.extend_from_slice(&entry.size.to_le_bytes());
             header.extend_from_slice(&name_len.to_le_bytes());
-            header.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            header.extend_from_slice(&0u16.to_le_bytes());
             header.extend_from_slice(name_bytes);
 
             if writer.write_all(&header).await.is_err() {
@@ -210,7 +191,7 @@ pub fn stream_zip_archive_from_storage(
             }
             offset = offset.saturating_add(header.len() as u64);
 
-            let mut stream_reader = StreamReader::new(fetched.stream);
+            let mut stream_reader = StreamReader::new(opened.stream);
             let mut buf = vec![0u8; CHUNK_SIZE];
             let mut remaining = u64::from(entry.size);
             while remaining > 0 {
@@ -219,7 +200,6 @@ pub fn stream_zip_archive_from_storage(
                     return;
                 };
                 if n == 0 {
-                    // Object shrank unexpectedly; abort without corrupting ZIP framing.
                     return;
                 }
                 if writer.write_all(&buf[..n]).await.is_err() {

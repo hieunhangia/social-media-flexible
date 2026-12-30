@@ -1,13 +1,10 @@
-pub mod memory;
-pub mod object_store;
-pub mod s3;
+pub mod file_store;
+pub mod local;
 pub mod sqlite;
 
-pub use memory::InMemoryObjectStorage;
-pub use object_store::{
-    BoxFuture, ByteBoxStream, FetchedObject, ObjectStorage, ObjectStorageInfo, ObjectSummary,
-    PresignGetRequest, UploadObjectRequest, build_content_disposition_string,
-    normalize_object_prefix, percent_encode_rfc5987,
+pub use file_store::{
+    BoxFuture, ByteBoxStream, FileStorage, OpenedFile, StorageInfo, StoredFileSummary,
+    build_content_disposition_string, parse_byte_range, percent_encode_rfc5987,
 };
-pub use s3::S3ObjectStorage;
+pub use local::LocalFileStorage;
 pub use sqlite::SqliteStore;

@@ -22,7 +22,7 @@ use social_media_flexible::core::models::NewJobRecord;
 use social_media_flexible::core::models::Platform;
 use social_media_flexible::core::models::StoredFile;
 use social_media_flexible::core::models::detect_platform;
-use social_media_flexible::storage::InMemoryObjectStorage;
+use social_media_flexible::storage::LocalFileStorage;
 use social_media_flexible::storage::SqliteStore;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -31,12 +31,13 @@ fn test_state(token: &str) -> AppState {
     test_state_with_origins(token, Vec::new())
 }
 
-fn test_config(token: &str, allowed_origins: Vec<String>) -> AppConfig {
+fn test_config(token: &str, allowed_origins: Vec<String>, base: &std::path::Path) -> AppConfig {
     AppConfig {
         host: "127.0.0.1".to_string(),
         port: 8787,
         api_token: token.to_string(),
-        temp_dir: PathBuf::from("/tmp/smf-test-work"),
+        temp_dir: base.join("work"),
+        storage_dir: base.join("files"),
         db_path: PathBuf::from(":memory:"),
         ytdlp_path: "definitely-missing-yt-dlp-binary".to_string(),
         gallery_dl_path: "definitely-missing-gallery-dl-binary".to_string(),
@@ -47,21 +48,16 @@ fn test_config(token: &str, allowed_origins: Vec<String>) -> AppConfig {
         file_ttl_seconds: 3600,
         cleanup_interval_seconds: 60,
         max_storage_mb: 20480,
-        s3_endpoint: "http://memory.local:8333".to_string(),
-        s3_public_endpoint: None,
-        s3_bucket: "smf-temp-downloads".to_string(),
-        s3_region: "us-east-1".to_string(),
-        s3_access_key_id: "test-access-key".to_string(),
-        s3_secret_access_key: "test-secret-key".to_string(),
-        s3_force_path_style: true,
-        s3_key_prefix: "jobs".to_string(),
     }
 }
 
 fn test_state_with_origins(token: &str, allowed_origins: Vec<String>) -> AppState {
-    let storage = Arc::new(InMemoryObjectStorage::new("smf-temp-downloads"));
+    let base = std::env::temp_dir().join(format!("smf-foundation-{}", Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(base.join("files"));
+    let cfg = test_config(token, allowed_origins, &base);
+    let storage = Arc::new(LocalFileStorage::new(cfg.storage_dir.clone()));
     AppState::new(
-        test_config(token, allowed_origins),
+        cfg,
         SqliteStore::open_in_memory().expect("in-memory sqlite"),
         storage,
     )
@@ -81,11 +77,11 @@ fn new_job(url: &str) -> NewJobRecord {
 
 fn sample_stored_file(key: &str, filename: &str) -> StoredFile {
     StoredFile {
-        object_key: key.to_string(),
+        storage_key: key.to_string(),
         filename: filename.to_string(),
         content_type: "video/mp4".to_string(),
         size_bytes: 1024,
-        crc32: 0x1234_5678,
+        crc32: Some(0x1234_5678),
     }
 }
 
@@ -162,12 +158,12 @@ async fn sqlite_crud_and_clamping() {
     let clamped_min = store.list_jobs(0, 0).await.expect("list min");
     assert_eq!(clamped_min.len(), 1);
 
-    let sf = sample_stored_file("jobs/1/000_out.mp4", "out.mp4");
+    let sf = sample_stored_file("1/000_out.mp4", "out.mp4");
     let patched = store
         .update_job(
             rec1.id,
             JobPatch {
-                status: Some(JobStatus::Uploading),
+                status: Some(JobStatus::Remuxing),
                 progress_percent: Some(150.0),
                 downloaded_bytes: Some(512),
                 total_bytes: Some(Some(1024)),
@@ -179,7 +175,7 @@ async fn sqlite_crud_and_clamping() {
         )
         .await
         .expect("update high");
-    assert_eq!(patched.status, JobStatus::Uploading);
+    assert_eq!(patched.status, JobStatus::Remuxing);
     assert_eq!(patched.progress_percent, 100.0);
     assert_eq!(patched.title.as_deref(), Some("Sample"));
     assert_eq!(patched.downloaded_bytes, 512);
@@ -206,7 +202,7 @@ async fn sqlite_crud_and_clamping() {
     assert_eq!(patched_low.title, None);
     assert_eq!(patched_low.total_bytes, None);
     assert_eq!(patched_low.expires_at_ms, None);
-    assert_eq!(patched_low.status, JobStatus::Uploading);
+    assert_eq!(patched_low.status, JobStatus::Remuxing);
 
     let missing = store
         .update_job(Uuid::new_v4(), JobPatch::default())
@@ -239,7 +235,6 @@ async fn sqlite_mark_interrupted_jobs_failed_preserves_terminal_states() {
         JobStatus::Extracting,
         JobStatus::Downloading,
         JobStatus::Remuxing,
-        JobStatus::Uploading,
     ];
     let terminal_statuses = [JobStatus::Completed, JobStatus::Failed, JobStatus::Canceled];
 
@@ -282,7 +277,7 @@ async fn sqlite_mark_interrupted_jobs_failed_preserves_terminal_states() {
     }
 
     let count = store.mark_interrupted_jobs_failed().await.expect("recover");
-    assert_eq!(count, 5);
+    assert_eq!(count, 4);
 
     for id in active_ids {
         let job = store.get_job(id).await.expect("get").expect("present");
@@ -377,15 +372,13 @@ async fn auth_middleware_enforces_token_on_system_status() {
     assert_eq!(json["binaries"]["gallery_dl"]["available"], false);
     assert_eq!(json["binaries"]["ffmpeg"]["available"], false);
     assert_eq!(json["binaries"]["deno"]["available"], false);
-    assert_eq!(json["storage"]["provider"], "memory");
-    assert_eq!(json["storage"]["bucket"], "smf-temp-downloads");
+    assert_eq!(json["storage"]["provider"], "local");
+    assert!(json["storage"]["root_dir"].as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(json["storage"]["healthy"], true);
-    assert_eq!(json["storage"]["object_count"], 0);
+    assert_eq!(json["storage"]["file_count"], 0);
     assert_eq!(json["storage"]["used_bytes"], 0);
     assert_eq!(json["storage"]["max_storage_mb"], 20480);
     assert_eq!(json["storage"]["file_ttl_seconds"], 3600);
-    assert!(json["storage"].get("access_key_id").is_none());
-    assert!(json["storage"].get("secret_access_key").is_none());
 
     let res = app
         .oneshot(

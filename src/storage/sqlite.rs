@@ -217,7 +217,7 @@ impl SqliteStore {
         .await
     }
 
-    pub async fn list_active_stored_object_keys(&self) -> Result<Vec<String>, AppError> {
+    pub async fn list_active_stored_keys(&self) -> Result<Vec<String>, AppError> {
         self.run_blocking(|conn| {
             let mut stmt = conn
                 .prepare(
@@ -226,15 +226,13 @@ impl SqliteStore {
                        AND output_files_json != '[]'",
                 )
                 .map_err(|e| {
-                    AppError::Storage(format!(
-                        "failed to prepare list_active_stored_object_keys: {e}"
-                    ))
+                    AppError::Storage(format!("failed to prepare list_active_stored_keys: {e}"))
                 })?;
 
             let rows = stmt
                 .query_map([], |row| row.get::<_, String>(0))
                 .map_err(|e| {
-                    AppError::Storage(format!("failed to query active job objects: {e}"))
+                    AppError::Storage(format!("failed to query active job files: {e}"))
                 })?;
 
             let mut keys = Vec::new();
@@ -245,7 +243,7 @@ impl SqliteStore {
                     AppError::Storage(format!("invalid output_files_json on active job: {e}"))
                 })?;
                 for file in files {
-                    keys.push(file.object_key);
+                    keys.push(file.storage_key);
                 }
             }
             Ok(keys)
@@ -354,7 +352,7 @@ impl SqliteStore {
                      SET status = 'failed',
                          error_message = 'Interrupted by server restart',
                          updated_at_ms = ?1
-                     WHERE status IN ('queued', 'extracting', 'downloading', 'remuxing', 'uploading')",
+                     WHERE status NOT IN ('completed', 'failed', 'canceled')",
                     params![now],
                 )
                 .map_err(|e| {

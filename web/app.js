@@ -24,7 +24,7 @@ import {
   statusLabel,
 } from "/static/format.js";
 
-const ACTIVE_STATUSES = new Set(["queued", "extracting", "downloading", "remuxing", "uploading"]);
+const ACTIVE_STATUSES = new Set(["queued", "extracting", "downloading", "remuxing"]);
 const RETRYABLE_STATUSES = new Set(["failed", "canceled"]);
 const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 10000;
@@ -54,7 +54,7 @@ const els = {
   inputToken: document.getElementById("input-token"),
   btnToggleToken: document.getElementById("btn-toggle-token"),
   btnSaveToken: document.getElementById("btn-save-token"),
-  objectStorageValue: document.getElementById("object-storage-value"),
+  storagePathValue: document.getElementById("storage-path-value"),
   serverVersion: document.getElementById("server-version"),
   storageUsageValue: document.getElementById("storage-usage-value"),
   downloadForm: document.getElementById("download-form"),
@@ -262,16 +262,15 @@ function updatePlatformPill() {
 function setStorageBadge(storage) {
   if (!els.storageStatus) return;
   if (!storage) {
-    els.storageStatus.textContent = "Object Storage: —";
+    els.storageStatus.textContent = "Lưu trữ tạm: —";
     els.storageStatus.className = "badge";
     return;
   }
   if (storage.healthy) {
-    const bucket = storage.bucket || "S3";
-    els.storageStatus.textContent = `Kho S3: ${bucket}`;
+    els.storageStatus.textContent = "Lưu trữ tạm: OK";
     els.storageStatus.className = "badge ok";
   } else {
-    els.storageStatus.textContent = "Kho S3: lỗi";
+    els.storageStatus.textContent = "Lưu trữ tạm: lỗi";
     els.storageStatus.className = "badge err";
   }
 }
@@ -287,18 +286,16 @@ async function loadSystemStatus() {
     setBinaryBadge(els.denoStatus, "deno", data.binaries?.deno);
     setStorageBadge(data.storage);
     if (data.storage) {
-      const endpoint = data.storage.public_endpoint || data.storage.endpoint || "—";
-      const bucket = data.storage.bucket || "—";
-      els.objectStorageValue.value = `${bucket} @ ${endpoint}`;
+      els.storagePathValue.value = data.storage.root_dir || "—";
       const used = Number(data.storage.used_bytes) || 0;
-      const objCount = Number(data.storage.object_count) || 0;
+      const fileCount = Number(data.storage.file_count) || 0;
       const maxMb = Number(data.storage.max_storage_mb) || 0;
       const ttlSecs = Number(data.storage.file_ttl_seconds) || 0;
       const maxLabel = maxMb > 0 ? formatBytes(maxMb * 1024 * 1024) : "Không giới hạn";
       const ttlLabel = formatDurationSeconds(ttlSecs);
-      els.storageUsageValue.value = `${formatBytes(used)} (${objCount} tệp) / ${maxLabel} (Hạn: ${ttlLabel})`;
+      els.storageUsageValue.value = `${formatBytes(used)} (${fileCount} tệp) / ${maxLabel} (Hạn: ${ttlLabel})`;
     } else {
-      els.objectStorageValue.value = "—";
+      els.storagePathValue.value = "—";
       els.storageUsageValue.value = "—";
     }
     return true;
@@ -312,7 +309,7 @@ async function loadSystemStatus() {
     setBinaryBadge(els.ffmpegStatus, "ffmpeg", null);
     setBinaryBadge(els.denoStatus, "deno", null);
     setStorageBadge(null);
-    els.objectStorageValue.value = "—";
+    els.storagePathValue.value = "—";
     els.storageUsageValue.value = "—";
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
       setWsBadge("Server Offline", "err");
@@ -572,7 +569,7 @@ function buildJobCard(job) {
     card.appendChild(errEl);
   }
 
-  // Output files (stored in Object Storage with 1h expiry)
+  // Output files (stored locally inside the container with 1h expiry)
   const outputs = Array.isArray(job.output_files) ? job.output_files : [];
   if (outputs.length > 0 && !expiry.expired) {
     const outBox = document.createElement("div");
@@ -698,7 +695,7 @@ function buildJobCard(job) {
     createActionButton("Xóa", hasLiveFiles ? "btn-danger" : "btn-ghost", `delete:${job.id}`, async () => {
       if (hasLiveFiles) {
         const confirmed = window.confirm(
-          `Xóa tác vụ và ${outputs.length} file tạm trên kho lưu trữ (Object Storage)?`,
+          `Xóa tác vụ và ${outputs.length} file tạm trên máy chủ?`,
         );
         if (!confirmed) return;
       }
@@ -707,7 +704,7 @@ function buildJobCard(job) {
         state.jobsById.delete(job.id);
         showToast(
           hasLiveFiles
-            ? "Đã xóa tác vụ và file trên kho lưu trữ."
+            ? "Đã xóa tác vụ và file tạm trên máy chủ."
             : "Đã xóa tác vụ khỏi danh sách.",
           hasLiveFiles ? "ok" : "info",
         );

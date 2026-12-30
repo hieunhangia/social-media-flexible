@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
@@ -25,7 +24,6 @@ use crate::core::signed_link::sign_link;
 use crate::core::signed_link::verify_link;
 use crate::core::zip_store::prepare_zip_entries_from_stored_files;
 use crate::core::zip_store::stream_zip_archive_from_storage;
-use crate::storage::PresignGetRequest;
 use crate::storage::build_content_disposition_string;
 
 #[derive(Debug, Deserialize)]
@@ -124,28 +122,6 @@ pub async fn get_job_file_link(
         .get(index)
         .ok_or_else(|| AppError::NotFound("file not available".to_owned()))?;
 
-    let presigned = state
-        .object_storage
-        .presign_get(PresignGetRequest {
-            key: &file.object_key,
-            download_filename: &file.filename,
-            content_type: &file.content_type,
-            expires_in: Duration::from_secs(remaining_secs),
-        })
-        .await?;
-
-    if let Some(url) = presigned {
-        return Ok(Json(DownloadLinkResponse {
-            url,
-            filename: file.filename.clone(),
-            content_type: file.content_type.clone(),
-            size_bytes: file.size_bytes,
-            expires_at_ms,
-            expires_in_seconds: remaining_secs,
-            mode: "presigned_s3",
-        }));
-    }
-
     let exp_secs = compute_exp_secs(expires_at_ms);
     let sig = sign_link(
         &state.config.api_token,
@@ -166,7 +142,7 @@ pub async fn get_job_file_link(
         size_bytes: file.size_bytes,
         expires_at_ms,
         expires_in_seconds: remaining_secs,
-        mode: "signed_proxy",
+        mode: "signed_local",
     }))
 }
 
@@ -200,7 +176,7 @@ pub async fn get_job_archive_link(
         size_bytes: content_length,
         expires_at_ms,
         expires_in_seconds: remaining_secs,
-        mode: "signed_proxy",
+        mode: "signed_local",
     }))
 }
 
@@ -228,33 +204,27 @@ pub async fn download_signed_file(
         .get(index)
         .ok_or_else(|| AppError::NotFound("file not available".to_owned()))?;
 
-    let fetched = state
-        .object_storage
-        .get_object(&file.object_key, range_header)
+    let opened = state
+        .file_storage
+        .open_file(&file.storage_key, range_header)
         .await?;
 
-    let mut response = Response::new(Body::from_stream(fetched.stream));
-    *response.status_mut() = if fetched.is_partial {
+    let mut response = Response::new(Body::from_stream(opened.stream));
+    *response.status_mut() = if opened.is_partial {
         StatusCode::PARTIAL_CONTENT
     } else {
         StatusCode::OK
     };
 
-    let content_type = fetched
-        .content_type
-        .as_deref()
-        .unwrap_or(&file.content_type);
-    if let Ok(ct) = HeaderValue::from_str(content_type) {
+    if let Ok(ct) = HeaderValue::from_str(&file.content_type) {
         response.headers_mut().insert(header::CONTENT_TYPE, ct);
     }
-    if let Some(len) = fetched.content_length
-        && let Ok(len_header) = HeaderValue::from_str(&len.to_string())
-    {
+    if let Ok(len_header) = HeaderValue::from_str(&opened.content_length.to_string()) {
         response
             .headers_mut()
             .insert(header::CONTENT_LENGTH, len_header);
     }
-    if let Some(ref cr) = fetched.content_range
+    if let Some(ref cr) = opened.content_range
         && let Ok(cr_header) = HeaderValue::from_str(cr)
     {
         response
@@ -297,10 +267,19 @@ pub async fn download_signed_archive(
 
     let job = state.manager.get_job(id).await?;
     ensure_job_not_expired(&job, state.config.file_ttl_seconds)?;
-    let (entries, content_length) = prepare_zip_entries_from_stored_files(&job.output_files)?;
+
+    let mut resolved_files = job.output_files.clone();
+    for file in &mut resolved_files {
+        if file.crc32.is_none() && !file.storage_key.trim().is_empty() {
+            let crc = state.file_storage.compute_crc32(&file.storage_key).await?;
+            file.crc32 = Some(crc);
+        }
+    }
+
+    let (entries, content_length) = prepare_zip_entries_from_stored_files(&resolved_files)?;
     let archive_name = build_archive_name(&job, id);
 
-    let body = stream_zip_archive_from_storage(Arc::clone(&state.object_storage), entries);
+    let body = stream_zip_archive_from_storage(Arc::clone(&state.file_storage), entries);
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
