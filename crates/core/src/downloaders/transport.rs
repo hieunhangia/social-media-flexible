@@ -6,6 +6,7 @@ use reqwest::header::{HeaderMap, RETRY_AFTER};
 
 use crate::core::cancel::CancelToken;
 use crate::core::error::AppError;
+use crate::downloaders::dns::{CachedMultiIpResolver, DEFAULT_DNS_CACHE_TTL};
 
 pub const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
@@ -45,6 +46,7 @@ struct HostStats {
 }
 
 struct TransportPoolInner {
+    dns_resolver: Arc<CachedMultiIpResolver>,
     bulk_http1: reqwest::Client,
     h2_shards: Vec<reqwest::Client>,
     retry_http1: reqwest::Client,
@@ -58,17 +60,20 @@ pub struct TransportPool {
 
 impl TransportPool {
     pub fn new(config: TransportConfig) -> Result<Self, AppError> {
+        let dns_resolver = Arc::new(CachedMultiIpResolver::new(DEFAULT_DNS_CACHE_TTL));
         let bulk_idle = config.bulk_pool_max_idle.max(32);
         let bulk_http1 = build_http1_client(
             config.connect_timeout,
             config.read_timeout,
             bulk_idle,
+            Arc::clone(&dns_resolver),
             "bulk HTTP/1.1",
         )?;
         let retry_http1 = build_http1_client(
             config.connect_timeout,
             config.read_timeout,
             bulk_idle,
+            Arc::clone(&dns_resolver),
             "retry HTTP/1.1",
         )?;
 
@@ -78,6 +83,7 @@ impl TransportPool {
             // explicitly overrides initial stream/connection window sizes and starts
             // probing from 64 KiB. Static 4 MiB / 16 MiB windows saturate BDP on RTT #1.
             let client = reqwest::Client::builder()
+                .dns_resolver(Arc::clone(&dns_resolver))
                 .connect_timeout(config.connect_timeout)
                 .read_timeout(config.read_timeout)
                 .tcp_nodelay(true)
@@ -98,12 +104,17 @@ impl TransportPool {
 
         Ok(Self {
             inner: Arc::new(TransportPoolInner {
+                dns_resolver,
                 bulk_http1,
                 h2_shards,
                 retry_http1,
                 host_telemetry: RwLock::new(HashMap::new()),
             }),
         })
+    }
+
+    pub fn dns_resolver(&self) -> &Arc<CachedMultiIpResolver> {
+        &self.inner.dns_resolver
     }
 
     pub fn bulk_client(&self) -> &reqwest::Client {
@@ -193,9 +204,11 @@ fn build_http1_client(
     connect_timeout: Duration,
     read_timeout: Duration,
     pool_max_idle_per_host: usize,
+    dns_resolver: Arc<CachedMultiIpResolver>,
     label: &str,
 ) -> Result<reqwest::Client, AppError> {
     reqwest::Client::builder()
+        .dns_resolver(dns_resolver)
         .http1_only()
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)

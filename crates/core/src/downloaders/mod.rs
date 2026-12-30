@@ -2,6 +2,7 @@ pub mod aes128;
 pub mod checkpoint;
 pub mod dash;
 pub mod disk;
+pub mod dns;
 pub mod hls;
 pub mod http;
 pub mod manifest_runner;
@@ -22,6 +23,7 @@ pub(crate) fn safe_url_host(url: &str) -> &str {
         .unwrap_or("unknown")
 }
 
+pub use dns::{CachedMultiIpResolver, DEFAULT_DNS_CACHE_TTL};
 pub use hls::{
     ManifestDownloadRequest, ManifestFormat, build_manifest_ffmpeg_args, build_pipe_ffmpeg_args,
     download_manifest_with_config, download_manifest_with_transport, parse_media_playlist,
