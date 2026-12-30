@@ -3,10 +3,12 @@
   "name": "flexible-social-dl Companion",
   "version": "0.1.0",
   "description": "Send public & authorized private media from Facebook, Instagram, TikTok to local flexible-social-dl server.",
-  "permissions": ["activeTab", "cookies", "storage"],
+  "permissions": ["activeTab", "cookies", "storage", "contextMenus"],
   "host_permissions": [
     "http://127.0.0.1/*",
+    "http://localhost/*",
     "https://*.facebook.com/*",
+    "https://fb.watch/*",
     "https://*.instagram.com/*",
     "https://*.tiktok.com/*"
   ],

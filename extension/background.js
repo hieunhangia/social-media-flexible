@@ -1,5 +1,354 @@
-import { ext } from "./browser-api.js";
+import { ext, getCookiesForDomain } from "./browser-api.js";
+import {
+  DEFAULT_CONFIG,
+  buildDirectImagePayload,
+  cookieDomainsForUrl,
+  isHttpUrl,
+  normalizeServerUrl,
+  toBackendCookieItems,
+} from "./shared.js";
+
+const CONFIG_STORAGE_KEY = "fsdl_ext_config";
+const CONTEXT_MENU_ID = "fsdl-download-item";
+const CONTEXT_MENU_PATTERNS = [
+  "https://*.facebook.com/*",
+  "https://fb.watch/*",
+  "https://*.instagram.com/*",
+  "https://*.tiktok.com/*",
+];
+
+let badgeTimer = null;
+
+async function loadConfig() {
+  const stored = await ext.storage.local.get(CONFIG_STORAGE_KEY);
+  const raw = stored?.[CONFIG_STORAGE_KEY];
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_CONFIG };
+  }
+  let serverUrl = DEFAULT_CONFIG.serverUrl;
+  if (typeof raw.serverUrl === "string") {
+    try {
+      serverUrl = normalizeServerUrl(raw.serverUrl);
+    } catch {
+      serverUrl = DEFAULT_CONFIG.serverUrl;
+    }
+  }
+  const apiToken =
+    typeof raw.apiToken === "string" && raw.apiToken.trim().length > 0
+      ? raw.apiToken.trim()
+      : DEFAULT_CONFIG.apiToken;
+  const includeCookiesForPrivate =
+    typeof raw.includeCookiesForPrivate === "boolean"
+      ? raw.includeCookiesForPrivate
+      : DEFAULT_CONFIG.includeCookiesForPrivate;
+
+  return { serverUrl, apiToken, includeCookiesForPrivate };
+}
+
+async function saveConfig(partial) {
+  const current = await loadConfig();
+  const next = { ...current };
+
+  if (partial && typeof partial === "object") {
+    if (partial.serverUrl !== undefined) {
+      next.serverUrl = normalizeServerUrl(String(partial.serverUrl));
+    }
+    if (partial.apiToken !== undefined) {
+      next.apiToken = String(partial.apiToken).trim();
+    }
+    if (partial.includeCookiesForPrivate !== undefined) {
+      next.includeCookiesForPrivate = Boolean(partial.includeCookiesForPrivate);
+    }
+  }
+
+  await ext.storage.local.set({ [CONFIG_STORAGE_KEY]: next });
+  return next;
+}
+
+async function callServer(config, path, { method = "GET", body } = {}) {
+  const url = `${config.serverUrl}${path}`;
+  const headers = {
+    Authorization: `Bearer ${config.apiToken}`,
+  };
+  const init = { method, headers };
+
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+
+  let response;
+  try {
+    response = await fetch(url, init);
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      code: "network_error",
+      error: `Không thể kết nối tới server (${config.serverUrl}): ${err?.message || "offline"}`,
+    };
+  }
+
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+
+  if (!response.ok) {
+    const code = payload?.error?.code || `http_${response.status}`;
+    const error =
+      payload?.error?.message ||
+      (response.status === 401
+        ? "API Token không hợp lệ (401)."
+        : `Server trả lỗi HTTP ${response.status}`);
+    return {
+      ok: false,
+      status: response.status,
+      code,
+      error,
+    };
+  }
+
+  return { ok: true, data: payload };
+}
+
+async function collectCookiesForUrl(url, cookieStoreId) {
+  const domains = cookieDomainsForUrl(url);
+  if (domains.length === 0) {
+    return [];
+  }
+  const collected = [];
+  for (const domain of domains) {
+    try {
+      const items = await getCookiesForDomain(domain, cookieStoreId);
+      if (Array.isArray(items) && items.length > 0) {
+        collected.push(...items);
+      }
+    } catch {
+      // Gracefully skip if browser/container denies cookie permission.
+    }
+  }
+  return toBackendCookieItems(collected);
+}
+
+function flashBadge(text, color) {
+  if (!ext.action?.setBadgeText) {
+    return;
+  }
+  try {
+    ext.action.setBadgeText({ text });
+    ext.action.setBadgeBackgroundColor({ color });
+  } catch {
+    return;
+  }
+  if (badgeTimer !== null) {
+    clearTimeout(badgeTimer);
+  }
+  badgeTimer = setTimeout(() => {
+    badgeTimer = null;
+    try {
+      ext.action.setBadgeText({ text: "" });
+    } catch {
+      // Ignore badge clear errors.
+    }
+  }, 3000);
+}
+
+async function registerContextMenu() {
+  if (!ext.contextMenus) {
+    return;
+  }
+  try {
+    await ext.contextMenus.removeAll();
+    ext.contextMenus.create({
+      id: CONTEXT_MENU_ID,
+      title: "Tải với flexible-social-dl",
+      contexts: ["page", "link", "image", "video"],
+      documentUrlPatterns: CONTEXT_MENU_PATTERNS,
+    });
+  } catch {
+    // Ignore context menu registration errors on restricted environments.
+  }
+}
+
+async function submitUrlJob(config, { url, title, includeCookies, cookieStoreId }) {
+  if (!isHttpUrl(url)) {
+    return { ok: false, status: 0, error: "URL không hợp lệ (chỉ hỗ trợ http/https)." };
+  }
+  const body = {
+    source_url: url,
+    title: typeof title === "string" && title.trim() ? title.trim() : null,
+  };
+  if (includeCookies === true) {
+    const cookies = await collectCookiesForUrl(url, cookieStoreId);
+    if (cookies.length > 0) {
+      body.cookies = cookies;
+    }
+  }
+  const result = await callServer(config, "/api/jobs", { method: "POST", body });
+  if (result.ok) {
+    flashBadge("OK", "#22c55e");
+    return { ok: true, job: result.data };
+  }
+  flashBadge("ERR", "#ef4444");
+  return { ok: false, status: result.status, code: result.code, error: result.error };
+}
+
+async function submitDirectJob(config, { sourceUrl, title, items, includeCookies, cookieStoreId }) {
+  if (!isHttpUrl(sourceUrl)) {
+    return { ok: false, status: 0, error: "sourceUrl không hợp lệ." };
+  }
+  if (!Array.isArray(items) || items.length === 0) {
+    return { ok: false, status: 0, error: "Danh sách direct_items không được rỗng." };
+  }
+  const body = {
+    source_url: sourceUrl,
+    title: typeof title === "string" && title.trim() ? title.trim() : null,
+    direct_items: items,
+  };
+  if (includeCookies === true) {
+    const cookies = await collectCookiesForUrl(sourceUrl, cookieStoreId);
+    if (cookies.length > 0) {
+      body.cookies = cookies;
+    }
+  }
+  const result = await callServer(config, "/api/jobs", { method: "POST", body });
+  if (result.ok) {
+    flashBadge("OK", "#22c55e");
+    return { ok: true, job: result.data };
+  }
+  flashBadge("ERR", "#ef4444");
+  return { ok: false, status: result.status, code: result.code, error: result.error };
+}
 
 ext.runtime.onInstalled.addListener(() => {
-  console.log("flexible-social-dl companion installed");
+  void registerContextMenu();
+});
+
+if (ext.runtime.onStartup) {
+  ext.runtime.onStartup.addListener(() => {
+    void registerContextMenu();
+  });
+}
+
+if (ext.contextMenus?.onClicked) {
+  ext.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId !== CONTEXT_MENU_ID) {
+      return;
+    }
+    void (async () => {
+      const config = await loadConfig();
+      const pageUrl = info.pageUrl || tab?.url || "";
+      const cookieStoreId = tab?.cookieStoreId;
+
+      if (
+        (info.mediaType === "image" || info.mediaType === "video") &&
+        isHttpUrl(info.srcUrl)
+      ) {
+        try {
+          const payload = buildDirectImagePayload(
+            pageUrl,
+            info.srcUrl,
+            info.mediaType,
+            tab?.title || null,
+          );
+          await submitDirectJob(config, {
+            sourceUrl: payload.source_url,
+            title: payload.title,
+            items: payload.direct_items,
+            includeCookies: config.includeCookiesForPrivate,
+            cookieStoreId,
+          });
+        } catch {
+          flashBadge("ERR", "#ef4444");
+        }
+        return;
+      }
+
+      const targetUrl = info.linkUrl || pageUrl;
+      await submitUrlJob(config, {
+        url: targetUrl,
+        title: tab?.title || null,
+        includeCookies: config.includeCookiesForPrivate,
+        cookieStoreId,
+      });
+    })();
+  });
+}
+
+async function handleMessage(msg) {
+  if (!msg || typeof msg !== "object") {
+    return { ok: false, error: "invalid message" };
+  }
+
+  switch (msg.action) {
+    case "GET_CONFIG": {
+      const config = await loadConfig();
+      return { ok: true, config };
+    }
+    case "SAVE_CONFIG": {
+      const config = await saveConfig(msg.config);
+      return { ok: true, config };
+    }
+    case "CHECK_SERVER": {
+      const config = await loadConfig();
+      const result = await callServer(config, "/api/system/status");
+      if (result.ok) {
+        return { ok: true, status: result.data };
+      }
+      return { ok: false, status: result.status, code: result.code, error: result.error };
+    }
+    case "GET_RECENT_JOBS": {
+      const config = await loadConfig();
+      const result = await callServer(config, "/api/jobs?limit=6");
+      if (result.ok) {
+        const jobs = Array.isArray(result.data?.jobs) ? result.data.jobs : [];
+        return { ok: true, jobs };
+      }
+      return { ok: false, status: result.status, code: result.code, error: result.error };
+    }
+    case "SUBMIT_TAB_URL": {
+      const config = await loadConfig();
+      return submitUrlJob(config, {
+        url: msg.url,
+        title: msg.title,
+        includeCookies: msg.includeCookies === true,
+        cookieStoreId: msg.cookieStoreId,
+      });
+    }
+    case "SUBMIT_DIRECT_MEDIA": {
+      const config = await loadConfig();
+      return submitDirectJob(config, {
+        sourceUrl: msg.sourceUrl,
+        title: msg.title,
+        items: msg.items,
+        includeCookies: msg.includeCookies === true,
+        cookieStoreId: msg.cookieStoreId,
+      });
+    }
+    case "OPEN_WEB_UI": {
+      const config = await loadConfig();
+      await ext.tabs.create({ url: config.serverUrl });
+      return { ok: true };
+    }
+    default:
+      return { ok: false, error: "unknown action" };
+  }
+}
+
+ext.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  (async () => {
+    try {
+      const response = await handleMessage(msg);
+      sendResponse(response);
+    } catch (err) {
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  })();
+  return true;
 });
