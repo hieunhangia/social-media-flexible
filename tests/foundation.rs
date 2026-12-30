@@ -37,8 +37,12 @@ fn test_state_with_origins(token: &str, allowed_origins: Vec<String>) -> AppStat
             download_dir: PathBuf::from("downloads"),
             db_path: PathBuf::from(":memory:"),
             ytdlp_path: "definitely-missing-yt-dlp-binary".to_string(),
+            gallery_dl_path: "definitely-missing-gallery-dl-binary".to_string(),
             ffmpeg_path: "definitely-missing-ffmpeg-binary".to_string(),
+            deno_path: "definitely-missing-deno-binary".to_string(),
             allowed_origins,
+            file_ttl_hours: 24,
+            max_storage_mb: 20480,
         },
         SqliteStore::open_in_memory().expect("in-memory sqlite"),
     )
@@ -339,8 +343,12 @@ async fn auth_middleware_enforces_token_on_system_status() {
     let body = res.into_body().collect().await.expect("body").to_bytes();
     let json: Value = serde_json::from_slice(&body).expect("json");
     assert_eq!(json["binaries"]["yt_dlp"]["available"], false);
+    assert_eq!(json["binaries"]["gallery_dl"]["available"], false);
     assert_eq!(json["binaries"]["ffmpeg"]["available"], false);
+    assert_eq!(json["binaries"]["deno"]["available"], false);
     assert!(json["binaries"]["yt_dlp"]["version"].is_null());
+    assert!(json["binaries"]["gallery_dl"]["version"].is_null());
+    assert!(json["binaries"]["deno"]["version"].is_null());
 
     // Valid query param -> 200
     let res = app
@@ -356,17 +364,10 @@ async fn auth_middleware_enforces_token_on_system_status() {
 }
 
 #[tokio::test]
-async fn cors_allows_loopback_and_extensions_and_denies_others() {
+async fn cors_allows_extensions_and_denies_loopback_by_default() {
     let app = flexible_social_dl::build_router(test_state("tok"));
 
-    for origin in [
-        "http://127.0.0.1:8787",
-        "http://127.0.0.1",
-        "http://localhost:3000",
-        "http://localhost",
-        "chrome-extension://abcdef",
-        "moz-extension://12345",
-    ] {
+    for origin in ["chrome-extension://abcdef", "moz-extension://12345"] {
         let res = app
             .clone()
             .oneshot(
@@ -393,6 +394,10 @@ async fn cors_allows_loopback_and_extensions_and_denies_others() {
     }
 
     for origin in [
+        "http://127.0.0.1:8787",
+        "http://127.0.0.1",
+        "http://localhost:3000",
+        "http://localhost",
         "https://evil.example",
         "http://localhost.evil.com",
         "http://127.0.0.1.evil.com",

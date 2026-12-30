@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use flexible_social_dl::api::state::AppState;
 use flexible_social_dl::config::AppConfig;
-use flexible_social_dl::config::resolve_sidecar_path_in;
+use flexible_social_dl::core::error::AppError;
 use flexible_social_dl::core::manager::CreateJobInput;
 use flexible_social_dl::core::manager::JobEvent;
 use flexible_social_dl::core::manager::cleanup_temp_artifacts;
@@ -51,8 +51,12 @@ fn make_state(download_dir: PathBuf, ytdlp_path: String) -> AppState {
         download_dir,
         db_path: PathBuf::from(":memory:"),
         ytdlp_path,
+        gallery_dl_path: "definitely-missing-gallery-dl".to_string(),
         ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
+        deno_path: "definitely-missing-deno".to_string(),
         allowed_origins: Vec::new(),
+        file_ttl_hours: 24,
+        max_storage_mb: 20480,
     };
     let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
     AppState::new(config, store).expect("app state")
@@ -151,48 +155,38 @@ async fn start_fast_media_server(payload: Vec<u8>) -> (String, tokio::task::Join
 }
 
 #[test]
-fn resolve_sidecar_custom_path_passthrough() {
-    let dir = TempDir::new("fsdl-sidecar-custom");
-    let bin_file = dir.path().join("bin").join("yt-dlp");
-    create_file(&bin_file, b"stub");
+fn app_config_from_lookup_enforces_strong_api_token_and_vps_defaults() {
+    for bad in [None, Some(""), Some("   "), Some("change-me-local-token")] {
+        let err = AppConfig::from_lookup(|key| match key {
+            "API_TOKEN" => bad.map(str::to_owned),
+            _ => None,
+        })
+        .expect_err("weak or missing API_TOKEN must be rejected");
+        assert!(matches!(err, AppError::BadRequest(_)));
+        assert!(
+            err.to_string()
+                .contains("API_TOKEN env var must be set to a strong secret")
+        );
+    }
 
-    let resolved = resolve_sidecar_path_in("/custom/yt-dlp", "yt-dlp", &[dir.path().to_path_buf()]);
-    assert_eq!(resolved, "/custom/yt-dlp");
-}
+    let cfg = AppConfig::from_lookup(|key| match key {
+        "API_TOKEN" => Some("super-strong-secret-token-2026".to_owned()),
+        _ => None,
+    })
+    .expect("valid token should succeed");
 
-#[test]
-fn resolve_sidecar_discovers_bin_subdir_and_dir_root_and_fallback() {
-    let dir_bin = TempDir::new("fsdl-sidecar-bin");
-    #[cfg(windows)]
-    let bin_name = "yt-dlp.exe";
-    #[cfg(not(windows))]
-    let bin_name = "yt-dlp";
-    let expected_bin = dir_bin.path().join("bin").join(bin_name);
-    create_file(&expected_bin, b"stub");
-
-    assert_eq!(
-        resolve_sidecar_path_in("yt-dlp", "yt-dlp", &[dir_bin.path().to_path_buf()]),
-        expected_bin.to_string_lossy()
-    );
-
-    let dir_root = TempDir::new("fsdl-sidecar-root");
-    #[cfg(windows)]
-    let ffmpeg_name = "ffmpeg.exe";
-    #[cfg(not(windows))]
-    let ffmpeg_name = "ffmpeg";
-    let expected_root = dir_root.path().join(ffmpeg_name);
-    create_file(&expected_root, b"stub");
-
-    assert_eq!(
-        resolve_sidecar_path_in("ffmpeg", "ffmpeg", &[dir_root.path().to_path_buf()]),
-        expected_root.to_string_lossy()
-    );
-
-    let dir_empty = TempDir::new("fsdl-sidecar-empty");
-    assert_eq!(
-        resolve_sidecar_path_in("yt-dlp", "yt-dlp", &[dir_empty.path().to_path_buf()]),
-        "yt-dlp"
-    );
+    assert_eq!(cfg.host, "0.0.0.0");
+    assert_eq!(cfg.port, 8787);
+    assert_eq!(cfg.api_token, "super-strong-secret-token-2026");
+    assert_eq!(cfg.download_dir, PathBuf::from("/data/downloads"));
+    assert_eq!(cfg.db_path, PathBuf::from("/data/flexible_social_dl.db"));
+    assert_eq!(cfg.ytdlp_path, "/app/bin/yt-dlp");
+    assert_eq!(cfg.gallery_dl_path, "/app/bin/gallery-dl");
+    assert_eq!(cfg.ffmpeg_path, "ffmpeg");
+    assert_eq!(cfg.deno_path, "deno");
+    assert_eq!(cfg.file_ttl_hours, 24);
+    assert_eq!(cfg.max_storage_mb, 20480);
+    assert!(cfg.allowed_origins.is_empty());
 }
 
 #[tokio::test]

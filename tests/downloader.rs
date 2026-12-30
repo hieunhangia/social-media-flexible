@@ -17,10 +17,11 @@ use uuid::Uuid;
 
 use flexible_social_dl::core::cancel::cancel_pair;
 use flexible_social_dl::core::error::AppError;
+use flexible_social_dl::downloaders::hls::build_hls_ffmpeg_args;
 use flexible_social_dl::downloaders::remux::build_ffmpeg_args;
 use flexible_social_dl::downloaders::{
-    DownloadConfig, DownloadProgress, DownloadRequest, RemuxRequest, SegmentedDownloader,
-    remux_lossless,
+    DownloadConfig, DownloadProgress, DownloadRequest, ManifestDownloadRequest, RemuxRequest,
+    SegmentedDownloader, download_manifest_via_ffmpeg, remux_lossless,
 };
 
 struct TempDirGuard {
@@ -551,6 +552,91 @@ async fn remux_lossless_error_paths_and_no_leftover_temp() {
             audio_path: existing_a,
             output_path: output,
             delete_inputs: false,
+        },
+        token,
+    )
+    .await
+    .expect_err("missing ffmpeg binary must fail");
+    assert!(matches!(err, AppError::ExternalTool(_)));
+    assert!(!temp.exists());
+}
+
+#[test]
+fn build_hls_ffmpeg_args_headers_and_bitstream_filter() {
+    let mut headers = HashMap::new();
+    headers.insert(
+        "Referer".to_owned(),
+        "https://www.instagram.com/\r\nInjected: bad".to_owned(),
+    );
+    headers.insert("User-Agent".to_owned(), "TestUA\n".to_owned());
+    headers.insert(" \r\n ".to_owned(), "ignored".to_owned());
+
+    let m3u8_mp4 = ManifestDownloadRequest {
+        url: "https://cdn.example.com/live/master.m3u8?token=1".to_owned(),
+        output_path: PathBuf::from("out.mp4"),
+        headers,
+    };
+    let args: Vec<String> = build_hls_ffmpeg_args(&m3u8_mp4, Path::new("out.remuxing.mp4"))
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+    let hdr_idx = args
+        .iter()
+        .position(|s| s == "-headers")
+        .expect("-headers flag");
+    let input_idx = args.iter().position(|s| s == "-i").expect("-i flag");
+    assert!(hdr_idx < input_idx, "-headers must appear before -i");
+    assert_eq!(
+        args[hdr_idx + 1],
+        "Referer: https://www.instagram.com/Injected: bad\r\nUser-Agent: TestUA\r\n"
+    );
+    assert!(args.windows(2).any(|w| w == ["-bsf:a", "aac_adtstoasc"]));
+    assert!(args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+
+    let mpd_mp4 = ManifestDownloadRequest {
+        url: "https://cdn.example.com/manifest.mpd".to_owned(),
+        output_path: PathBuf::from("out.mp4"),
+        headers: HashMap::new(),
+    };
+    let mpd_args: Vec<String> = build_hls_ffmpeg_args(&mpd_mp4, Path::new("out.remuxing.mp4"))
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(!mpd_args.contains(&"-headers".to_owned()));
+    assert!(!mpd_args.contains(&"-bsf:a".to_owned()));
+    assert!(
+        mpd_args
+            .windows(2)
+            .any(|w| w == ["-movflags", "+faststart"])
+    );
+
+    let m3u8_mkv = ManifestDownloadRequest {
+        url: "https://cdn.example.com/master.m3u8".to_owned(),
+        output_path: PathBuf::from("out.mkv"),
+        headers: HashMap::new(),
+    };
+    let mkv_args: Vec<String> = build_hls_ffmpeg_args(&m3u8_mkv, Path::new("out.remuxing.mkv"))
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(!mkv_args.contains(&"-bsf:a".to_owned()));
+    assert!(!mkv_args.contains(&"-movflags".to_owned()));
+}
+
+#[tokio::test]
+async fn download_manifest_via_ffmpeg_missing_binary_returns_external_tool() {
+    let dir = TempDirGuard::new("hls-missing");
+    let output = dir.path().join("stream.mp4");
+    let temp = dir.path().join("stream.remuxing.mp4");
+    let (_handle, token) = cancel_pair();
+
+    let err = download_manifest_via_ffmpeg(
+        "definitely-not-a-real-ffmpeg-binary-xyz",
+        ManifestDownloadRequest {
+            url: "https://cdn.example.com/master.m3u8".to_owned(),
+            output_path: output,
+            headers: HashMap::new(),
         },
         token,
     )

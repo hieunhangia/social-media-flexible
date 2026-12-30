@@ -52,8 +52,12 @@ impl TestEnv {
             download_dir,
             db_path: PathBuf::from(":memory:"),
             ytdlp_path: "definitely-missing-yt-dlp-binary".to_string(),
+            gallery_dl_path: "definitely-missing-gallery-dl-binary".to_string(),
             ffmpeg_path: "definitely-missing-ffmpeg-binary".to_string(),
+            deno_path: "definitely-missing-deno-binary".to_string(),
             allowed_origins: Vec::new(),
+            file_ttl_hours: 24,
+            max_storage_mb: 20480,
         };
         let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
         let state = AppState::new(config, store).expect("app state");
@@ -489,17 +493,17 @@ async fn retry_validation_for_direct_and_failed_ytdlp_jobs() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    let ytdlp_job: Job = serde_json::from_value(json).expect("ytdlp job");
-    assert_eq!(ytdlp_job.lane, JobLane::Ytdlp);
+    let server_job: Job = serde_json::from_value(json).expect("server job");
+    assert_eq!(server_job.lane, JobLane::Server);
 
-    let first_fail = poll_until_terminal(&env.app, ytdlp_job.id).await;
+    let first_fail = poll_until_terminal(&env.app, server_job.id).await;
     assert_eq!(first_fail.status, JobStatus::Failed);
     assert!(first_fail.error_message.is_some());
 
     let (retry_status, retry_json) = send_json(
         &env.app,
         Method::POST,
-        &format!("/api/jobs/{}/retry", ytdlp_job.id),
+        &format!("/api/jobs/{}/retry", server_job.id),
         None,
     )
     .await;
@@ -508,7 +512,7 @@ async fn retry_validation_for_direct_and_failed_ytdlp_jobs() {
     assert_eq!(retried.status, JobStatus::Queued);
     assert_eq!(retried.progress_percent, 0.0);
 
-    let second_fail = poll_until_terminal(&env.app, ytdlp_job.id).await;
+    let second_fail = poll_until_terminal(&env.app, server_job.id).await;
     assert_eq!(second_fail.status, JobStatus::Failed);
 }
 
@@ -808,4 +812,159 @@ async fn download_job_file_streams_bytes_ranges_and_blocks_traversal() {
         .await
         .expect("res");
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn direct_job_forwards_domain_matched_cookie_header() {
+    use axum::http::HeaderMap;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let seen_cookie: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let seen_cookie_route = Arc::clone(&seen_cookie);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = Router::new().route(
+        "/secure/photo.jpg",
+        get(move |headers: HeaderMap| {
+            let slot = Arc::clone(&seen_cookie_route);
+            async move {
+                let value = headers
+                    .get(header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                *slot.lock().await = value;
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "image/jpeg")],
+                    b"COOKIE_OK".to_vec(),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let env = TestEnv::new();
+    let payload = json!({
+        "source_url": "https://www.instagram.com/p/cookie-test/",
+        "title": "Cookie Photo",
+        "direct_items": [{
+            "url": format!("http://{addr}/secure/photo.jpg"),
+            "audio_url": null,
+            "filename_hint": "cookie.jpg",
+            "media_kind": "image",
+            "headers": {}
+        }],
+        "cookies": [
+            {
+                "domain": "127.0.0.1",
+                "name": "matched",
+                "value": "yes123",
+                "path": "/secure",
+                "secure": false,
+                "expires": 4102444800i64
+            },
+            {
+                "domain": "other.example",
+                "name": "wrong_domain",
+                "value": "nope",
+                "path": "/",
+                "secure": false,
+                "expires": 4102444800i64
+            },
+            {
+                "domain": "127.0.0.1",
+                "name": "secure_only",
+                "value": "nope",
+                "path": "/",
+                "secure": true,
+                "expires": 4102444800i64
+            }
+        ]
+    });
+
+    let (status, json) = send_json(&env.app, Method::POST, "/api/jobs", Some(payload)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Job = serde_json::from_value(json).expect("created");
+    let done = poll_until_terminal(&env.app, created.id).await;
+    assert_eq!(done.status, JobStatus::Completed);
+    assert_eq!(seen_cookie.lock().await.as_deref(), Some("matched=yes123"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn server_lane_falls_back_from_ytdlp_to_gallery_dl() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (base_url, server) = start_mock_media_server(b"GALLERY_DL_IMG".to_vec(), Vec::new()).await;
+    let dir = std::env::temp_dir().join(format!("fsdl-gdl-fallback-{}", Uuid::new_v4()));
+    let download_dir = dir.join("downloads");
+    std::fs::create_dir_all(&download_dir).expect("create download dir");
+
+    let ytdlp_script = dir.join("mock-ytdlp-fail.sh");
+    std::fs::write(
+        &ytdlp_script,
+        "#!/usr/bin/env bash\necho 'no video' >&2\nexit 1\n",
+    )
+    .expect("write ytdlp script");
+    let mut yperms = std::fs::metadata(&ytdlp_script)
+        .expect("meta")
+        .permissions();
+    yperms.set_mode(0o755);
+    std::fs::set_permissions(&ytdlp_script, yperms).expect("chmod");
+
+    let gdl_script = dir.join("mock-gallery-dl.sh");
+    let gdl_body = format!(
+        "#!/usr/bin/env bash\nprintf '%s' '[[2,{{\"title\":\"gdl_fallback\"}}],[3,\"{base_url}/photo.jpg\",{{\"extension\":\"jpg\"}}]]'\n"
+    );
+    std::fs::write(&gdl_script, gdl_body).expect("write gdl script");
+    let mut gperms = std::fs::metadata(&gdl_script).expect("meta").permissions();
+    gperms.set_mode(0o755);
+    std::fs::set_permissions(&gdl_script, gperms).expect("chmod");
+
+    let config = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        api_token: TEST_TOKEN.to_string(),
+        download_dir,
+        db_path: PathBuf::from(":memory:"),
+        ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
+        gallery_dl_path: gdl_script.to_string_lossy().into_owned(),
+        ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
+        deno_path: "definitely-missing-deno".to_string(),
+        allowed_origins: Vec::new(),
+        file_ttl_hours: 24,
+        max_storage_mb: 20480,
+    };
+    let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
+    let state = AppState::new(config, store).expect("app state");
+    let app = flexible_social_dl::build_router(state);
+
+    let (status, json) = send_json(
+        &app,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({ "source_url": "https://www.instagram.com/p/fallback/" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Job = serde_json::from_value(json).expect("created");
+    assert_eq!(created.lane, JobLane::Server);
+
+    let done = poll_until_terminal(&app, created.id).await;
+    assert_eq!(done.status, JobStatus::Completed);
+    assert_eq!(done.media_kind, MediaKind::Image);
+    assert_eq!(done.output_paths.len(), 1);
+    assert_eq!(
+        std::fs::read(&done.output_paths[0]).expect("read downloaded"),
+        b"GALLERY_DL_IMG"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }

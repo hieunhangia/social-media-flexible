@@ -19,8 +19,12 @@ fn test_state() -> AppState {
             download_dir: PathBuf::from("downloads"),
             db_path: PathBuf::from(":memory:"),
             ytdlp_path: "nonexistent-yt-dlp".to_string(),
+            gallery_dl_path: "nonexistent-gallery-dl".to_string(),
             ffmpeg_path: "nonexistent-ffmpeg".to_string(),
+            deno_path: "nonexistent-deno".to_string(),
             allowed_origins: Vec::new(),
+            file_ttl_hours: 24,
+            max_storage_mb: 20480,
         },
         SqliteStore::open_in_memory().expect("in-memory sqlite"),
     )

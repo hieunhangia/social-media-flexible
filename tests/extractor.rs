@@ -9,9 +9,13 @@ use flexible_social_dl::core::models::MediaKind;
 use flexible_social_dl::core::models::Platform;
 use flexible_social_dl::extractors::CookieItem;
 use flexible_social_dl::extractors::EphemeralCookieFile;
+use flexible_social_dl::extractors::TrackDelivery;
+use flexible_social_dl::extractors::build_cookie_header_for_url;
 use flexible_social_dl::extractors::cookies::format_netscape_cookies;
 use flexible_social_dl::extractors::extract_direct;
 use flexible_social_dl::extractors::extract_with_ytdlp;
+use flexible_social_dl::extractors::gallery_dl::build_gallery_dl_args;
+use flexible_social_dl::extractors::parse_gallery_dl_json;
 use flexible_social_dl::extractors::parse_ytdlp_json;
 use flexible_social_dl::extractors::sanitize_filename;
 use flexible_social_dl::extractors::types::choose_remux_container;
@@ -295,7 +299,7 @@ fn parse_ytdlp_json_split_dash_merges_headers() {
 
     let res = parse_ytdlp_json("https://www.facebook.com/reel/123", raw).expect("parse dash");
     assert_eq!(res.platform, Platform::Facebook);
-    assert_eq!(res.lane, JobLane::Ytdlp);
+    assert_eq!(res.lane, JobLane::Server);
     assert_eq!(res.media_kind, MediaKind::Video);
     assert_eq!(res.items.len(), 1);
     assert_eq!(res.items[0].output_ext, "mp4");
@@ -438,13 +442,14 @@ fn parse_ytdlp_json_errors_on_invalid_json_and_missing_url() {
 }
 
 #[test]
-fn build_ytdlp_args_with_and_without_cookie_file() {
-    let without = build_ytdlp_args("https://www.tiktok.com/@a/video/1", None);
+fn build_ytdlp_args_with_and_without_cookie_file_and_impersonate() {
+    let without = build_ytdlp_args("https://www.tiktok.com/@a/video/1", None, false);
     let without_strs: Vec<String> = without
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
     assert!(!without_strs.contains(&"--cookies".to_owned()));
+    assert!(!without_strs.contains(&"--impersonate".to_owned()));
     assert_eq!(without_strs[without_strs.len() - 2], "--");
     assert_eq!(
         without_strs[without_strs.len() - 1],
@@ -454,17 +459,276 @@ fn build_ytdlp_args_with_and_without_cookie_file() {
     let with_cookie = build_ytdlp_args(
         "https://www.facebook.com/reel/1",
         Some(Path::new("/tmp/cookies.txt")),
+        true,
     );
     let with_strs: Vec<String> = with_cookie
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
+    let imp_idx = with_strs
+        .iter()
+        .position(|s| s == "--impersonate")
+        .expect("impersonate flag");
+    assert_eq!(with_strs[imp_idx + 1], "chrome");
     let idx = with_strs
         .iter()
         .position(|s| s == "--cookies")
         .expect("cookies flag");
     assert_eq!(with_strs[idx + 1], "/tmp/cookies.txt");
+    let sep_idx = with_strs.iter().position(|s| s == "--").expect("separator");
+    assert!(imp_idx < sep_idx);
     assert_eq!(with_strs[with_strs.len() - 2], "--");
+}
+
+#[test]
+fn build_cookie_header_for_url_enforces_domain_path_secure_expiry_and_sanitization() {
+    let future = 4_102_444_800i64; // 2100-01-01
+    let past = 1_577_836_800i64; // 2020-01-01
+    let cookies = vec![
+        CookieItem {
+            domain: ".tiktok.com".to_owned(),
+            name: "sessionid".to_owned(),
+            value: "old_val".to_owned(),
+            path: Some("/".to_owned()),
+            secure: Some(true),
+            expires: Some(future),
+            http_only: Some(true),
+        },
+        CookieItem {
+            domain: ".tiktok.com".to_owned(),
+            name: "sessionid".to_owned(),
+            value: "new\r\n;val".to_owned(),
+            path: Some("/".to_owned()),
+            secure: Some(true),
+            expires: Some(future),
+            http_only: Some(true),
+        },
+        CookieItem {
+            domain: "v16.tiktok.com".to_owned(),
+            name: "host_only".to_owned(),
+            value: "yes".to_owned(),
+            path: Some("/video".to_owned()),
+            secure: Some(false),
+            expires: Some(0),
+            http_only: None,
+        },
+        CookieItem {
+            domain: ".tiktok.com".to_owned(),
+            name: "expired".to_owned(),
+            value: "gone".to_owned(),
+            path: Some("/".to_owned()),
+            secure: Some(false),
+            expires: Some(past),
+            http_only: None,
+        },
+        CookieItem {
+            domain: "eviltiktok.com".to_owned(),
+            name: "bad".to_owned(),
+            value: "no".to_owned(),
+            path: Some("/".to_owned()),
+            secure: Some(false),
+            expires: Some(future),
+            http_only: None,
+        },
+    ];
+
+    let https_match =
+        build_cookie_header_for_url(&cookies, "https://v16.tiktok.com:443/video/123?x=1")
+            .expect("expected matching cookies");
+    assert_eq!(https_match, "sessionid=newval; host_only=yes");
+
+    // Path prefix boundary: /videos does NOT match /video
+    let path_miss = build_cookie_header_for_url(&cookies, "https://v16.tiktok.com/videos/123")
+        .expect("sessionid should still match");
+    assert_eq!(path_miss, "sessionid=newval");
+
+    // Secure cookie omitted on http://
+    let http_only = build_cookie_header_for_url(&cookies, "http://v16.tiktok.com/video/123")
+        .expect("host_only should match http");
+    assert_eq!(http_only, "host_only=yes");
+
+    // Host-only cookie does not match sibling subdomain
+    let sibling = build_cookie_header_for_url(&cookies, "https://v19.tiktok.com/video/123")
+        .expect("domain cookie should match sibling");
+    assert_eq!(sibling, "sessionid=newval");
+
+    // Suffix spoof domain must NOT match
+    assert!(build_cookie_header_for_url(&cookies, "https://not-tiktok.com/video/123").is_none());
+    assert!(build_cookie_header_for_url(&cookies, "https://eviltiktok.com/video/123").is_some());
+}
+
+#[test]
+fn parse_ytdlp_json_hls_manifest_fallback() {
+    let raw = r#"{
+        "title": "HLS Stream",
+        "formats": [
+            {
+                "url": "https://cdn.example.com/audio.m3u8",
+                "protocol": "m3u8_native",
+                "ext": "mp4",
+                "vcodec": "none",
+                "acodec": "aac",
+                "tbr": 128.0
+            },
+            {
+                "url": "https://cdn.example.com/master_1080.m3u8?sig=abc",
+                "protocol": "m3u8_native",
+                "ext": "mp4",
+                "height": 1080,
+                "vcodec": "h264",
+                "acodec": "aac",
+                "tbr": 3500.0
+            }
+        ]
+    }"#;
+
+    let res = parse_ytdlp_json("https://www.instagram.com/reel/hls/", raw).expect("hls fallback");
+    assert_eq!(res.lane, JobLane::Server);
+    assert_eq!(res.items.len(), 1);
+    assert_eq!(res.items[0].primary.delivery, TrackDelivery::ManifestFfmpeg);
+    assert_eq!(
+        res.items[0].primary.url,
+        "https://cdn.example.com/master_1080.m3u8?sig=abc"
+    );
+    assert_eq!(res.items[0].primary.ext, "mp4");
+    assert_eq!(res.items[0].output_ext, "mp4");
+    assert!(res.items[0].audio.is_none());
+}
+
+#[test]
+fn parse_gallery_dl_json_single_and_album_and_args() {
+    let args: Vec<String> = build_gallery_dl_args(
+        "https://www.instagram.com/p/abc/",
+        Some(Path::new("/tmp/c.txt")),
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    assert_eq!(
+        args,
+        vec![
+            "--dump-json",
+            "--no-download",
+            "--cookies",
+            "/tmp/c.txt",
+            "--",
+            "https://www.instagram.com/p/abc/",
+        ]
+    );
+
+    let single_raw = r#"[
+        [2, {"title": "Solo Photo", "_http_headers": {"User-Agent": "GdlUA"}}],
+        [3, "https://cdn.example.com/solo.jpg", {"extension": "jpg"}]
+    ]"#;
+    let single =
+        parse_gallery_dl_json("https://www.instagram.com/p/solo/", single_raw).expect("single");
+    assert_eq!(single.lane, JobLane::Server);
+    assert_eq!(single.media_kind, MediaKind::Image);
+    assert_eq!(single.items.len(), 1);
+    assert_eq!(single.items[0].filename_stem, "Solo_Photo");
+    assert_eq!(
+        single.items[0]
+            .primary
+            .headers
+            .get("User-Agent")
+            .map(String::as_str),
+        Some("GdlUA")
+    );
+    assert_eq!(
+        single.items[0]
+            .primary
+            .headers
+            .get("Referer")
+            .map(String::as_str),
+        Some("https://www.instagram.com/p/solo/")
+    );
+
+    let album_raw = r#"[
+        [2, {"description": "Carousel Post", "_http_headers": {"User-Agent": "GdlUA"}}],
+        [3, "https://cdn.example.com/1.jpg", {"extension": "jpg"}],
+        [3, "https://cdn.example.com/2.mp4", {"extension": "mp4", "_http_headers": {"Referer": "https://custom.ref/"}}]
+    ]"#;
+    let album =
+        parse_gallery_dl_json("https://www.tiktok.com/@u/photo/9", album_raw).expect("album");
+    assert_eq!(album.platform, Platform::Tiktok);
+    assert_eq!(album.media_kind, MediaKind::Album);
+    assert_eq!(album.items.len(), 2);
+    assert_eq!(album.items[0].filename_stem, "Carousel_Post_01");
+    assert_eq!(album.items[0].kind, MediaKind::Image);
+    assert_eq!(album.items[1].filename_stem, "Carousel_Post_02");
+    assert_eq!(album.items[1].kind, MediaKind::Video);
+    assert_eq!(
+        album.items[1]
+            .primary
+            .headers
+            .get("Referer")
+            .map(String::as_str),
+        Some("https://custom.ref/")
+    );
+
+    let err = parse_gallery_dl_json("https://www.instagram.com/p/empty/", "[]").unwrap_err();
+    assert!(matches!(err, AppError::ExternalTool(_)));
+}
+
+#[tokio::test]
+async fn extract_with_ytdlp_retries_impersonate_and_tiktok_cookieless() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("fsdl-ytdlp-retry-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let log_file = dir.join("calls.log");
+    let script_path = dir.join("mock-yt-dlp.sh");
+
+    let script = format!(
+        "#!/usr/bin/env bash\n\
+         echo \"$*\" >> '{log}'\n\
+         if [[ \"$*\" != *\"--impersonate\"* ]]; then\n\
+           echo 'ERROR: HTTP Error 403: Forbidden' >&2\n\
+           exit 1\n\
+         fi\n\
+         if [[ \"$*\" == *\"--cookies\"* ]]; then\n\
+           echo 'ERROR: Unable to extract webpage data; login required' >&2\n\
+           exit 1\n\
+         fi\n\
+         printf '%s' '{{\"title\":\"tt_ok\",\"ext\":\"mp4\",\"url\":\"https://v16.tiktokcdn.com/ok.mp4\"}}'\n",
+        log = log_file.display(),
+    );
+    std::fs::write(&script_path, script).expect("write mock script");
+    let mut perms = std::fs::metadata(&script_path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).expect("chmod");
+
+    let cookies = vec![CookieItem {
+        domain: ".tiktok.com".to_owned(),
+        name: "sid".to_owned(),
+        value: "secret".to_owned(),
+        path: Some("/".to_owned()),
+        secure: Some(true),
+        expires: Some(4_102_444_800),
+        http_only: Some(true),
+    }];
+
+    let (_handle, token) = cancel_pair();
+    let res = extract_with_ytdlp(
+        script_path.to_str().expect("utf8 path"),
+        "https://www.tiktok.com/@creator/video/123",
+        Some(&cookies),
+        token,
+    )
+    .await
+    .expect("should succeed on attempt 3");
+
+    assert_eq!(res.lane, JobLane::Server);
+    assert_eq!(res.items[0].filename_stem, "tt_ok");
+
+    let log_text = std::fs::read_to_string(&log_file).expect("read log");
+    let calls: Vec<&str> = log_text.lines().collect();
+    assert_eq!(calls.len(), 3, "expected 3 attempts, got: {calls:?}");
+    assert!(!calls[0].contains("--impersonate") && calls[0].contains("--cookies"));
+    assert!(calls[1].contains("--impersonate chrome") && calls[1].contains("--cookies"));
+    assert!(calls[2].contains("--impersonate chrome") && !calls[2].contains("--cookies"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

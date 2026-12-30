@@ -13,6 +13,7 @@ const KNOWN_MEDIA_EXTS: &[&str] = &[
 ];
 
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "avif"];
+const AUDIO_EXTS: &[&str] = &["m4a", "mp3", "opus", "ogg", "aac"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookieItem {
@@ -29,11 +30,21 @@ pub struct CookieItem {
     pub http_only: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackDelivery {
+    #[default]
+    DirectHttp,
+    ManifestFfmpeg,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedTrack {
     pub url: String,
     pub ext: String,
     pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub delivery: TrackDelivery,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +151,10 @@ pub(crate) fn is_known_media_ext(ext: &str) -> bool {
 
 pub(crate) fn is_image_ext(ext: &str) -> bool {
     IMAGE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
+pub(crate) fn is_audio_ext(ext: &str) -> bool {
+    AUDIO_EXTS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
 pub(crate) fn extract_known_ext_from_filename(name: &str) -> Option<String> {

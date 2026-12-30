@@ -1,14 +1,19 @@
 pub mod cookies;
 pub mod direct;
+pub mod gallery_dl;
 pub mod types;
 pub mod ytdlp;
 
 pub use cookies::EphemeralCookieFile;
+pub use cookies::build_cookie_header_for_url;
 pub use direct::extract_direct;
+pub use gallery_dl::extract_with_gallery_dl;
+pub use gallery_dl::parse_gallery_dl_json;
 pub use types::CookieItem;
 pub use types::ExtractedMedia;
 pub use types::ExtractedTrack;
 pub use types::ExtractionResult;
+pub use types::TrackDelivery;
 pub use types::sanitize_filename;
 pub use ytdlp::extract_with_ytdlp;
 pub use ytdlp::parse_ytdlp_json;

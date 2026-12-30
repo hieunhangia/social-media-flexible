@@ -82,14 +82,14 @@ impl FromStr for MediaKind {
 #[serde(rename_all = "snake_case")]
 pub enum JobLane {
     Direct,
-    Ytdlp,
+    Server,
 }
 
 impl JobLane {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Direct => "direct",
-            Self::Ytdlp => "ytdlp",
+            Self::Server => "server",
         }
     }
 }
@@ -100,7 +100,7 @@ impl FromStr for JobLane {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "direct" => Ok(Self::Direct),
-            "ytdlp" => Ok(Self::Ytdlp),
+            "server" => Ok(Self::Server),
             other => Err(format!("unknown job lane: {other}")),
         }
     }

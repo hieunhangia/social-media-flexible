@@ -29,14 +29,20 @@ use crate::core::models::MediaKind;
 use crate::core::models::NewJobRecord;
 use crate::core::models::detect_platform;
 use crate::downloaders::DownloadRequest;
+use crate::downloaders::ManifestDownloadRequest;
 use crate::downloaders::ProgressCallback;
 use crate::downloaders::RemuxRequest;
 use crate::downloaders::SegmentedDownloader;
+use crate::downloaders::download_manifest_via_ffmpeg;
 use crate::downloaders::remux_lossless;
 use crate::extractors::CookieItem;
 use crate::extractors::ExtractedMedia;
+use crate::extractors::ExtractedTrack;
 use crate::extractors::ExtractionResult;
+use crate::extractors::TrackDelivery;
+use crate::extractors::build_cookie_header_for_url;
 use crate::extractors::extract_direct;
+use crate::extractors::extract_with_gallery_dl;
 use crate::extractors::extract_with_ytdlp;
 use crate::storage::SqliteStore;
 
@@ -182,7 +188,7 @@ impl JobManager {
             let extracted = extract_direct(&source_url, input.title.clone(), items)?;
             (JobLane::Direct, Some(extracted))
         } else {
-            (JobLane::Ytdlp, None)
+            (JobLane::Server, None)
         };
 
         let platform = detect_platform(&source_url);
@@ -253,9 +259,9 @@ impl JobManager {
                 "only failed or canceled jobs can be retried".to_owned(),
             ));
         }
-        if job.lane != JobLane::Ytdlp {
+        if job.lane != JobLane::Server {
             return Err(AppError::BadRequest(
-                "only ytdlp lane jobs can be retried".to_owned(),
+                "only server lane jobs can be retried".to_owned(),
             ));
         }
 
@@ -447,15 +453,49 @@ async fn run_job(
     }
 
     let extracted_res = match pre_extracted {
-        Some(res) => Ok(res),
+        Some(mut res) => {
+            if let Some(cookie_list) = cookies.as_deref() {
+                attach_cookies_to_extraction(&mut res, cookie_list);
+            }
+            drop(cookies);
+            Ok(res)
+        }
         None => {
-            let res = extract_with_ytdlp(
+            let res = match extract_with_ytdlp(
                 &inner.config.ytdlp_path,
                 &job.source_url,
                 cookies.as_deref(),
                 cancel.clone(),
             )
-            .await;
+            .await
+            {
+                Ok(res) => Ok(res),
+                Err(err)
+                    if !cancel.is_canceled()
+                        && !matches!(err, AppError::Canceled(_) | AppError::BadRequest(_)) =>
+                {
+                    match extract_with_gallery_dl(
+                        &inner.config.gallery_dl_path,
+                        &job.source_url,
+                        cookies.as_deref(),
+                        cancel.clone(),
+                    )
+                    .await
+                    {
+                        Ok(res) => Ok(res),
+                        Err(gdl_err) => {
+                            if cancel.is_canceled() || matches!(gdl_err, AppError::Canceled(_)) {
+                                Err(gdl_err)
+                            } else {
+                                Err(AppError::ExternalTool(format!(
+                                    "yt-dlp failed: {err}; gallery-dl fallback failed: {gdl_err}"
+                                )))
+                            }
+                        }
+                    }
+                }
+                Err(err) => Err(err),
+            };
             drop(cookies);
             res
         }
@@ -715,6 +755,20 @@ async fn download_single_item(
     final_path: &Path,
     cancel: &CancelToken,
 ) -> Result<(), AppError> {
+    if item.primary.delivery == TrackDelivery::ManifestFfmpeg {
+        return download_manifest_via_ffmpeg(
+            &inner.config.ffmpeg_path,
+            ManifestDownloadRequest {
+                url: item.primary.url,
+                output_path: final_path.to_path_buf(),
+                headers: item.primary.headers,
+            },
+            cancel.clone(),
+        )
+        .await
+        .map(|_| ());
+    }
+
     let atomics = Arc::new(TrackProgressAtomics::new());
     let emitter = spawn_progress_emitter(
         Arc::clone(inner),
@@ -741,6 +795,31 @@ async fn download_single_item(
     let _ = emitter.await;
 
     dl_res.map(|_| ())
+}
+
+fn attach_cookies_to_extraction(res: &mut ExtractionResult, cookies: &[CookieItem]) {
+    if cookies.is_empty() {
+        return;
+    }
+    for item in &mut res.items {
+        attach_cookie_header_to_track(&mut item.primary, cookies);
+        if let Some(audio) = item.audio.as_mut() {
+            attach_cookie_header_to_track(audio, cookies);
+        }
+    }
+}
+
+fn attach_cookie_header_to_track(track: &mut ExtractedTrack, cookies: &[CookieItem]) {
+    let has_cookie = track
+        .headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("cookie"));
+    if has_cookie {
+        return;
+    }
+    if let Some(cookie_header) = build_cookie_header_for_url(cookies, &track.url) {
+        track.headers.insert("Cookie".to_owned(), cookie_header);
+    }
 }
 
 fn spawn_progress_emitter(

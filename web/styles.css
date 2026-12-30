@@ -197,7 +197,7 @@ a:focus-visible {
   background: rgba(52, 211, 153, 0.12);
 }
 
-.badge.lane-ytdlp {
+.badge.lane-server {
   color: var(--purple);
   border-color: rgba(167, 139, 250, 0.4);
   background: var(--purple-bg);

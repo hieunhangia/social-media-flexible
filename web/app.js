@@ -385,7 +385,7 @@ function buildJobCard(job) {
   const badges = document.createElement("div");
   badges.className = "job-badges";
   const platform = job.platform || "unknown";
-  const lane = job.lane || "ytdlp";
+  const lane = job.lane || "server";
   const status = job.status || "queued";
   badges.appendChild(createBadge(platform, `platform-${platform}`));
   badges.appendChild(createBadge(lane, `lane-${lane}`));
@@ -515,7 +515,7 @@ function buildJobCard(job) {
     );
   }
 
-  if (RETRYABLE_STATUSES.has(status) && lane === "ytdlp") {
+  if (RETRYABLE_STATUSES.has(status) && lane === "server") {
     actions.appendChild(
       createActionButton("Thử lại", "btn-secondary", `retry:${job.id}`, async () => {
         try {

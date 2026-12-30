@@ -6,6 +6,7 @@ use crate::core::models::detect_platform;
 use crate::extractors::types::ExtractedMedia;
 use crate::extractors::types::ExtractedTrack;
 use crate::extractors::types::ExtractionResult;
+use crate::extractors::types::TrackDelivery;
 use crate::extractors::types::choose_remux_container;
 use crate::extractors::types::extract_known_ext_from_filename;
 use crate::extractors::types::infer_extension_from_url;
@@ -54,6 +55,7 @@ pub fn extract_direct(
                 url: audio_url,
                 ext: a_ext,
                 headers: item.headers.clone(),
+                delivery: TrackDelivery::DirectHttp,
             };
             (v_ext, Some(audio_track), container, MediaKind::Video)
         } else {
@@ -82,6 +84,7 @@ pub fn extract_direct(
             url: item.url,
             ext: primary_ext,
             headers: item.headers,
+            delivery: TrackDelivery::DirectHttp,
         };
 
         extracted.push(ExtractedMedia {

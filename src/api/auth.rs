@@ -84,23 +84,11 @@ fn is_allowed_origin(origin: &[u8], configured_origins: &[String]) -> bool {
         return false;
     };
 
-    is_loopback_origin(origin, "http://127.0.0.1")
-        || is_loopback_origin(origin, "http://localhost")
-        || is_extension_origin(origin, "chrome-extension://")
+    is_extension_origin(origin, "chrome-extension://")
         || is_extension_origin(origin, "moz-extension://")
         || configured_origins
             .iter()
             .any(|allowed| origin.eq_ignore_ascii_case(allowed))
-}
-
-fn is_loopback_origin(origin: &str, prefix: &str) -> bool {
-    match origin.strip_prefix(prefix) {
-        Some("") => true,
-        Some(rest) => rest
-            .strip_prefix(':')
-            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())),
-        None => false,
-    }
 }
 
 fn is_extension_origin(origin: &str, prefix: &str) -> bool {

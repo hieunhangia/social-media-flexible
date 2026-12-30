@@ -14,12 +14,14 @@ use crate::core::cancel::CancelToken;
 use crate::core::error::AppError;
 use crate::core::models::JobLane;
 use crate::core::models::MediaKind;
+use crate::core::models::Platform;
 use crate::core::models::detect_platform;
 use crate::extractors::cookies::EphemeralCookieFile;
 use crate::extractors::types::CookieItem;
 use crate::extractors::types::ExtractedMedia;
 use crate::extractors::types::ExtractedTrack;
 use crate::extractors::types::ExtractionResult;
+use crate::extractors::types::TrackDelivery;
 use crate::extractors::types::choose_remux_container;
 use crate::extractors::types::infer_extension_from_url;
 use crate::extractors::types::is_http_url;
@@ -33,7 +35,11 @@ const YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
 const STDERR_EXCERPT_CHARS: usize = 500;
 const FORMAT_SELECTOR: &str = "bv*[protocol=https]+ba[protocol=https]/b[protocol=https]/bv*+ba/b";
 
-pub fn build_ytdlp_args(source_url: &str, cookie_file: Option<&Path>) -> Vec<OsString> {
+pub fn build_ytdlp_args(
+    source_url: &str,
+    cookie_file: Option<&Path>,
+    impersonate: bool,
+) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("--dump-single-json"),
         OsString::from("--no-warnings"),
@@ -42,6 +48,11 @@ pub fn build_ytdlp_args(source_url: &str, cookie_file: Option<&Path>) -> Vec<OsS
         OsString::from("-f"),
         OsString::from(FORMAT_SELECTOR),
     ];
+
+    if impersonate {
+        args.push(OsString::from("--impersonate"));
+        args.push(OsString::from("chrome"));
+    }
 
     if let Some(path) = cookie_file {
         args.push(OsString::from("--cookies"));
@@ -111,7 +122,7 @@ pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionRe
 
     Ok(ExtractionResult {
         platform: detect_platform(source_url),
-        lane: JobLane::Ytdlp,
+        lane: JobLane::Server,
         media_kind,
         title: root_title,
         items,
@@ -134,15 +145,56 @@ pub async fn extract_with_ytdlp(
         return Err(AppError::Canceled("yt-dlp extraction canceled".to_owned()));
     }
 
+    let has_cookies = cookies.is_some_and(|c| !c.is_empty());
     let cookie_file = match cookies {
         Some(list) if !list.is_empty() => Some(EphemeralCookieFile::create(list)?),
         _ => None,
     };
+    let cookie_path = cookie_file.as_ref().map(EphemeralCookieFile::path);
 
-    let args = build_ytdlp_args(
-        source_url,
-        cookie_file.as_ref().map(EphemeralCookieFile::path),
-    );
+    // Attempt 1: standard extraction with provided cookies.
+    let mut last_err =
+        match run_ytdlp_once(ytdlp_path, source_url, cookie_path, false, &cancel).await {
+            Ok(res) => return Ok(res),
+            Err(err) => err,
+        };
+
+    // Attempt 2: retry with --impersonate chrome on bot-block / 403 / 429 style errors.
+    if let AppError::ExternalTool(ref msg) = last_err
+        && !cancel.is_canceled()
+        && should_retry_with_impersonate(msg)
+    {
+        match run_ytdlp_once(ytdlp_path, source_url, cookie_path, true, &cancel).await {
+            Ok(res) => return Ok(res),
+            Err(err) => last_err = err,
+        }
+    }
+
+    // Attempt 3: TikTok cookie-less retry with --impersonate chrome.
+    if let AppError::ExternalTool(ref msg) = last_err
+        && !cancel.is_canceled()
+        && detect_platform(source_url) == Platform::Tiktok
+        && has_cookies
+        && should_retry_without_cookies(msg)
+    {
+        return run_ytdlp_once(ytdlp_path, source_url, None, true, &cancel).await;
+    }
+
+    Err(last_err)
+}
+
+async fn run_ytdlp_once(
+    ytdlp_path: &str,
+    source_url: &str,
+    cookie_file: Option<&Path>,
+    impersonate: bool,
+    cancel: &CancelToken,
+) -> Result<ExtractionResult, AppError> {
+    if cancel.is_canceled() {
+        return Err(AppError::Canceled("yt-dlp extraction canceled".to_owned()));
+    }
+
+    let args = build_ytdlp_args(source_url, cookie_file, impersonate);
 
     let mut command = Command::new(ytdlp_path);
     command
@@ -207,6 +259,28 @@ pub async fn extract_with_ytdlp(
     parse_ytdlp_json(source_url, &stdout)
 }
 
+fn should_retry_with_impersonate(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "403",
+        "forbidden",
+        "impersonat",
+        "cloudflare",
+        "blocked",
+        "unable to extract",
+        "http error 429",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn should_retry_without_cookies(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    ["403", "forbidden", "login", "cookie", "unable to extract"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 async fn read_all_bytes<R>(reader: Option<R>) -> Vec<u8>
 where
     R: AsyncRead + Unpin,
@@ -244,8 +318,12 @@ fn resolve_entry(
         return Ok(item);
     }
 
+    if let Some(item) = resolve_manifest_fallback(entry, &title, entry_headers) {
+        return Ok(item);
+    }
+
     Err(AppError::ExternalTool(
-        "yt-dlp entry contains no direct downloadable http(s) media URL".to_owned(),
+        "yt-dlp entry contains no downloadable http(s) or manifest media URL".to_owned(),
     ))
 }
 
@@ -258,11 +336,7 @@ fn resolve_from_requested_formats(
     let valid: Vec<&Map<String, Value>> = formats
         .iter()
         .filter_map(Value::as_object)
-        .filter(|fmt| {
-            fmt.get("url")
-                .and_then(Value::as_str)
-                .is_some_and(is_http_url)
-        })
+        .filter(|fmt| is_direct_format(fmt))
         .collect();
 
     if valid.is_empty() {
@@ -311,10 +385,10 @@ fn resolve_from_entry_url(
     title: &Option<String>,
     entry_headers: &HashMap<String, String>,
 ) -> Option<ExtractedMedia> {
-    let url = entry.get("url").and_then(Value::as_str)?;
-    if !is_http_url(url) {
+    if !is_direct_format(entry) {
         return None;
     }
+    let url = entry.get("url").and_then(Value::as_str)?;
 
     let ext = resolve_ext(entry, url, MediaKind::Video);
     let kind = if is_none_codec(entry.get("vcodec")) && is_present_codec(entry.get("acodec")) {
@@ -335,6 +409,7 @@ fn resolve_from_entry_url(
         url: url.to_owned(),
         ext: final_ext.clone(),
         headers: entry_headers.clone(),
+        delivery: TrackDelivery::DirectHttp,
     };
 
     Some(ExtractedMedia {
@@ -443,6 +518,65 @@ fn resolve_from_formats_fallback(
     None
 }
 
+fn resolve_manifest_fallback(
+    entry: &Map<String, Value>,
+    title: &Option<String>,
+    entry_headers: &HashMap<String, String>,
+) -> Option<ExtractedMedia> {
+    let mut candidates: Vec<&Map<String, Value>> = Vec::new();
+
+    if let Some(formats) = entry.get("formats").and_then(Value::as_array) {
+        candidates.extend(
+            formats
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|fmt| is_manifest_format(fmt)),
+        );
+    }
+
+    if let Some(requested) = entry.get("requested_formats").and_then(Value::as_array) {
+        candidates.extend(
+            requested
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|fmt| is_manifest_format(fmt)),
+        );
+    }
+
+    if is_manifest_format(entry) {
+        candidates.push(entry);
+    }
+
+    let best = candidates.into_iter().max_by_key(|fmt| {
+        let has_video = u8::from(!is_none_codec(fmt.get("vcodec")));
+        let has_audio = u8::from(is_present_codec(fmt.get("acodec")));
+        let (height, tbr, filesize) = format_rank(fmt);
+        (has_video, has_audio, height, tbr, filesize)
+    })?;
+
+    let url = best.get("url").and_then(Value::as_str)?;
+    let headers = merge_headers(entry_headers, best.get("http_headers"));
+    let kind = if is_none_codec(best.get("vcodec")) && is_present_codec(best.get("acodec")) {
+        MediaKind::Audio
+    } else {
+        MediaKind::Video
+    };
+
+    Some(ExtractedMedia {
+        kind,
+        title: title.clone(),
+        filename_stem: String::new(),
+        primary: ExtractedTrack {
+            url: url.to_owned(),
+            ext: "mp4".to_owned(),
+            headers,
+            delivery: TrackDelivery::ManifestFfmpeg,
+        },
+        audio: None,
+        output_ext: "mp4".to_owned(),
+    })
+}
+
 fn build_track(
     fmt: &Map<String, Value>,
     kind: MediaKind,
@@ -458,6 +592,7 @@ fn build_track(
         url: url.to_owned(),
         ext,
         headers,
+        delivery: TrackDelivery::DirectHttp,
     })
 }
 
@@ -503,6 +638,27 @@ fn is_direct_format(fmt: &Map<String, Value>) -> bool {
             !clean.ends_with(".m3u8") && !clean.ends_with(".mpd")
         }
     }
+}
+
+fn is_manifest_format(fmt: &Map<String, Value>) -> bool {
+    let Some(url) = fmt.get("url").and_then(Value::as_str) else {
+        return false;
+    };
+    if !is_http_url(url) {
+        return false;
+    }
+
+    if let Some(proto) = fmt.get("protocol").and_then(Value::as_str)
+        && matches!(
+            proto.to_ascii_lowercase().as_str(),
+            "m3u8" | "m3u8_native" | "http_dash_segments"
+        )
+    {
+        return true;
+    }
+
+    let clean = strip_query_and_fragment(url).to_ascii_lowercase();
+    clean.ends_with(".m3u8") || clean.ends_with(".mpd")
 }
 
 fn is_none_codec(val: Option<&Value>) -> bool {

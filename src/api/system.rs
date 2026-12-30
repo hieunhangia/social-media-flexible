@@ -24,7 +24,9 @@ pub struct BinaryStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BinariesStatus {
     pub yt_dlp: BinaryStatus,
+    pub gallery_dl: BinaryStatus,
     pub ffmpeg: BinaryStatus,
+    pub deno: BinaryStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,15 +75,22 @@ pub async fn probe_binary(program: &str, version_arg: &str) -> BinaryStatus {
 }
 
 pub async fn system_status(State(state): State<AppState>) -> Json<SystemStatusResponse> {
-    let (yt_dlp, ffmpeg) = tokio::join!(
+    let (yt_dlp, gallery_dl, ffmpeg, deno) = tokio::join!(
         probe_binary(&state.config.ytdlp_path, "--version"),
+        probe_binary(&state.config.gallery_dl_path, "--version"),
         probe_binary(&state.config.ffmpeg_path, "-version"),
+        probe_binary(&state.config.deno_path, "--version"),
     );
 
     Json(SystemStatusResponse {
         version: env!("CARGO_PKG_VERSION"),
         download_dir: state.config.download_dir.to_string_lossy().into_owned(),
-        binaries: BinariesStatus { yt_dlp, ffmpeg },
+        binaries: BinariesStatus {
+            yt_dlp,
+            gallery_dl,
+            ffmpeg,
+            deno,
+        },
     })
 }
 
