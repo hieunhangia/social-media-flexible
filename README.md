@@ -39,3 +39,14 @@ bash scripts/package-release.sh [linux|windows|all]
 - `linux` (default): builds `target/release/flexible-social-dl` and creates `dist/flexible-social-dl-<version>-linux-x86_64.tar.gz`.
 - `windows`: requires `cargo-xwin`, cross-compiles `x86_64-pc-windows-msvc`, and creates `dist/flexible-social-dl-<version>-windows-x86_64.zip` (via `zip` or `python3 -m zipfile`).
 - `all`: builds and packages both targets.
+
+## Deploy with Docker / Coolify
+The repository ships a multi-stage `Dockerfile` (supporting `aarch64` and `x86_64`) with `yt-dlp`, `ffmpeg`, `tini`, and a non-root runtime user (`appuser`, UID/GID `10001`).
+
+- **Environment variables (set at runtime in Coolify / Docker):**
+  - `API_TOKEN` (required) — strong secret bearer token protecting `/api/*` endpoints (never baked into the image).
+  - `ALLOWED_ORIGINS` (recommended) — comma-separated origins allowed by CORS (e.g. your public domain or browser extension origin).
+  - Optional overrides (image defaults): `HOST=0.0.0.0`, `PORT=8787`, `DOWNLOAD_DIR=/data/downloads`, `DB_PATH=/data/flexible_social_dl.db`, `YTDLP_PATH=/app/bin/yt-dlp`, `FFMPEG_PATH=ffmpeg`, `RUST_LOG=info`.
+- **Persistent storage:** Mount a volume at `/data` (stores the SQLite database and downloaded media). For host bind mounts, ensure the directory is writable by UID/GID `10001`.
+- **Networking & healthcheck:** Expose port `8787` and set the healthcheck path to `/api/health` (public endpoint; bypasses `API_TOKEN`).
+- **Self-update:** `/app/bin` is owned by `appuser`, so `yt-dlp -U` (`POST /api/system/update-ytdlp`) works inside the running container (reverts to the image's bundled version on rebuild).
