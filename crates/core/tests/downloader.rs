@@ -87,11 +87,14 @@ async fn spawn_server(router: Router) -> String {
 
 fn fast_config() -> DownloadConfig {
     DownloadConfig {
-        connections: 4,
+        initial_connections: 4,
+        max_connections: 4,
         min_segment_size: 1024,
+        max_block_size: 4096,
         max_retries: 3,
         connect_timeout: Duration::from_secs(5),
         read_timeout: Duration::from_secs(5),
+        stall_timeout: Duration::from_secs(4),
         progress_interval: Duration::from_millis(20),
     }
 }
@@ -170,6 +173,7 @@ async fn segmented_download_exact_match_and_progress() {
                 dest_path: dest.clone(),
                 headers: HashMap::new(),
                 compute_crc32: true,
+                resume: false,
             },
             token,
             Some(cb),
@@ -177,7 +181,7 @@ async fn segmented_download_exact_match_and_progress() {
         .await
         .expect("segmented download should succeed");
 
-    assert_eq!(res.segments_used, 4);
+    assert!(res.segments_used >= 2);
     assert_eq!(res.bytes_written, state.payload.len() as u64);
     assert_eq!(res.crc32, Some(crc32fast::hash(&state.payload)));
     assert_eq!(std::fs::read(&dest).expect("read dest"), *state.payload);
@@ -232,6 +236,7 @@ async fn single_stream_fallback_when_range_ignored() {
                 dest_path: dest.clone(),
                 headers: HashMap::new(),
                 compute_crc32: true,
+                resume: false,
             },
             token,
             None,
@@ -341,6 +346,7 @@ async fn flaky_range_server_retries_503_and_resumes_truncated_segment() {
                 dest_path: dest.clone(),
                 headers: HashMap::new(),
                 compute_crc32: false,
+                resume: false,
             },
             token,
             None,
@@ -348,7 +354,7 @@ async fn flaky_range_server_retries_503_and_resumes_truncated_segment() {
         .await
         .expect("flaky download should succeed after retry");
 
-    assert_eq!(res.segments_used, 4);
+    assert!(res.segments_used >= 2);
     assert_eq!(std::fs::read(&dest).expect("read dest"), *payload);
     assert!(!part_path_for(&dest).exists());
 }
@@ -414,6 +420,7 @@ async fn custom_headers_forwarded_and_403_fails_fast_cleaning_part() {
                 dest_path: dest.clone(),
                 headers,
                 compute_crc32: false,
+                resume: false,
             },
             token,
             None,
@@ -424,10 +431,11 @@ async fn custom_headers_forwarded_and_403_fails_fast_cleaning_part() {
     assert!(matches!(err, AppError::Download(_)));
     assert!(!dest.exists());
     assert!(!part_path_for(&dest).exists());
-    assert_eq!(state.head_count.load(Ordering::SeqCst), 1);
+    // 0-RTT probe-and-stream must fail fast on 403 in 1 single GET request (0 HEAD requests).
+    assert_eq!(state.head_count.load(Ordering::SeqCst), 0);
 
     let seen = state.seen_headers.lock().await;
-    assert!(!seen.is_empty());
+    assert_eq!(seen.len(), 1);
     for (referer, cookie) in seen.iter() {
         assert_eq!(referer.as_deref(), Some("https://example.com/watch"));
         assert_eq!(cookie.as_deref(), Some("session=abc123"));
@@ -490,6 +498,7 @@ async fn cancel_mid_stream_returns_canceled_and_removes_part() {
                 dest_path: dest.clone(),
                 headers: HashMap::new(),
                 compute_crc32: false,
+                resume: false,
             },
             token,
             None,
@@ -1404,4 +1413,484 @@ async fn coalesced_disk_writer_out_of_order_and_parallel_crc32() {
         .expect("create w2");
     w2.abort().await;
     std::fs::remove_file(&abort_path).expect("remove aborted file");
+}
+
+#[tokio::test]
+async fn probe_and_stream_completes_small_file_in_single_request() {
+    let payload = Arc::new(deterministic_payload(512));
+    let get_count = Arc::new(AtomicUsize::new(0));
+    let head_count = Arc::new(AtomicUsize::new(0));
+
+    let payload_get = Arc::clone(&payload);
+    let get_c = Arc::clone(&get_count);
+    let head_c = Arc::clone(&head_count);
+
+    let router = Router::new().route(
+        "/small.bin",
+        head(move || {
+            head_c.fetch_add(1, Ordering::SeqCst);
+            async move { StatusCode::OK }
+        })
+        .get(move |headers: HeaderMap| {
+            get_c.fetch_add(1, Ordering::SeqCst);
+            let data = Arc::clone(&payload_get);
+            async move {
+                if let Some((start, end)) = parse_range_header(&headers, data.len()) {
+                    let slice = data[start..=end].to_vec();
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{}", data.len()),
+                        )
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .body(Body::from(slice))
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, data.len().to_string())
+                    .body(Body::from((*data).clone()))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let base_url = spawn_server(router).await;
+    let dir = TempDirGuard::new("dl-0rtt-small");
+    let dest = dir.path().join("small.bin");
+    let downloader = SegmentedDownloader::new(fast_config()).expect("downloader");
+    let (_h, token) = cancel_pair();
+
+    let res = downloader
+        .download(
+            DownloadRequest {
+                url: format!("{base_url}/small.bin"),
+                dest_path: dest.clone(),
+                headers: HashMap::new(),
+                compute_crc32: true,
+                resume: false,
+            },
+            token,
+            None,
+        )
+        .await
+        .expect("0-rtt small download");
+
+    assert_eq!(head_count.load(Ordering::SeqCst), 0);
+    assert_eq!(get_count.load(Ordering::SeqCst), 1);
+    assert_eq!(res.segments_used, 1);
+    assert_eq!(res.crc32, Some(crc32fast::hash(&payload)));
+    assert_eq!(std::fs::read(&dest).expect("read"), *payload);
+}
+
+#[tokio::test]
+async fn eta_work_stealing_beats_straggler_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total = 32 * 1024usize;
+    let payload = Arc::new(deterministic_payload(total));
+    let slow_first = Arc::new(AtomicBool::new(true));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let p_srv = Arc::clone(&payload);
+    let slow_srv = Arc::clone(&slow_first);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let payload = Arc::clone(&p_srv);
+            let slow_flag = Arc::clone(&slow_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut range = None;
+                for line in req.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("range")
+                        && let Some(spec) = v.trim().strip_prefix("bytes=")
+                        && let Some((s, e)) = spec.split_once('-')
+                        && let (Ok(s), Ok(e)) = (s.parse::<usize>(), e.parse::<usize>())
+                    {
+                        range = Some((s, e.min(payload.len() - 1)));
+                    }
+                }
+                let Some((start, end)) = range else {
+                    return;
+                };
+                let slice = &payload[start..=end];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len(),
+                    slice.len()
+                );
+                if stream.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                // Make one middle range request very slow so idle workers steal/hedge it.
+                if start >= 1024 && slow_flag.swap(false, Ordering::SeqCst) {
+                    for chunk in slice.chunks(256) {
+                        if stream.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                        let _ = stream.flush().await;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                } else {
+                    let _ = stream.write_all(slice).await;
+                }
+            });
+        }
+    });
+
+    let cfg = DownloadConfig {
+        initial_connections: 4,
+        max_connections: 4,
+        min_segment_size: 1024,
+        max_block_size: 16 * 1024,
+        max_retries: 2,
+        connect_timeout: Duration::from_secs(5),
+        read_timeout: Duration::from_secs(5),
+        stall_timeout: Duration::from_secs(4),
+        progress_interval: Duration::from_millis(20),
+    };
+    let dir = TempDirGuard::new("dl-steal");
+    let dest = dir.path().join("stolen.bin");
+    let downloader = SegmentedDownloader::new(cfg).expect("downloader");
+    let (_h, token) = cancel_pair();
+
+    let started = std::time::Instant::now();
+    let res = downloader
+        .download(
+            DownloadRequest {
+                url: format!("http://{addr}/stolen.bin"),
+                dest_path: dest.clone(),
+                headers: HashMap::new(),
+                compute_crc32: false,
+                resume: false,
+            },
+            token,
+            None,
+        )
+        .await
+        .expect("steal download succeeds");
+    let elapsed = started.elapsed();
+    server.abort();
+
+    assert_eq!(res.bytes_written, total as u64);
+    assert_eq!(std::fs::read(&dest).expect("read"), *payload);
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "expected ETA work stealing/hedging to beat slow stream, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn slow_socket_watchdog_recovers_stalled_stream_before_read_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let total = 12 * 1024usize;
+    let payload = Arc::new(deterministic_payload(total));
+    let stall_once = Arc::new(AtomicBool::new(true));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let p_srv = Arc::clone(&payload);
+    let stall_srv = Arc::clone(&stall_once);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let payload = Arc::clone(&p_srv);
+            let stall_flag = Arc::clone(&stall_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut range = None;
+                for line in req.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("range")
+                        && let Some(spec) = v.trim().strip_prefix("bytes=")
+                        && let Some((s, e)) = spec.split_once('-')
+                        && let (Ok(s), Ok(e)) = (s.parse::<usize>(), e.parse::<usize>())
+                    {
+                        range = Some((s, e.min(payload.len() - 1)));
+                    }
+                }
+                let Some((start, end)) = range else {
+                    return;
+                };
+                let slice = &payload[start..=end];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len(),
+                    slice.len()
+                );
+                if stream.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                if start >= 1024 && stall_flag.swap(false, Ordering::SeqCst) {
+                    // Send nothing and hang well beyond stall_timeout (but < read_timeout).
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    return;
+                }
+                let _ = stream.write_all(slice).await;
+            });
+        }
+    });
+
+    let cfg = DownloadConfig {
+        initial_connections: 3,
+        max_connections: 3,
+        min_segment_size: 1024,
+        max_block_size: 4096,
+        max_retries: 2,
+        connect_timeout: Duration::from_secs(5),
+        read_timeout: Duration::from_secs(12),
+        stall_timeout: Duration::from_millis(500),
+        progress_interval: Duration::from_millis(20),
+    };
+    let dir = TempDirGuard::new("dl-watchdog");
+    let dest = dir.path().join("recovered.bin");
+    let downloader = SegmentedDownloader::new(cfg).expect("downloader");
+    let (_h, token) = cancel_pair();
+
+    let started = std::time::Instant::now();
+    let res = downloader
+        .download(
+            DownloadRequest {
+                url: format!("http://{addr}/recovered.bin"),
+                dest_path: dest.clone(),
+                headers: HashMap::new(),
+                compute_crc32: false,
+                resume: false,
+            },
+            token,
+            None,
+        )
+        .await
+        .expect("watchdog recovery should succeed");
+    let elapsed = started.elapsed();
+    server.abort();
+
+    assert_eq!(res.bytes_written, total as u64);
+    assert_eq!(std::fs::read(&dest).expect("read"), *payload);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "watchdog should recover stalled socket far before 12s read_timeout, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn respects_429_retry_after_and_completes() {
+    let payload = Arc::new(deterministic_payload(4096));
+    let throttle_once = Arc::new(AtomicBool::new(true));
+
+    let p_get = Arc::clone(&payload);
+    let t_get = Arc::clone(&throttle_once);
+    let router = Router::new().route(
+        "/rl.bin",
+        axum::routing::get(move |headers: HeaderMap| {
+            let data = Arc::clone(&p_get);
+            let throttle = Arc::clone(&t_get);
+            async move {
+                if throttle.swap(false, Ordering::SeqCst) {
+                    return Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .header(header::RETRY_AFTER, "0")
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                if let Some((start, end)) = parse_range_header(&headers, data.len()) {
+                    let slice = data[start..=end].to_vec();
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{}", data.len()),
+                        )
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .body(Body::from(slice))
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::from((*data).clone()))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let base_url = spawn_server(router).await;
+    let dir = TempDirGuard::new("dl-429");
+    let dest = dir.path().join("rl.bin");
+    let downloader = SegmentedDownloader::new(fast_config()).expect("downloader");
+    let (_h, token) = cancel_pair();
+
+    let res = downloader
+        .download(
+            DownloadRequest {
+                url: format!("{base_url}/rl.bin"),
+                dest_path: dest.clone(),
+                headers: HashMap::new(),
+                compute_crc32: false,
+                resume: false,
+            },
+            token,
+            None,
+        )
+        .await
+        .expect("should recover from 429");
+    assert_eq!(res.bytes_written, payload.len() as u64);
+    assert_eq!(std::fs::read(&dest).expect("read"), *payload);
+}
+
+#[tokio::test]
+async fn resumable_checkpoint_skips_completed_ranges_and_resets_on_etag_change() {
+    use smf_core::downloaders::checkpoint::{DownloadCheckpoint, meta_path_for, save_checkpoint_atomic};
+
+    let total = 16 * 1024usize;
+    let payload_v1 = Arc::new(deterministic_payload(total));
+    let payload_v2: Arc<Vec<u8>> = Arc::new(payload_v1.iter().map(|b| b.wrapping_add(7)).collect());
+    let etag_v2 = Arc::new(AtomicBool::new(false));
+    let served_ranges = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+
+    let p1 = Arc::clone(&payload_v1);
+    let p2 = Arc::clone(&payload_v2);
+    let use_v2 = Arc::clone(&etag_v2);
+    let ranges_log = Arc::clone(&served_ranges);
+
+    let router = Router::new().route(
+        "/resumable.bin",
+        axum::routing::get(move |headers: HeaderMap| {
+            let v2 = use_v2.load(Ordering::SeqCst);
+            let data = if v2 { Arc::clone(&p2) } else { Arc::clone(&p1) };
+            let etag = if v2 { "\"v2\"" } else { "\"v1\"" };
+            let log = Arc::clone(&ranges_log);
+            async move {
+                // Simulate RFC 7233 If-Range: if client sends old ETag against v2, return full 200 OK.
+                if let Some(if_range) = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok())
+                    && if_range != etag
+                {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::ETAG, etag)
+                        .header(header::CONTENT_LENGTH, data.len().to_string())
+                        .body(Body::from((*data).clone()))
+                        .unwrap();
+                }
+                if let Some((start, end)) = parse_range_header(&headers, data.len()) {
+                    log.lock().await.push((start, end));
+                    let slice = data[start..=end].to_vec();
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::ETAG, etag)
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{}", data.len()),
+                        )
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .body(Body::from(slice))
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ETAG, etag)
+                    .body(Body::from((*data).clone()))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let base_url = spawn_server(router).await;
+    let url = format!("{base_url}/resumable.bin");
+    let dir = TempDirGuard::new("dl-resume");
+    let dest = dir.path().join("resumable.bin");
+    let part = part_path_for(&dest);
+
+    // Seed `.part` with the first half already downloaded and matching checkpoint.
+    let mut seed = vec![0u8; total];
+    let half = total / 2;
+    seed[..half].copy_from_slice(&payload_v1[..half]);
+    std::fs::write(&part, &seed).expect("write seeded part");
+    let mut cp = DownloadCheckpoint::new(&url, total as u64, Some("\"v1\"".into()), None);
+    cp.add_completed_range(0, (half - 1) as u64);
+    save_checkpoint_atomic(&part, &cp)
+        .await
+        .expect("save seed cp");
+
+    let downloader = SegmentedDownloader::new(fast_config()).expect("downloader");
+    let (_h, token) = cancel_pair();
+    let res = downloader
+        .download(
+            DownloadRequest {
+                url: url.clone(),
+                dest_path: dest.clone(),
+                headers: HashMap::new(),
+                compute_crc32: false,
+                resume: true,
+            },
+            token.clone(),
+            None,
+        )
+        .await
+        .expect("resume should succeed");
+
+    assert_eq!(res.bytes_written, total as u64);
+    assert_eq!(std::fs::read(&dest).expect("read"), *payload_v1);
+    assert!(!part.exists());
+    assert!(!meta_path_for(&part).exists());
+    // Verify NO range below `half` was re-requested!
+    let logged = served_ranges.lock().await;
+    assert!(!logged.is_empty());
+    assert!(
+        logged.iter().all(|&(s, _)| s >= half),
+        "expected resume to skip bytes [0..{half}), saw {logged:?}"
+    );
+    drop(logged);
+
+    // Now test ETag change: seed stale v1 checkpoint, switch server to v2 -> must download v2 cleanly!
+    std::fs::write(&part, &seed).expect("re-seed part");
+    save_checkpoint_atomic(&part, &cp)
+        .await
+        .expect("re-save cp");
+    etag_v2.store(true, Ordering::SeqCst);
+
+    let dest2 = dir.path().join("resumable_v2.bin");
+    let part2 = part_path_for(&dest2);
+    std::fs::rename(&part, &part2).expect("move part");
+    std::fs::rename(meta_path_for(&part), meta_path_for(&part2)).expect("move meta");
+
+    downloader
+        .download(
+            DownloadRequest {
+                url,
+                dest_path: dest2.clone(),
+                headers: HashMap::new(),
+                compute_crc32: false,
+                resume: true,
+            },
+            token,
+            None,
+        )
+        .await
+        .expect("etag-mismatch should reset and succeed");
+    assert_eq!(std::fs::read(&dest2).expect("read v2"), *payload_v2);
 }

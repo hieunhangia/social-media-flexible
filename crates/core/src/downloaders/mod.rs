@@ -1,3 +1,4 @@
+pub mod checkpoint;
 pub mod disk;
 pub mod hls;
 pub mod http;
