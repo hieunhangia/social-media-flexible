@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -16,16 +16,15 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::core::cancel::CancelToken;
 use crate::core::error::AppError;
 use crate::downloaders::remux::{RemuxRequest, remux_lossless};
-use crate::downloaders::{
-    DEFAULT_USER_AGENT, DownloadProgress, ProgressCallback, build_tuned_http_client, safe_url_host,
-};
+use crate::downloaders::speed::SpeedEstimator;
+use crate::downloaders::transport::{TransportPool, parse_retry_after, sleep_retry_backoff};
+use crate::downloaders::{DEFAULT_USER_AGENT, DownloadProgress, ProgressCallback, safe_url_host};
 
 pub type PhaseCallback = Arc<dyn Fn() + Send + Sync>;
 
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(600);
 const PIPE_FINALIZE_TIMEOUT: Duration = Duration::from_secs(120);
 const BROKEN_PIPE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const FETCH_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const SEGMENT_BODY_MAX_DURATION: Duration = Duration::from_secs(300);
 const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
@@ -94,14 +93,6 @@ impl AudioTrackOption {
             0
         }
     }
-}
-
-pub fn build_hls_client() -> Result<reqwest::Client, AppError> {
-    build_tuned_http_client(FETCH_CONNECT_TIMEOUT, FETCH_READ_TIMEOUT, 32, false)
-}
-
-pub fn build_hls_http1_client() -> Result<reqwest::Client, AppError> {
-    build_tuned_http_client(FETCH_CONNECT_TIMEOUT, FETCH_READ_TIMEOUT, 32, true)
 }
 
 pub fn strip_disguised_ts_prefix(bytes: &[u8]) -> &[u8] {
@@ -206,18 +197,8 @@ pub fn build_manifest_ffmpeg_args(
     args
 }
 
-pub async fn download_manifest(
-    ffmpeg_path: &str,
-    req: ManifestDownloadRequest,
-    cancel: CancelToken,
-    on_progress: Option<ProgressCallback>,
-) -> Result<PathBuf, AppError> {
-    let client = build_hls_client()?;
-    download_manifest_with_client(&client, ffmpeg_path, req, cancel, on_progress, None).await
-}
-
-pub async fn download_manifest_with_client(
-    client: &reqwest::Client,
+pub async fn download_manifest_with_transport(
+    transport: &TransportPool,
     ffmpeg_path: &str,
     req: ManifestDownloadRequest,
     cancel: CancelToken,
@@ -246,7 +227,7 @@ pub async fn download_manifest_with_client(
     }
 
     let req_headers = build_reqwest_headers(&req.headers)?;
-    let resolved = resolve_manifest(client, trimmed_url, &req_headers, &cancel).await?;
+    let resolved = resolve_manifest(transport, trimmed_url, &req_headers, &cancel).await?;
 
     let temp_output_path = make_temp_output_path(&req.output_path, "remuxing");
     remove_file_if_exists(&temp_output_path).await;
@@ -254,7 +235,7 @@ pub async fn download_manifest_with_client(
     match resolved {
         ResolvedManifest::NativeHlsVod { segment_urls } => {
             download_native_hls_vod(
-                client,
+                transport,
                 ffmpeg_path,
                 &req_headers,
                 segment_urls,
@@ -271,7 +252,7 @@ pub async fn download_manifest_with_client(
             audio_segments,
         } => {
             download_native_hls_vod_split(
-                client,
+                transport,
                 ffmpeg_path,
                 &req_headers,
                 video_segments,
@@ -303,7 +284,7 @@ pub async fn download_manifest_with_client(
 }
 
 async fn resolve_manifest(
-    client: &reqwest::Client,
+    transport: &TransportPool,
     initial_url: &str,
     headers: &HeaderMap,
     cancel: &CancelToken,
@@ -312,7 +293,7 @@ async fn resolve_manifest(
     let mut current_url = initial_url.to_owned();
 
     for _depth in 0..=MAX_MASTER_DEPTH {
-        let fetched = match fetch_playlist_text(client, &current_url, headers, cancel).await {
+        let fetched = match fetch_playlist_text(transport, &current_url, headers, cancel).await {
             Ok(Some(text)) => text,
             Ok(None) => {
                 return Ok(ResolvedManifest::Ffmpeg {
@@ -348,8 +329,8 @@ async fn resolve_manifest(
                     audio_url,
                 } => {
                     let (video_text, audio_text) = tokio::try_join!(
-                        fetch_playlist_text(client, &video_url, headers, cancel),
-                        fetch_playlist_text(client, &audio_url, headers, cancel),
+                        fetch_playlist_text(transport, &video_url, headers, cancel),
+                        fetch_playlist_text(transport, &audio_url, headers, cancel),
                     )?;
                     if let (Some(v_text), Some(a_text)) = (video_text, audio_text) {
                         let v_trimmed = v_text.trim_start_matches('\u{feff}').trim_start();
@@ -395,12 +376,17 @@ async fn resolve_manifest(
 }
 
 async fn fetch_playlist_text(
-    client: &reqwest::Client,
+    transport: &TransportPool,
     url: &str,
     headers: &HeaderMap,
     cancel: &CancelToken,
 ) -> Result<Option<String>, AppError> {
-    let send_fut = client.get(url).headers(headers.clone()).send();
+    let host = safe_url_host(url);
+    let send_fut = transport
+        .manifest_client_for(host, 0)
+        .get(url)
+        .headers(headers.clone())
+        .send();
     let resp = match tokio::select! {
         _ = cancel.cancelled() => return Err(AppError::Canceled("manifest fetch canceled".into())),
         res = tokio::time::timeout(FETCH_READ_TIMEOUT, send_fut) => res,
@@ -676,7 +662,7 @@ impl SegmentSink {
 
 #[allow(clippy::too_many_arguments)]
 async fn download_native_hls_vod(
-    client: &reqwest::Client,
+    transport: &TransportPool,
     ffmpeg_path: &str,
     headers: &HeaderMap,
     segment_urls: Vec<String>,
@@ -688,7 +674,6 @@ async fn download_native_hls_vod(
 ) -> Result<PathBuf, AppError> {
     let total_segments = segment_urls.len();
     let urls = Arc::new(segment_urls);
-    let http1_fallback: Arc<OnceLock<reqwest::Client>> = Arc::new(OnceLock::new());
     let live_bytes = Arc::new(AtomicU64::new(0));
     let completed_bytes = Arc::new(AtomicU64::new(0));
     let completed_segs = Arc::new(AtomicU64::new(0));
@@ -708,21 +693,11 @@ async fn download_native_hls_vod(
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(PROGRESS_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut last_emit = Instant::now();
-            let mut last_bytes = 0u64;
+            let mut estimator = SpeedEstimator::new();
             loop {
                 ticker.tick().await;
-                let now = Instant::now();
                 let dl = live_bytes.load(Ordering::Relaxed);
-                let elapsed = now.duration_since(last_emit).as_secs_f64();
-                let delta = dl.saturating_sub(last_bytes);
-                let speed_bps = if elapsed > 0.0 {
-                    (delta as f64 / elapsed) as u64
-                } else {
-                    0
-                };
-                last_emit = now;
-                last_bytes = dl;
+                let speed_bps = estimator.record(dl);
                 let done_segs = completed_segs.load(Ordering::Relaxed);
                 let est_total = if done_segs > 0 {
                     let done_bytes = completed_bytes.load(Ordering::Relaxed);
@@ -758,16 +733,15 @@ async fn download_native_hls_vod(
         {
             let idx = next_to_spawn;
             next_to_spawn += 1;
-            let client = client.clone();
-            let http1_fallback = Arc::clone(&http1_fallback);
+            let transport = transport.clone();
             let headers = headers.clone();
             let url = urls[idx].clone();
             let cancel = cancel.clone();
             let live_bytes = Arc::clone(&live_bytes);
             join_set.spawn(async move {
                 let bytes = fetch_segment_with_retry(
-                    &client,
-                    &http1_fallback,
+                    &transport,
+                    idx,
                     &headers,
                     &url,
                     &cancel,
@@ -1048,7 +1022,7 @@ struct SplitTrackState {
 
 #[allow(clippy::too_many_arguments)]
 async fn download_native_hls_vod_split(
-    client: &reqwest::Client,
+    transport: &TransportPool,
     ffmpeg_path: &str,
     headers: &HeaderMap,
     video_segments: Vec<String>,
@@ -1065,7 +1039,6 @@ async fn download_native_hls_vod_split(
 
     let v_state = Arc::new(SplitTrackState::default());
     let a_state = Arc::new(SplitTrackState::default());
-    let http1_fallback: Arc<OnceLock<reqwest::Client>> = Arc::new(OnceLock::new());
 
     let progress_task = on_progress.as_ref().map(|cb| {
         let cb = Arc::clone(cb);
@@ -1074,11 +1047,9 @@ async fn download_native_hls_vod_split(
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(PROGRESS_INTERVAL);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut last_time = Instant::now();
-            let mut last_bytes = 0u64;
+            let mut estimator = SpeedEstimator::new();
             loop {
                 ticker.tick().await;
-                let now = Instant::now();
                 let v_dl = v_state.downloaded.load(Ordering::Relaxed);
                 let a_dl = a_state.downloaded.load(Ordering::Relaxed);
                 let v_tot = v_state.estimated_total.load(Ordering::Relaxed);
@@ -1089,15 +1060,7 @@ async fn download_native_hls_vod_split(
                 } else {
                     None
                 };
-                let elapsed = now.duration_since(last_time).as_secs_f64();
-                let delta = total_dl.saturating_sub(last_bytes);
-                let speed_bps = if elapsed > 0.0 {
-                    (delta as f64 / elapsed) as u64
-                } else {
-                    0
-                };
-                last_time = now;
-                last_bytes = total_dl;
+                let speed_bps = estimator.record(total_dl);
                 cb(DownloadProgress {
                     downloaded_bytes: total_dl,
                     total_bytes: est_total,
@@ -1109,8 +1072,7 @@ async fn download_native_hls_vod_split(
 
     let dl_res = tokio::try_join!(
         fetch_segments_to_file(
-            client,
-            Arc::clone(&http1_fallback),
+            transport,
             headers,
             Arc::new(video_segments),
             &video_temp,
@@ -1119,8 +1081,7 @@ async fn download_native_hls_vod_split(
             Arc::clone(&v_state),
         ),
         fetch_segments_to_file(
-            client,
-            Arc::clone(&http1_fallback),
+            transport,
             headers,
             Arc::new(audio_segments),
             &audio_temp,
@@ -1186,8 +1147,7 @@ async fn download_native_hls_vod_split(
 
 #[allow(clippy::too_many_arguments)]
 async fn fetch_segments_to_file(
-    client: &reqwest::Client,
-    http1_fallback: Arc<OnceLock<reqwest::Client>>,
+    transport: &TransportPool,
     headers: &HeaderMap,
     segment_urls: Arc<Vec<String>>,
     dest_path: &Path,
@@ -1220,16 +1180,15 @@ async fn fetch_segments_to_file(
         {
             let idx = next_to_spawn;
             next_to_spawn += 1;
-            let client = client.clone();
-            let http1_fallback = Arc::clone(&http1_fallback);
+            let transport = transport.clone();
             let headers = headers.clone();
             let url = segment_urls[idx].clone();
             let cancel = cancel.clone();
             let live_counter = Arc::clone(&state);
             join_set.spawn(async move {
                 let bytes = fetch_segment_with_retry(
-                    &client,
-                    &http1_fallback,
+                    &transport,
+                    idx,
                     &headers,
                     &url,
                     &cancel,
@@ -1319,15 +1278,16 @@ fn subtract_atomic(counter: &AtomicU64, amount: u64) {
 }
 
 async fn fetch_segment_with_retry(
-    client: &reqwest::Client,
-    http1_fallback: &OnceLock<reqwest::Client>,
+    transport: &TransportPool,
+    shard_hint: usize,
     headers: &HeaderMap,
     url: &str,
     cancel: &CancelToken,
     live_bytes: Option<&AtomicU64>,
 ) -> Result<Vec<u8>, AppError> {
     let mut last_err = String::new();
-    let mut use_http1_fallback = false;
+    let mut use_retry_client = false;
+    let mut pending_retry_after: Option<Duration> = None;
     let host = safe_url_host(url);
 
     for attempt in 0..=SEGMENT_MAX_RETRIES {
@@ -1335,19 +1295,13 @@ async fn fetch_segment_with_retry(
             return Err(AppError::Canceled("HLS download canceled".into()));
         }
         if attempt > 0 {
-            let delay = Duration::from_millis(250 * (1u64 << (attempt - 1)));
-            tokio::select! {
-                _ = cancel.cancelled() => return Err(AppError::Canceled("HLS download canceled".into())),
-                _ = tokio::time::sleep(delay) => {}
-            }
+            sleep_retry_backoff(attempt, pending_retry_after.take(), cancel).await?;
         }
 
-        let active_client = if use_http1_fallback {
-            http1_fallback.get_or_init(|| {
-                build_hls_http1_client().unwrap_or_else(|_| client.clone())
-            })
+        let active_client = if use_retry_client {
+            transport.retry_client()
         } else {
-            client
+            transport.manifest_client_for(host, shard_hint)
         };
 
         let send_fut = active_client.get(url).headers(headers.clone()).send();
@@ -1358,21 +1312,28 @@ async fn fetch_segment_with_retry(
             Ok(Ok(resp)) => resp,
             Ok(Err(err)) => {
                 last_err = format!("segment request error: {err}");
+                if !use_retry_client {
+                    transport.record_h2_failure(host);
+                    use_retry_client = true;
+                }
                 tracing::warn!(
                     host,
                     attempt = attempt + 1,
-                    http1_fallback = use_http1_fallback,
+                    retry_client = use_retry_client,
                     "HLS segment request error: {err}"
                 );
                 continue;
             }
             Err(_) => {
                 last_err = "segment request timed out".to_owned();
-                use_http1_fallback = true;
+                if !use_retry_client {
+                    transport.record_h2_failure(host);
+                }
+                use_retry_client = true;
                 tracing::warn!(
                     host,
                     attempt = attempt + 1,
-                    "HLS segment request timed out; switching retries to HTTP/1.1"
+                    "HLS segment request timed out; switching retries to retry HTTP/1.1 pool"
                 );
                 continue;
             }
@@ -1384,6 +1345,7 @@ async fn fetch_segment_with_retry(
             || status == StatusCode::TOO_MANY_REQUESTS
             || status.is_server_error()
         {
+            pending_retry_after = parse_retry_after(resp.headers());
             last_err = format!("segment HTTP {status}");
             tracing::warn!(
                 host,
@@ -1453,21 +1415,25 @@ async fn fetch_segment_with_retry(
             if let Some(counter) = live_bytes {
                 subtract_atomic(counter, attempt_bytes);
             }
-            // Escape stalled/flaky HTTP/2 connections via dedicated HTTP/1.1 client
-            // (RFC 9113 forbids sending Connection: close on HTTP/2).
-            use_http1_fallback = true;
+            if !use_retry_client && version == reqwest::Version::HTTP_2 {
+                transport.record_h2_failure(host);
+            }
+            use_retry_client = true;
             tracing::warn!(
                 host,
                 attempt = attempt + 1,
                 ?version,
                 received_bytes = attempt_bytes,
                 expected_bytes = ?expected_len,
-                "{err_msg}; retrying with HTTP/1.1 fallback"
+                "{err_msg}; retrying with retry HTTP/1.1 pool"
             );
             last_err = err_msg;
             continue;
         }
 
+        if !use_retry_client && version == reqwest::Version::HTTP_2 {
+            transport.record_h2_success(host);
+        }
         return Ok(buf);
     }
 

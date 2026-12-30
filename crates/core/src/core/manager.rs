@@ -35,8 +35,7 @@ use crate::downloaders::ManifestDownloadRequest;
 use crate::downloaders::ProgressCallback;
 use crate::downloaders::RemuxRequest;
 use crate::downloaders::SegmentedDownloader;
-use crate::downloaders::build_hls_client;
-use crate::downloaders::download_manifest_with_client;
+use crate::downloaders::download_manifest_with_transport;
 use crate::downloaders::remux_lossless;
 use crate::extractors::CookieItem;
 use crate::extractors::ExtractedMedia;
@@ -112,7 +111,6 @@ struct JobManagerInner {
     store: SqliteStore,
     file_storage: Arc<dyn FileStorage>,
     downloader: SegmentedDownloader,
-    hls_client: reqwest::Client,
     semaphore: Arc<Semaphore>,
     active_runs: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
     events_tx: broadcast::Sender<JobEvent>,
@@ -184,14 +182,12 @@ impl JobManager {
         max_concurrent: usize,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-        let hls_client = build_hls_client().unwrap_or_else(|_| reqwest::Client::new());
         Self {
             inner: Arc::new(JobManagerInner {
                 config,
                 store,
                 file_storage,
                 downloader,
-                hls_client,
                 semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
                 active_runs: Arc::new(Mutex::new(HashMap::new())),
                 events_tx,
@@ -994,8 +990,8 @@ async fn download_single_item(
 
     let dl_res = if item.primary.delivery == TrackDelivery::ManifestFfmpeg {
         let notify = Arc::clone(&remux_notify);
-        download_manifest_with_client(
-            &inner.hls_client,
+        download_manifest_with_transport(
+            inner.downloader.transport(),
             &inner.config.ffmpeg_path,
             ManifestDownloadRequest {
                 url: item.primary.url,

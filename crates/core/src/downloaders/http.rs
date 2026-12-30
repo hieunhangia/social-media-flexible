@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use reqwest::StatusCode;
 use reqwest::header::{
@@ -17,7 +17,11 @@ use tokio::task::JoinSet;
 
 use crate::core::cancel::CancelToken;
 use crate::core::error::AppError;
-use crate::downloaders::{DEFAULT_USER_AGENT, build_tuned_http_client, safe_url_host};
+use crate::downloaders::speed::SpeedEstimator;
+use crate::downloaders::transport::{
+    TransportConfig, TransportPool, parse_retry_after, sleep_retry_backoff,
+};
+use crate::downloaders::{DEFAULT_USER_AGENT, safe_url_host};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DownloadProgress {
@@ -67,8 +71,7 @@ pub struct DownloadResult {
 
 #[derive(Clone)]
 pub struct SegmentedDownloader {
-    client: reqwest::Client,
-    http1_fallback: Arc<OnceLock<reqwest::Client>>,
+    transport: TransportPool,
     config: DownloadConfig,
 }
 
@@ -80,38 +83,30 @@ struct ProbeInfo {
 
 #[derive(Debug)]
 enum AttemptError {
-    Retryable { msg: String, use_http1_fallback: bool },
+    Retryable {
+        msg: String,
+        use_retry_client: bool,
+        retry_after: Option<Duration>,
+    },
     Fatal(AppError),
 }
 
 impl SegmentedDownloader {
     pub fn new(config: DownloadConfig) -> Result<Self, AppError> {
-        let pool_max_idle = config.connections.max(8).saturating_mul(2);
-        let client = build_tuned_http_client(
-            config.connect_timeout,
-            config.read_timeout,
-            pool_max_idle,
-            false,
-        )?;
-
-        Ok(Self {
-            client,
-            http1_fallback: Arc::new(OnceLock::new()),
-            config,
-        })
+        let transport = TransportPool::new(TransportConfig {
+            connect_timeout: config.connect_timeout,
+            read_timeout: config.read_timeout,
+            bulk_pool_max_idle: config.connections.max(16).saturating_mul(2),
+        })?;
+        Ok(Self { transport, config })
     }
 
-    fn http1_client(&self) -> &reqwest::Client {
-        self.http1_fallback.get_or_init(|| {
-            let pool_max_idle = self.config.connections.max(8).saturating_mul(2);
-            build_tuned_http_client(
-                self.config.connect_timeout,
-                self.config.read_timeout,
-                pool_max_idle,
-                true,
-            )
-            .unwrap_or_else(|_| self.client.clone())
-        })
+    pub fn with_transport(config: DownloadConfig, transport: TransportPool) -> Self {
+        Self { transport, config }
+    }
+
+    pub fn transport(&self) -> &TransportPool {
+        &self.transport
     }
 
     pub async fn download(
@@ -235,7 +230,12 @@ impl SegmentedDownloader {
         let mut total_bytes: Option<u64> = None;
         let mut accept_ranges = false;
 
-        let head_fut = self.client.head(url).headers(headers.clone()).send();
+        let head_fut = self
+            .transport
+            .bulk_client()
+            .head(url)
+            .headers(headers.clone())
+            .send();
         let head_res = tokio::select! {
             _ = cancel.cancelled() => return Err(AppError::Canceled("download canceled".into())),
             res = tokio::time::timeout(self.config.read_timeout, head_fut) => res,
@@ -259,7 +259,12 @@ impl SegmentedDownloader {
         let mut range_headers = headers.clone();
         range_headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
 
-        let get_fut = self.client.get(url).headers(range_headers).send();
+        let get_fut = self
+            .transport
+            .bulk_client()
+            .get(url)
+            .headers(range_headers)
+            .send();
         let get_res = tokio::select! {
             _ = cancel.cancelled() => return Err(AppError::Canceled("download canceled".into())),
             res = tokio::time::timeout(self.config.read_timeout, get_fut) => res,
@@ -316,21 +321,11 @@ impl SegmentedDownloader {
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut last_time = Instant::now();
-                let mut last_bytes = 0u64;
+                let mut estimator = SpeedEstimator::new();
                 loop {
                     ticker.tick().await;
-                    let now = Instant::now();
                     let cur_bytes = counter.load(Ordering::Relaxed);
-                    let elapsed = now.duration_since(last_time).as_secs_f64();
-                    let delta = cur_bytes.saturating_sub(last_bytes);
-                    let speed_bps = if elapsed > 0.0 {
-                        (delta as f64 / elapsed) as u64
-                    } else {
-                        0
-                    };
-                    last_time = now;
-                    last_bytes = cur_bytes;
+                    let speed_bps = estimator.record(cur_bytes);
                     cb(DownloadProgress {
                         downloaded_bytes: cur_bytes,
                         total_bytes: Some(total_bytes),
@@ -342,31 +337,25 @@ impl SegmentedDownloader {
 
         let mut join_set = JoinSet::new();
         for (start, end) in ranges {
-            let client = self.client.clone();
-            let http1_fallback = Arc::clone(&self.http1_fallback);
+            let transport = self.transport.clone();
             let url = url.to_owned();
             let part_path = part_path.to_path_buf();
             let headers = headers.clone();
             let cancel = cancel.clone();
             let counter = Arc::clone(&downloaded);
             let max_retries = self.config.max_retries;
-            let connect_timeout = self.config.connect_timeout;
             let read_timeout = self.config.read_timeout;
-            let pool_max_idle = self.config.connections.max(8).saturating_mul(2);
 
             join_set.spawn(async move {
                 download_segment(
-                    client,
-                    http1_fallback,
+                    transport,
                     url,
                     part_path,
                     headers,
                     start,
                     end,
                     max_retries,
-                    connect_timeout,
                     read_timeout,
-                    pool_max_idle,
                     cancel,
                     counter,
                 )
@@ -426,7 +415,8 @@ impl SegmentedDownloader {
         on_progress: Option<ProgressCallback>,
     ) -> Result<u64, AppError> {
         let mut last_err = String::new();
-        let mut use_http1_fallback = false;
+        let mut use_retry_client = false;
+        let mut pending_retry_after: Option<Duration> = None;
         let host = safe_url_host(url);
         let interval = self.config.progress_interval.max(Duration::from_millis(10));
 
@@ -435,13 +425,13 @@ impl SegmentedDownloader {
                 return Err(AppError::Canceled("download canceled".into()));
             }
             if attempt > 0 {
-                sleep_backoff(attempt, &cancel).await?;
+                sleep_retry_backoff(attempt, pending_retry_after.take(), &cancel).await?;
             }
 
-            let active_client = if use_http1_fallback {
-                self.http1_client()
+            let active_client = if use_retry_client {
+                self.transport.retry_client()
             } else {
-                &self.client
+                self.transport.bulk_client()
             };
 
             match self
@@ -461,15 +451,17 @@ impl SegmentedDownloader {
                 Err(AttemptError::Fatal(err)) => return Err(err),
                 Err(AttemptError::Retryable {
                     msg,
-                    use_http1_fallback: fallback,
+                    use_retry_client: fallback,
+                    retry_after,
                 }) => {
                     if fallback {
-                        use_http1_fallback = true;
+                        use_retry_client = true;
                     }
+                    pending_retry_after = retry_after;
                     tracing::warn!(
                         host,
                         attempt = attempt + 1,
-                        http1_fallback = use_http1_fallback,
+                        retry_client = use_retry_client,
                         "HTTP single-stream download failed: {msg}; retrying"
                     );
                     last_err = msg;
@@ -510,22 +502,26 @@ impl SegmentedDownloader {
             Ok(Err(err)) => {
                 return Err(AttemptError::Retryable {
                     msg: format!("request error: {err}"),
-                    use_http1_fallback: false,
+                    use_retry_client: true,
+                    retry_after: None,
                 });
             }
             Err(_) => {
                 return Err(AttemptError::Retryable {
                     msg: "request timed out".into(),
-                    use_http1_fallback: true,
+                    use_retry_client: true,
+                    retry_after: None,
                 });
             }
         };
 
         let status = resp.status();
         if is_retryable_status(status) {
+            let retry_after = parse_retry_after(resp.headers());
             return Err(AttemptError::Retryable {
                 msg: format!("HTTP {status}"),
-                use_http1_fallback: false,
+                use_retry_client: false,
+                retry_after,
             });
         }
         if !status.is_success() {
@@ -537,8 +533,8 @@ impl SegmentedDownloader {
         let total_bytes = parse_content_length(resp.headers()).or(expected_total);
         let mut resp = resp;
         let mut downloaded = 0u64;
-        let mut last_emit = Instant::now();
-        let mut last_bytes = 0u64;
+        let mut estimator = SpeedEstimator::new();
+        let mut last_emit = std::time::Instant::now();
 
         loop {
             let chunk_res = tokio::select! {
@@ -551,13 +547,15 @@ impl SegmentedDownloader {
                 Ok(Err(err)) => {
                     return Err(AttemptError::Retryable {
                         msg: format!("stream read error: {err}"),
-                        use_http1_fallback: true,
+                        use_retry_client: true,
+                        retry_after: None,
                     });
                 }
                 Err(_) => {
                     return Err(AttemptError::Retryable {
                         msg: "stream read timed out".into(),
-                        use_http1_fallback: true,
+                        use_retry_client: true,
+                        retry_after: None,
                     });
                 }
             };
@@ -576,15 +574,8 @@ impl SegmentedDownloader {
             if let Some(cb) = on_progress
                 && last_emit.elapsed() >= interval
             {
-                let elapsed = last_emit.elapsed().as_secs_f64();
-                let delta = downloaded.saturating_sub(last_bytes);
-                let speed_bps = if elapsed > 0.0 {
-                    (delta as f64 / elapsed) as u64
-                } else {
-                    0
-                };
-                last_emit = Instant::now();
-                last_bytes = downloaded;
+                last_emit = std::time::Instant::now();
+                let speed_bps = estimator.record(downloaded);
                 cb(DownloadProgress {
                     downloaded_bytes: downloaded,
                     total_bytes,
@@ -605,7 +596,8 @@ impl SegmentedDownloader {
         {
             return Err(AttemptError::Retryable {
                 msg: format!("incomplete body: expected {expected} bytes, got {downloaded}"),
-                use_http1_fallback: true,
+                use_retry_client: true,
+                retry_after: None,
             });
         }
 
@@ -615,17 +607,14 @@ impl SegmentedDownloader {
 
 #[allow(clippy::too_many_arguments)]
 async fn download_segment(
-    client: reqwest::Client,
-    http1_fallback: Arc<OnceLock<reqwest::Client>>,
+    transport: TransportPool,
     url: String,
     part_path: PathBuf,
     headers: HeaderMap,
     start: u64,
     end: u64,
     max_retries: usize,
-    connect_timeout: Duration,
     read_timeout: Duration,
-    pool_max_idle: usize,
     cancel: CancelToken,
     counter: Arc<AtomicU64>,
 ) -> Result<(), AppError> {
@@ -644,7 +633,8 @@ async fn download_segment(
 
     let mut written_in_seg = 0u64;
     let mut last_err = String::new();
-    let mut use_http1_fallback = false;
+    let mut use_retry_client = false;
+    let mut pending_retry_after: Option<Duration> = None;
     let host = safe_url_host(&url);
 
     for attempt in 0..=max_retries {
@@ -652,7 +642,7 @@ async fn download_segment(
             return Err(AppError::Canceled("download canceled".into()));
         }
         if attempt > 0 {
-            sleep_backoff(attempt, &cancel).await?;
+            sleep_retry_backoff(attempt, pending_retry_after.take(), &cancel).await?;
         }
 
         let range_start = start + written_in_seg;
@@ -666,13 +656,10 @@ async fn download_segment(
         let mut req_headers = headers.clone();
         req_headers.insert(RANGE, range_header);
 
-        let active_client = if use_http1_fallback {
-            http1_fallback.get_or_init(|| {
-                build_tuned_http_client(connect_timeout, read_timeout, pool_max_idle, true)
-                    .unwrap_or_else(|_| client.clone())
-            })
+        let active_client = if use_retry_client {
+            transport.retry_client()
         } else {
-            &client
+            transport.bulk_client()
         };
 
         let send_fut = active_client.get(&url).headers(req_headers).send();
@@ -683,23 +670,24 @@ async fn download_segment(
             Ok(Ok(resp)) => resp,
             Ok(Err(err)) => {
                 last_err = format!("segment request error: {err}");
+                use_retry_client = true;
                 tracing::warn!(
                     host,
                     attempt = attempt + 1,
                     range = %range_value,
-                    http1_fallback = use_http1_fallback,
+                    retry_client = use_retry_client,
                     "HTTP segment request error: {err}"
                 );
                 continue;
             }
             Err(_) => {
                 last_err = "segment request timed out".into();
-                use_http1_fallback = true;
+                use_retry_client = true;
                 tracing::warn!(
                     host,
                     attempt = attempt + 1,
                     range = %range_value,
-                    "HTTP segment request timed out; switching retries to HTTP/1.1"
+                    "HTTP segment request timed out; switching retries to retry HTTP/1.1 pool"
                 );
                 continue;
             }
@@ -708,6 +696,7 @@ async fn download_segment(
         let status = resp.status();
         let version = resp.version();
         if is_retryable_status(status) {
+            pending_retry_after = parse_retry_after(resp.headers());
             last_err = format!("segment HTTP {status}");
             tracing::warn!(
                 host,
@@ -778,9 +767,7 @@ async fn download_segment(
             return Ok(());
         }
 
-        // Escape stalled/flaky HTTP/2 connections via dedicated HTTP/1.1 client
-        // (RFC 9113 forbids sending Connection: close on HTTP/2).
-        use_http1_fallback = true;
+        use_retry_client = true;
         if !should_retry {
             last_err =
                 format!("segment truncated: expected {expected_len} bytes, got {written_in_seg}");
@@ -791,7 +778,7 @@ async fn download_segment(
             ?version,
             received_bytes = written_in_seg,
             expected_bytes = expected_len,
-            "{last_err}; resuming with HTTP/1.1 fallback"
+            "{last_err}; resuming with retry HTTP/1.1 pool"
         );
     }
 
@@ -910,14 +897,4 @@ fn is_retryable_status(status: StatusCode) -> bool {
     status == StatusCode::REQUEST_TIMEOUT
         || status == StatusCode::TOO_MANY_REQUESTS
         || status.is_server_error()
-}
-
-async fn sleep_backoff(attempt: usize, cancel: &CancelToken) -> Result<(), AppError> {
-    let shift = attempt.saturating_sub(1).min(10) as u32;
-    let millis = 250u64.saturating_mul(1u64 << shift);
-    let delay = Duration::from_millis(millis);
-    tokio::select! {
-        _ = cancel.cancelled() => Err(AppError::Canceled("download canceled".into())),
-        _ = tokio::time::sleep(delay) => Ok(()),
-    }
 }

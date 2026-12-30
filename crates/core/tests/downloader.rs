@@ -18,13 +18,14 @@ use uuid::Uuid;
 use smf_core::core::cancel::cancel_pair;
 use smf_core::core::error::AppError;
 use smf_core::downloaders::hls::{
-    ManifestFormat, build_hls_client, build_hls_http1_client, build_manifest_ffmpeg_args,
-    build_pipe_ffmpeg_args, download_manifest_with_client, strip_disguised_ts_prefix,
+    ManifestFormat, build_manifest_ffmpeg_args, build_pipe_ffmpeg_args,
+    download_manifest_with_transport, strip_disguised_ts_prefix,
 };
 use smf_core::downloaders::remux::build_ffmpeg_args;
 use smf_core::downloaders::{
     DEFAULT_USER_AGENT, DownloadConfig, DownloadProgress, DownloadRequest, ManifestDownloadRequest,
-    RemuxRequest, SegmentedDownloader, download_manifest, remux_lossless,
+    RemuxRequest, SegmentedDownloader, SpeedEstimator, TransportConfig, TransportPool,
+    parse_retry_after, remux_lossless,
 };
 
 struct TempDirGuard {
@@ -813,10 +814,10 @@ fi\n";
         remux_flag.store(true, Ordering::SeqCst);
     });
 
-    let client = build_hls_client().expect("hls client");
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport pool");
     let (_handle, token) = cancel_pair();
-    let res = download_manifest_with_client(
-        &client,
+    let res = download_manifest_with_transport(
+        &transport,
         mock_ffmpeg.to_str().expect("utf8 path"),
         ManifestDownloadRequest {
             url: format!("{base_url}/manifest-s1/01003.vl"),
@@ -931,11 +932,11 @@ cat \"${inputs[0]}\" \"${inputs[1]}\" > \"$out\"\n";
 
     let remux_fired = Arc::new(AtomicBool::new(false));
     let remux_flag = Arc::clone(&remux_fired);
-    let client = build_hls_client().expect("hls client");
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport pool");
     let (_handle, token) = cancel_pair();
 
-    download_manifest_with_client(
-        &client,
+    download_manifest_with_transport(
+        &transport,
         mock_ffmpeg.to_str().expect("utf8"),
         ManifestDownloadRequest {
             url: format!("{base_url}/master.m3u8"),
@@ -1025,7 +1026,10 @@ async fn real_ffmpeg_pipes_hls_mpegts_segments_into_valid_mp4() {
     let output = dir.path().join("final.mp4");
     let (_handle, token) = cancel_pair();
 
-    download_manifest(
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport pool");
+
+    download_manifest_with_transport(
+        &transport,
         "ffmpeg",
         ManifestDownloadRequest {
             url: format!("{base_url}/index.m3u8"),
@@ -1033,6 +1037,7 @@ async fn real_ffmpeg_pipes_hls_mpegts_segments_into_valid_mp4() {
             headers: HashMap::new(),
         },
         token,
+        None,
         None,
     )
     .await
@@ -1116,8 +1121,7 @@ async fn hls_streams_live_progress_before_first_segment_completes() {
     let dir = TempDirGuard::new("hls-live-progress");
     let output = dir.path().join("out.mp4");
     let (_handle, token) = cancel_pair();
-    let client = build_hls_client().expect("hls client");
-    let _http1 = build_hls_http1_client().expect("hls http1 client");
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport pool");
 
     let saw_partial = Arc::new(AtomicBool::new(false));
     let saw_partial_cb = Arc::clone(&saw_partial);
@@ -1130,8 +1134,8 @@ async fn hls_streams_live_progress_before_first_segment_completes() {
 
     // Non-TS payload is fine: we only verify live progress arrives during seg0 download
     // before ffmpeg remux even runs (missing binary fails cleanly after seg0 completes).
-    let err = download_manifest_with_client(
-        &client,
+    let err = download_manifest_with_transport(
+        &transport,
         "definitely-not-a-real-ffmpeg-binary-xyz",
         ManifestDownloadRequest {
             url: format!("{base_url}/index.m3u8"),
@@ -1207,10 +1211,10 @@ async fn hls_retries_truncated_segment_and_succeeds() {
     let dir = TempDirGuard::new("hls-truncated-retry");
     let output = dir.path().join("out.mp4");
     let (_handle, token) = cancel_pair();
-    let client = build_hls_client().expect("hls client");
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport pool");
 
-    let err = download_manifest_with_client(
-        &client,
+    let err = download_manifest_with_transport(
+        &transport,
         "definitely-not-a-real-ffmpeg-binary-xyz",
         ManifestDownloadRequest {
             url: format!("{base_url}/index.m3u8"),
@@ -1238,7 +1242,10 @@ async fn download_manifest_missing_binary_returns_external_tool() {
     let temp = dir.path().join("stream.remuxing.mp4");
     let (_handle, token) = cancel_pair();
 
-    let err = download_manifest(
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport pool");
+
+    let err = download_manifest_with_transport(
+        &transport,
         "definitely-not-a-real-ffmpeg-binary-xyz",
         ManifestDownloadRequest {
             url: "https://cdn.example.com/master.m3u8".to_owned(),
@@ -1247,9 +1254,94 @@ async fn download_manifest_missing_binary_returns_external_tool() {
         },
         token,
         None,
+        None,
     )
     .await
     .expect_err("missing ffmpeg binary must fail");
     assert!(matches!(err, AppError::ExternalTool(_)));
     assert!(!temp.exists());
+}
+
+#[test]
+fn transport_pool_sharding_h2_demotion_and_impersonate_hints() {
+    let pool = TransportPool::new(TransportConfig::default()).expect("pool");
+    assert_eq!(pool.shard_count(), 4);
+    assert!(!pool.is_h2_demoted("cdn.example.com"));
+
+    // First failure does not demote yet.
+    pool.record_h2_failure("cdn.example.com");
+    assert!(!pool.is_h2_demoted("cdn.example.com"));
+
+    // Second consecutive failure demotes host to multi-TCP HTTP/1.1.
+    pool.record_h2_failure("CDN.EXAMPLE.COM");
+    assert!(pool.is_h2_demoted("cdn.example.com"));
+
+    // Success resets failure counter.
+    pool.record_h2_success("cdn.example.com");
+    assert!(!pool.is_h2_demoted("cdn.example.com"));
+
+    // Host impersonate hint persists per normalized host.
+    assert!(!pool.host_needs_impersonate("www.tiktok.com"));
+    pool.mark_host_needs_impersonate("WWW.TIKTOK.COM");
+    assert!(pool.host_needs_impersonate("www.tiktok.com"));
+}
+
+#[test]
+fn parse_retry_after_handles_seconds_http_date_negative_and_cap() {
+    use smf_core::downloaders::transport::parse_retry_after_at;
+    use std::time::SystemTime;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::RETRY_AFTER, "7".parse().unwrap());
+    assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(7)));
+
+    // Capped at 30s
+    headers.insert(header::RETRY_AFTER, "120".parse().unwrap());
+    assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(30)));
+
+    // Negative rejected
+    headers.insert(header::RETRY_AFTER, "-5".parse().unwrap());
+    assert_eq!(parse_retry_after(&headers), None);
+
+    // HTTP-date relative to fixed now
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let future = now + Duration::from_secs(12);
+    headers.insert(
+        header::RETRY_AFTER,
+        httpdate::fmt_http_date(future).parse().unwrap(),
+    );
+    assert_eq!(
+        parse_retry_after_at(&headers, now),
+        Some(Duration::from_secs(12))
+    );
+
+    // Past HTTP-date clamps to 0
+    let past = now - Duration::from_secs(10);
+    headers.insert(
+        header::RETRY_AFTER,
+        httpdate::fmt_http_date(past).parse().unwrap(),
+    );
+    assert_eq!(parse_retry_after_at(&headers, now), Some(Duration::ZERO));
+}
+
+#[test]
+fn speed_estimator_smooths_samples_and_computes_eta() {
+    use std::time::Instant;
+
+    let mut est = SpeedEstimator::new();
+    let t0 = Instant::now();
+    assert_eq!(est.record_at(t0, 0), 0);
+    assert_eq!(est.eta_secs(1000), None);
+
+    // 1 MiB in 1s -> 1 MiB/s
+    let s1 = est.record_at(t0 + Duration::from_secs(1), 1024 * 1024);
+    assert!((s1 as i64 - 1024 * 1024).abs() < 2048);
+
+    // Sudden burst should be smoothed by EWMA instead of jumping wildly.
+    let s2 = est.record_at(t0 + Duration::from_millis(1200), 2 * 1024 * 1024);
+    assert!(s2 > s1);
+    assert!(s2 < 5 * 1024 * 1024);
+
+    let eta = est.eta_secs(s2).expect("eta");
+    assert!((eta - 1.0).abs() < 0.05);
 }

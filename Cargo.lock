@@ -2988,6 +2988,7 @@ dependencies = [
  "crc32fast",
  "futures-core",
  "http-body-util",
+ "httpdate",
  "mime_guess",
  "reqwest",
  "rusqlite",
