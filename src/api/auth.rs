@@ -107,6 +107,10 @@ fn extract_token(req: &Request) -> Option<String> {
         return None;
     }
 
+    if req.uri().path() != "/api/ws" {
+        return None;
+    }
+
     let query = req.uri().query()?;
     for pair in query.split('&') {
         if let Some(value) = pair.strip_prefix("token=") {

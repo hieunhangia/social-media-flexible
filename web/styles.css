@@ -222,7 +222,8 @@ a:focus-visible {
   background: var(--info-bg);
 }
 
-.badge.status-remuxing {
+.badge.status-remuxing,
+.badge.status-uploading {
   color: var(--purple);
   border-color: rgba(167, 139, 250, 0.45);
   background: var(--purple-bg);
@@ -589,7 +590,8 @@ a.job-url {
   background: #64748b;
 }
 
-.progress-fill.status-remuxing {
+.progress-fill.status-remuxing,
+.progress-fill.status-uploading {
   background: var(--purple);
 }
 
@@ -672,6 +674,22 @@ a.job-url {
   font-size: 0.74rem;
   color: var(--muted);
   overflow-wrap: anywhere;
+}
+
+.job-output-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.job-expired {
+  font-size: 0.82rem;
+  color: var(--muted);
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px dashed var(--border-strong);
+  border-radius: 6px;
+  padding: 8px 10px;
 }
 
 .job-actions {
@@ -759,7 +777,23 @@ a.job-url {
     flex: 1 1 100%;
   }
 
-  .job-actions {
+  .job-output-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.job-expired {
+  font-size: 0.82rem;
+  color: var(--muted);
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px dashed var(--border-strong);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+.job-actions {
     justify-content: flex-start;
   }
 

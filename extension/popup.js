@@ -6,7 +6,7 @@ import {
   statusLabel,
 } from "./shared.js";
 
-const ACTIVE_STATUSES = new Set(["queued", "extracting", "downloading", "remuxing"]);
+const ACTIVE_STATUSES = new Set(["queued", "extracting", "downloading", "remuxing", "uploading"]);
 const POLL_INTERVAL_MS = 2000;
 
 const els = {

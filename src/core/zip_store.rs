@@ -1,13 +1,16 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::body::Body;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
+use tokio_util::io::StreamReader;
 
 use crate::core::error::AppError;
+use crate::core::models::StoredFile;
+use crate::storage::ObjectStorage;
 
 const CHUNK_SIZE: usize = 64 * 1024;
 const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
@@ -38,8 +41,8 @@ const CRC32_TABLE: [u32; 256] = {
 };
 
 #[derive(Debug, Clone)]
-pub struct ZipEntrySpec {
-    pub disk_path: PathBuf,
+pub struct ObjectZipEntrySpec {
+    pub object_key: String,
     pub archive_name: String,
     pub size: u32,
     pub crc32: u32,
@@ -54,45 +57,49 @@ pub fn crc32_ieee(bytes: &[u8], initial: u32) -> u32 {
     !crc
 }
 
-pub async fn prepare_zip_entries(
-    download_dir: &Path,
-    output_paths: &[String],
-) -> Result<(Vec<ZipEntrySpec>, u64), AppError> {
-    let canon_root = tokio::fs::canonicalize(download_dir)
+pub async fn compute_file_size_and_crc32(path: &Path) -> Result<(u64, u32), AppError> {
+    let mut file = tokio::fs::File::open(path)
         .await
-        .map_err(|_| AppError::NotFound("no downloadable files available".to_owned()))?;
+        .map_err(|e| AppError::Internal(format!("failed to open file for checksum: {e}")))?;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut size: u64 = 0;
+    let mut crc: u32 = 0;
 
+    loop {
+        let n = file
+            .read(&mut buf)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to read file for checksum: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        size = size.saturating_add(n as u64);
+        crc = crc32_ieee(&buf[..n], crc);
+    }
+
+    Ok((size, crc))
+}
+
+pub fn prepare_zip_entries_from_stored_files(
+    files: &[StoredFile],
+) -> Result<(Vec<ObjectZipEntrySpec>, u64), AppError> {
     let mut used_names = HashSet::new();
     let mut entries = Vec::new();
     let mut local_section_len: u64 = 0;
     let mut central_dir_len: u64 = 0;
     let mut total_file_bytes: u64 = 0;
 
-    for raw_path in output_paths {
-        let Ok(canon_file) = tokio::fs::canonicalize(Path::new(raw_path)).await else {
-            continue;
-        };
-        if !canon_file.starts_with(&canon_root) {
+    for file in files {
+        if file.object_key.trim().is_empty() {
             continue;
         }
-        let Ok(meta) = tokio::fs::metadata(&canon_file).await else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        if meta.len() > u64::from(u32::MAX) {
+        if file.size_bytes > u64::from(u32::MAX) {
             return Err(AppError::BadRequest(
                 "archive exceeds 4 GiB ZIP limit".to_owned(),
             ));
         }
 
-        let base_name = canon_file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or("file");
-        let archive_name = dedupe_archive_name(base_name, &mut used_names);
+        let archive_name = dedupe_archive_name(&file.filename, &mut used_names);
         let name_len = archive_name.len();
         if name_len > usize::from(u16::MAX) {
             return Err(AppError::BadRequest(
@@ -100,16 +107,9 @@ pub async fn prepare_zip_entries(
             ));
         }
 
-        let (size_u64, crc32) = compute_file_size_and_crc32(&canon_file).await?;
-        if size_u64 > u64::from(u32::MAX) {
-            return Err(AppError::BadRequest(
-                "archive exceeds 4 GiB ZIP limit".to_owned(),
-            ));
-        }
-        let size = u32::try_from(size_u64)
+        let size = u32::try_from(file.size_bytes)
             .map_err(|_| AppError::BadRequest("archive exceeds 4 GiB ZIP limit".to_owned()))?;
-
-        total_file_bytes = total_file_bytes.saturating_add(size_u64);
+        total_file_bytes = total_file_bytes.saturating_add(file.size_bytes);
         if total_file_bytes > u64::from(u32::MAX) {
             return Err(AppError::BadRequest(
                 "archive exceeds 4 GiB ZIP limit".to_owned(),
@@ -120,16 +120,16 @@ pub async fn prepare_zip_entries(
         local_section_len = local_section_len
             .saturating_add(30)
             .saturating_add(name_len_u64)
-            .saturating_add(size_u64);
+            .saturating_add(file.size_bytes);
         central_dir_len = central_dir_len
             .saturating_add(46)
             .saturating_add(name_len_u64);
 
-        entries.push(ZipEntrySpec {
-            disk_path: canon_file,
+        entries.push(ObjectZipEntrySpec {
+            object_key: file.object_key.clone(),
             archive_name,
             size,
-            crc32,
+            crc32: file.crc32,
         });
     }
 
@@ -161,11 +161,14 @@ pub async fn prepare_zip_entries(
     Ok((entries, content_length))
 }
 
-pub fn stream_zip_archive(entries: Vec<ZipEntrySpec>) -> Body {
+pub fn stream_zip_archive_from_storage(
+    storage: Arc<dyn ObjectStorage>,
+    entries: Vec<ObjectZipEntrySpec>,
+) -> Body {
     let (mut writer, reader) = tokio::io::duplex(CHUNK_SIZE);
 
     tokio::spawn(async move {
-        let mut central_records: Vec<(ZipEntrySpec, u32)> = Vec::with_capacity(entries.len());
+        let mut central_records: Vec<(ObjectZipEntrySpec, u32)> = Vec::with_capacity(entries.len());
         let mut offset: u64 = 0;
 
         for entry in entries {
@@ -175,6 +178,17 @@ pub fn stream_zip_archive(entries: Vec<ZipEntrySpec>) -> Body {
             let name_bytes = entry.archive_name.as_bytes();
             let Ok(name_len) = u16::try_from(name_bytes.len()) else {
                 return;
+            };
+
+            let fetched = match storage.get_object(&entry.object_key, None).await {
+                Ok(obj) => obj,
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed to fetch object '{}' while streaming ZIP: {err}",
+                        entry.object_key
+                    );
+                    return;
+                }
             };
 
             let mut header = Vec::with_capacity(30 + name_bytes.len());
@@ -196,18 +210,16 @@ pub fn stream_zip_archive(entries: Vec<ZipEntrySpec>) -> Body {
             }
             offset = offset.saturating_add(header.len() as u64);
 
-            let Ok(mut file) = tokio::fs::File::open(&entry.disk_path).await else {
-                return;
-            };
+            let mut stream_reader = StreamReader::new(fetched.stream);
             let mut buf = vec![0u8; CHUNK_SIZE];
             let mut remaining = u64::from(entry.size);
             while remaining > 0 {
                 let to_read = remaining.min(CHUNK_SIZE as u64) as usize;
-                let Ok(n) = file.read(&mut buf[..to_read]).await else {
+                let Ok(n) = stream_reader.read(&mut buf[..to_read]).await else {
                     return;
                 };
                 if n == 0 {
-                    // File shrank after prepare; abort without corrupting ZIP framing.
+                    // Object shrank unexpectedly; abort without corrupting ZIP framing.
                     return;
                 }
                 if writer.write_all(&buf[..n]).await.is_err() {
@@ -233,21 +245,21 @@ pub fn stream_zip_archive(entries: Vec<ZipEntrySpec>) -> Body {
 
             let mut cd = Vec::with_capacity(46 + name_bytes.len());
             cd.extend_from_slice(&CENTRAL_DIR_HEADER_SIG.to_le_bytes());
-            cd.extend_from_slice(&ZIP_VERSION_20.to_le_bytes()); // version made by
-            cd.extend_from_slice(&ZIP_VERSION_20.to_le_bytes()); // version needed
+            cd.extend_from_slice(&ZIP_VERSION_20.to_le_bytes());
+            cd.extend_from_slice(&ZIP_VERSION_20.to_le_bytes());
             cd.extend_from_slice(&UTF8_FLAG.to_le_bytes());
             cd.extend_from_slice(&COMPRESSION_STORE.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
-            cd.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&entry.crc32.to_le_bytes());
             cd.extend_from_slice(&entry.size.to_le_bytes());
             cd.extend_from_slice(&entry.size.to_le_bytes());
             cd.extend_from_slice(&name_len.to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
-            cd.extend_from_slice(&0u16.to_le_bytes()); // disk number start
-            cd.extend_from_slice(&0u16.to_le_bytes()); // internal file attrs
-            cd.extend_from_slice(&0u32.to_le_bytes()); // external file attrs
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
             cd.extend_from_slice(&local_offset.to_le_bytes());
             cd.extend_from_slice(name_bytes);
 
@@ -281,34 +293,6 @@ pub fn stream_zip_archive(entries: Vec<ZipEntrySpec>) -> Body {
     });
 
     Body::from_stream(ReaderStream::new(reader))
-}
-
-async fn compute_file_size_and_crc32(path: &Path) -> Result<(u64, u32), AppError> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to open file for zip: {e}")))?;
-    let mut buf = vec![0u8; CHUNK_SIZE];
-    let mut size: u64 = 0;
-    let mut crc: u32 = 0;
-
-    loop {
-        let n = file
-            .read(&mut buf)
-            .await
-            .map_err(|e| AppError::Internal(format!("failed to read file for zip: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        size = size.saturating_add(n as u64);
-        if size > u64::from(u32::MAX) {
-            return Err(AppError::BadRequest(
-                "archive exceeds 4 GiB ZIP limit".to_owned(),
-            ));
-        }
-        crc = crc32_ieee(&buf[..n], crc);
-    }
-
-    Ok((size, crc))
 }
 
 fn dedupe_archive_name(raw_name: &str, used: &mut HashSet<String>) -> String {

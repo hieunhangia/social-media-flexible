@@ -9,6 +9,7 @@ import {
   cookieDomainsForUrl,
   detectPlatform,
   normalizeServerUrl,
+  resolveDownloadUrl,
   sanitizeDownloadFilename,
   statusLabel,
   toBackendCookieItems,
@@ -154,45 +155,83 @@ test("sanitizeDownloadFilename strips traversal, forbidden chars, leading dots, 
   assert.equal(sanitizeDownloadFilename("a".repeat(200)).length, 120);
 });
 
-test("buildServerDownloadTarget builds single-file and multi-file archive targets safely", () => {
-  const single = buildServerDownloadTarget("https://dl.example.com/", "tok+1/2=", {
+test("buildServerDownloadTarget builds link API targets without leaking tokens", () => {
+  const futureExp = Date.now() + 3600_000;
+  const single = buildServerDownloadTarget("https://dl.example.com/", {
     id: "job/1",
     title: "My Video",
-    output_paths: ["../../evil/video.mp4"],
+    expires_at_ms: futureExp,
+    output_files: [{ filename: "../../evil/video.mp4" }],
   });
   assert.deepEqual(single, {
-    url: "https://dl.example.com/api/jobs/job%2F1/files/0?token=tok%2B1%2F2%3D",
+    linkPath: "/api/jobs/job%2F1/files/0/link",
     filename: "video.mp4",
   });
 
-  const album = buildServerDownloadTarget("https://dl.example.com", "secret", {
+  const album = buildServerDownloadTarget("https://dl.example.com", {
     id: "abc-123",
     title: "Summer Trip: 2026?",
-    output_paths: ["/data/1.jpg", "/data/2.jpg"],
+    expires_at_ms: futureExp,
+    output_files: [{ filename: "1.jpg" }, { filename: "2.jpg" }],
   });
   assert.deepEqual(album, {
-    url: "https://dl.example.com/api/jobs/abc-123/archive?token=secret",
+    linkPath: "/api/jobs/abc-123/archive/link",
     filename: "Summer_Trip_2026.zip",
   });
 
-  const albumAlreadyZip = buildServerDownloadTarget("https://dl.example.com", "secret", {
+  const albumAlreadyZip = buildServerDownloadTarget("https://dl.example.com", {
     id: "abc-124",
     title: "bundle.ZIP",
-    output_paths: ["1.jpg", "2.jpg"],
+    expires_at_ms: futureExp,
+    output_files: [{ filename: "1.jpg" }, { filename: "2.jpg" }],
   });
   assert.equal(albumAlreadyZip?.filename, "bundle.ZIP");
 
-  const albumNoTitle = buildServerDownloadTarget("https://dl.example.com", "secret", {
+  const albumNoTitle = buildServerDownloadTarget("https://dl.example.com", {
     id: "abc-125",
-    output_paths: ["1.jpg", "2.jpg"],
+    expires_at_ms: futureExp,
+    output_files: [{ filename: "1.jpg" }, { filename: "2.jpg" }],
   });
   assert.equal(albumNoTitle?.filename, "album.zip");
 
-  assert.equal(buildServerDownloadTarget("http://127.0.0.1:8787", "tok", { id: "1", output_paths: ["a.mp4"] }), null);
-  assert.equal(buildServerDownloadTarget("https://dl.example.com", "", { id: "1", output_paths: ["a.mp4"] }), null);
-  assert.equal(buildServerDownloadTarget("https://dl.example.com", "tok", { id: "", output_paths: ["a.mp4"] }), null);
-  assert.equal(buildServerDownloadTarget("https://dl.example.com", "tok", { id: "1", output_paths: [] }), null);
-  assert.equal(buildServerDownloadTarget("https://dl.example.com", "tok", null), null);
+  assert.equal(
+    buildServerDownloadTarget("https://dl.example.com", {
+      id: "expired-1",
+      expires_at_ms: Date.now() - 1000,
+      output_files: [{ filename: "a.mp4" }],
+    }),
+    null,
+  );
+  assert.equal(
+    buildServerDownloadTarget("http://127.0.0.1:8787", {
+      id: "1",
+      output_files: [{ filename: "a.mp4" }],
+    }),
+    null,
+  );
+  assert.equal(
+    buildServerDownloadTarget("https://dl.example.com", {
+      id: "",
+      output_files: [{ filename: "a.mp4" }],
+    }),
+    null,
+  );
+  assert.equal(buildServerDownloadTarget("https://dl.example.com", { id: "1", output_files: [] }), null);
+  assert.equal(buildServerDownloadTarget("https://dl.example.com", null), null);
+});
+
+test("resolveDownloadUrl handles relative signed paths and absolute HTTPS presigned URLs", () => {
+  assert.equal(
+    resolveDownloadUrl("https://dl.example.com", "/dl/file/1/0?exp=999&sig=abc"),
+    "https://dl.example.com/dl/file/1/0?exp=999&sig=abc",
+  );
+  assert.equal(
+    resolveDownloadUrl("https://dl.example.com", "https://s3.example.com/bucket/key?X-Amz-Signature=1"),
+    "https://s3.example.com/bucket/key?X-Amz-Signature=1",
+  );
+  assert.equal(resolveDownloadUrl("https://dl.example.com", "http://s3.example.com/insecure"), null);
+  assert.equal(resolveDownloadUrl("http://127.0.0.1:8787", "/dl/file/1/0"), null);
+  assert.equal(resolveDownloadUrl("https://dl.example.com", ""), null);
 });
 
 test("statusLabel returns Vietnamese labels matching Web UI", () => {
@@ -200,6 +239,7 @@ test("statusLabel returns Vietnamese labels matching Web UI", () => {
   assert.equal(statusLabel("extracting"), "Đang phân tích");
   assert.equal(statusLabel("downloading"), "Đang tải");
   assert.equal(statusLabel("remuxing"), "Đang ghép");
+  assert.equal(statusLabel("uploading"), "Đang tải lên kho");
   assert.equal(statusLabel("completed"), "Hoàn thành");
   assert.equal(statusLabel("failed"), "Lỗi");
   assert.equal(statusLabel("canceled"), "Đã hủy");

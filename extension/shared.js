@@ -10,6 +10,7 @@ const STATUS_LABELS = Object.freeze({
   extracting: "Đang phân tích",
   downloading: "Đang tải",
   remuxing: "Đang ghép",
+  uploading: "Đang tải lên kho",
   completed: "Hoàn thành",
   failed: "Lỗi",
   canceled: "Đã hủy",
@@ -183,37 +184,58 @@ export function sanitizeDownloadFilename(raw, fallback = "media") {
   return name || fallback;
 }
 
-export function buildServerDownloadTarget(serverUrl, apiToken, job) {
-  let normalizedServerUrl;
+export function buildServerDownloadTarget(serverUrl, job) {
   try {
-    normalizedServerUrl = normalizeServerUrl(serverUrl);
+    normalizeServerUrl(serverUrl);
   } catch {
     return null;
   }
-  const token = typeof apiToken === "string" ? apiToken.trim() : "";
   const jobId =
     job && job.id !== undefined && job.id !== null ? String(job.id).trim() : "";
-  const outputPaths = Array.isArray(job?.output_paths) ? job.output_paths : [];
-  if (!token || !jobId || outputPaths.length === 0) {
+  const outputFiles = Array.isArray(job?.output_files) ? job.output_files : [];
+  if (!jobId || outputFiles.length === 0) {
+    return null;
+  }
+  if (Number.isFinite(job?.expires_at_ms) && Date.now() >= job.expires_at_ms) {
     return null;
   }
 
   const encodedId = encodeURIComponent(jobId);
-  const encodedToken = encodeURIComponent(token);
 
-  if (outputPaths.length === 1) {
+  if (outputFiles.length === 1) {
     return {
-      url: `${normalizedServerUrl}/api/jobs/${encodedId}/files/0?token=${encodedToken}`,
-      filename: sanitizeDownloadFilename(outputPaths[0], "media"),
+      linkPath: `/api/jobs/${encodedId}/files/0/link`,
+      filename: sanitizeDownloadFilename(outputFiles[0]?.filename || "media", "media"),
     };
   }
 
   const stem = sanitizeDownloadFilename(job.title || "album", "album");
   const filename = stem.toLowerCase().endsWith(".zip") ? stem : `${stem}.zip`;
   return {
-    url: `${normalizedServerUrl}/api/jobs/${encodedId}/archive?token=${encodedToken}`,
+    linkPath: `/api/jobs/${encodedId}/archive/link`,
     filename,
   };
+}
+
+export function resolveDownloadUrl(serverUrl, rawUrl) {
+  let normalizedServerUrl;
+  try {
+    normalizedServerUrl = normalizeServerUrl(serverUrl);
+  } catch {
+    return null;
+  }
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim(), `${normalizedServerUrl}/`);
+    if (parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 export function statusLabel(status) {

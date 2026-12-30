@@ -10,7 +10,10 @@ export function formatBytes(bytes) {
     value /= 1024;
     unitIdx += 1;
   }
-  const formatted = unitIdx === 0 ? Math.round(value).toString() : value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2);
+  const formatted =
+    unitIdx === 0
+      ? Math.round(value).toString()
+      : value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2);
   return `${formatted} ${units[unitIdx]}`;
 }
 
@@ -37,6 +40,47 @@ export function formatRelativeTime(epochMs) {
   const diffDay = Math.floor(diffHour / 24);
   if (diffDay < 30) return `${diffDay} ngày trước`;
   return new Date(ts).toLocaleDateString("vi-VN");
+}
+
+export function formatDurationSeconds(seconds) {
+  const num = Number(seconds);
+  if (!Number.isFinite(num) || num <= 0) {
+    return "—";
+  }
+  const total = Math.floor(num);
+  if (total < 60) return `${total} giây`;
+  if (total % 3600 === 0) return `${total / 3600} giờ`;
+  if (total < 3600) {
+    const mins = Math.floor(total / 60);
+    return `${mins} phút`;
+  }
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  return mins > 0 ? `${hours} giờ ${mins} phút` : `${hours} giờ`;
+}
+
+export function formatExpiryCountdown(expiresAtMs) {
+  const ts = Number(expiresAtMs);
+  if (!Number.isFinite(ts) || ts <= 0) {
+    return { text: "", expired: false, urgent: false };
+  }
+  const diffMs = ts - Date.now();
+  if (diffMs <= 0) {
+    return { text: "Đã hết hạn", expired: true, urgent: false };
+  }
+  const diffSec = Math.ceil(diffMs / 1000);
+  const urgent = diffSec <= 600;
+  if (diffSec < 60) {
+    return { text: `Hết hạn sau ${diffSec} giây`, expired: false, urgent };
+  }
+  const diffMin = Math.ceil(diffSec / 60);
+  if (diffMin < 60) {
+    return { text: `Hết hạn sau ${diffMin} phút`, expired: false, urgent };
+  }
+  const hours = Math.floor(diffMin / 60);
+  const mins = diffMin % 60;
+  const text = mins > 0 ? `Hết hạn sau ${hours}h ${mins}m` : `Hết hạn sau ${hours} giờ`;
+  return { text, expired: false, urgent };
 }
 
 function matchesDomain(host, domain) {
@@ -101,6 +145,7 @@ const STATUS_LABELS = Object.freeze({
   extracting: "Đang phân tích",
   downloading: "Đang tải",
   remuxing: "Đang ghép",
+  uploading: "Đang tải lên kho",
   completed: "Hoàn thành",
   failed: "Lỗi",
   canceled: "Đã hủy",

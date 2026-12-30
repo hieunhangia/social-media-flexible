@@ -1,11 +1,11 @@
 target/
 dist/
 data/
-downloads/
 bin/
 .git/
 .env
 .env.*
+docker-compose.yml
 git.diff
 *.db
 *.db-wal

@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -12,9 +13,19 @@ use social_media_flexible::config::AppConfig;
 use social_media_flexible::core::error::AppError;
 use social_media_flexible::core::manager::CreateJobInput;
 use social_media_flexible::core::manager::JobEvent;
-use social_media_flexible::core::manager::cleanup_temp_artifacts;
+use social_media_flexible::core::manager::cleanup_temp_dir;
 use social_media_flexible::core::models::DirectMediaItem;
+use social_media_flexible::core::models::JobLane;
+use social_media_flexible::core::models::JobPatch;
 use social_media_flexible::core::models::JobStatus;
+use social_media_flexible::core::models::MediaKind;
+use social_media_flexible::core::models::NewJobRecord;
+use social_media_flexible::core::models::Platform;
+use social_media_flexible::core::models::StoredFile;
+use social_media_flexible::core::models::now_epoch_ms;
+use social_media_flexible::core::retention::calculate_storage_usage;
+use social_media_flexible::core::retention::prune_storage;
+use social_media_flexible::storage::InMemoryObjectStorage;
 use social_media_flexible::storage::SqliteStore;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
@@ -43,53 +54,42 @@ impl Drop for TempDir {
     }
 }
 
-fn make_state(download_dir: PathBuf, ytdlp_path: String) -> AppState {
+fn make_state(temp_dir: PathBuf, ytdlp_path: String) -> (AppState, Arc<InMemoryObjectStorage>) {
+    let storage = Arc::new(InMemoryObjectStorage::new("smf-temp-downloads"));
     let config = AppConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
         api_token: "hardening-test-token".to_string(),
-        download_dir,
+        temp_dir,
         db_path: PathBuf::from(":memory:"),
         ytdlp_path,
         gallery_dl_path: "definitely-missing-gallery-dl".to_string(),
         ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
         deno_path: "definitely-missing-deno".to_string(),
         allowed_origins: Vec::new(),
-        file_ttl_hours: 24,
+        public_base_url: None,
+        file_ttl_seconds: 3600,
+        cleanup_interval_seconds: 60,
         max_storage_mb: 20480,
+        s3_endpoint: "http://memory.local:8333".to_string(),
+        s3_public_endpoint: None,
+        s3_bucket: "smf-temp-downloads".to_string(),
+        s3_region: "us-east-1".to_string(),
+        s3_access_key_id: "test-access-key".to_string(),
+        s3_secret_access_key: "test-secret-key".to_string(),
+        s3_force_path_style: true,
+        s3_key_prefix: "jobs".to_string(),
     };
     let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
-    AppState::new(config, store).expect("app state")
+    let state = AppState::new(config, store, storage.clone()).expect("app state");
+    (state, storage)
 }
 
-fn create_file(path: &Path, content: &[u8]) {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("create parent dir");
-    }
-    std::fs::write(path, content).expect("write file");
-}
-
-fn has_temp_files(root: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return false;
+fn is_dir_empty(root: &Path) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(root) else {
+        return true;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if has_temp_files(&path) {
-                return true;
-            }
-        } else {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".part")
-                || name.contains(".remuxing.")
-                || (name.starts_with('.') && (name.contains("_v.") || name.contains("_a.")))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    entries.next().is_none()
 }
 
 async fn start_slow_server() -> (String, tokio::task::JoinHandle<()>) {
@@ -136,16 +136,15 @@ async fn start_fast_media_server(payload: Vec<u8>) -> (String, tokio::task::Join
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fast");
     let addr = listener.local_addr().expect("fast addr");
 
-    let router =
-        Router::new().route(
-            "/clip.mp4",
-            get(move || {
-                let bytes = payload.clone();
-                async move {
-                    (StatusCode::OK, [(header::CONTENT_TYPE, "video/mp4")], bytes).into_response()
-                }
-            }),
-        );
+    let router = Router::new().route(
+        "/clip.mp4",
+        get(move || {
+            let bytes = payload.clone();
+            async move {
+                (StatusCode::OK, [(header::CONTENT_TYPE, "video/mp4")], bytes).into_response()
+            }
+        }),
+    );
 
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
@@ -155,85 +154,84 @@ async fn start_fast_media_server(payload: Vec<u8>) -> (String, tokio::task::Join
 }
 
 #[test]
-fn app_config_from_lookup_enforces_strong_api_token_and_vps_defaults() {
+fn app_config_from_lookup_enforces_token_s3_and_ttl_defaults() {
+    let base = |key: &str| match key {
+        "API_TOKEN" => Some("super-strong-secret-token-2026".to_owned()),
+        "S3_ENDPOINT" => Some("http://seaweedfs:8333/".to_owned()),
+        "S3_ACCESS_KEY_ID" => Some("my-access-key".to_owned()),
+        "S3_SECRET_ACCESS_KEY" => Some("my-secret-key".to_owned()),
+        _ => None,
+    };
+
     for bad in [None, Some(""), Some("   "), Some("change-me-local-token")] {
-        let err = AppConfig::from_lookup(|key| match key {
-            "API_TOKEN" => bad.map(str::to_owned),
-            _ => None,
+        let err = AppConfig::from_lookup(|key| {
+            if key == "API_TOKEN" {
+                bad.map(str::to_owned)
+            } else {
+                base(key)
+            }
         })
         .expect_err("weak or missing API_TOKEN must be rejected");
         assert!(matches!(err, AppError::BadRequest(_)));
-        assert!(
-            err.to_string()
-                .contains("API_TOKEN env var must be set to a strong secret")
-        );
     }
 
-    let cfg = AppConfig::from_lookup(|key| match key {
-        "API_TOKEN" => Some("super-strong-secret-token-2026".to_owned()),
-        _ => None,
-    })
-    .expect("valid token should succeed");
+    for missing in ["S3_ENDPOINT", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"] {
+        let err = AppConfig::from_lookup(|key| if key == missing { None } else { base(key) })
+            .expect_err("missing S3 env var must be rejected");
+        assert!(matches!(err, AppError::BadRequest(_)));
+    }
 
+    for bad_ttl in ["0", "59", "604801", "not-a-number"] {
+        let err = AppConfig::from_lookup(|key| {
+            if key == "FILE_TTL_SECONDS" {
+                Some(bad_ttl.to_owned())
+            } else {
+                base(key)
+            }
+        })
+        .expect_err("out-of-range FILE_TTL_SECONDS must be rejected");
+        assert!(matches!(err, AppError::BadRequest(_)));
+    }
+
+    let cfg = AppConfig::from_lookup(base).expect("valid config should succeed");
     assert_eq!(cfg.host, "0.0.0.0");
     assert_eq!(cfg.port, 8787);
     assert_eq!(cfg.api_token, "super-strong-secret-token-2026");
-    assert_eq!(cfg.download_dir, PathBuf::from("/data/downloads"));
+    assert_eq!(cfg.temp_dir, PathBuf::from("/tmp/smf-work"));
     assert_eq!(cfg.db_path, PathBuf::from("/data/social_media_flexible.db"));
-    assert_eq!(cfg.ytdlp_path, "/app/bin/yt-dlp");
-    assert_eq!(cfg.gallery_dl_path, "/app/bin/gallery-dl");
-    assert_eq!(cfg.ffmpeg_path, "ffmpeg");
-    assert_eq!(cfg.deno_path, "deno");
-    assert_eq!(cfg.file_ttl_hours, 24);
+    assert_eq!(cfg.s3_endpoint, "http://seaweedfs:8333");
+    assert_eq!(cfg.s3_public_endpoint, None);
+    assert_eq!(cfg.s3_bucket, "smf-temp-downloads");
+    assert_eq!(cfg.s3_region, "us-east-1");
+    assert!(cfg.s3_force_path_style);
+    assert_eq!(cfg.s3_key_prefix, "jobs");
+    assert_eq!(cfg.file_ttl_seconds, 3600);
+    assert_eq!(cfg.cleanup_interval_seconds, 60);
     assert_eq!(cfg.max_storage_mb, 20480);
     assert!(cfg.allowed_origins.is_empty());
 }
 
 #[tokio::test]
-async fn cleanup_temp_artifacts_removes_only_temp_files() {
+async fn cleanup_temp_dir_removes_all_leftover_entries() {
     let root = TempDir::new("smf-cleanup-test");
-    let fb_dir = root.path().join("facebook");
+    let sub = root.path().join("run_1234_5678");
+    std::fs::create_dir_all(&sub).expect("create sub");
+    std::fs::write(sub.join("video.mp4.part"), b"part").expect("write part");
+    std::fs::write(root.path().join("stray.tmp"), b"tmp").expect("write stray");
 
-    let keep_video = root.path().join("video.mp4");
-    let keep_photo = fb_dir.join("photo.jpg");
-    let temp_part = root.path().join("video.mp4.part");
-    let temp_remux = root.path().join("video.remuxing.mp4");
-    let temp_v = fb_dir.join(".abcd1234_0_v.mp4");
-    let temp_a = fb_dir.join(".abcd1234_0_a.m4a");
-
-    create_file(&keep_video, b"video");
-    create_file(&keep_photo, b"photo");
-    create_file(&temp_part, b"part");
-    create_file(&temp_remux, b"remux");
-    create_file(&temp_v, b"v");
-    create_file(&temp_a, b"a");
-
-    let removed = cleanup_temp_artifacts(root.path()).await;
-    assert_eq!(removed, 4);
-
-    assert!(keep_video.is_file());
-    assert!(keep_photo.is_file());
-    assert!(fb_dir.is_dir());
-    assert!(!temp_part.exists());
-    assert!(!temp_remux.exists());
-    assert!(!temp_v.exists());
-    assert!(!temp_a.exists());
+    let removed = cleanup_temp_dir(root.path()).await;
+    assert_eq!(removed, 2);
+    assert!(is_dir_empty(root.path()));
 }
 
 #[tokio::test]
-async fn cleanup_temp_artifacts_missing_dir_returns_zero() {
-    let missing = std::env::temp_dir().join(format!("smf-missing-{}", Uuid::new_v4()));
-    assert_eq!(cleanup_temp_artifacts(&missing).await, 0);
-}
-
-#[tokio::test]
-async fn shutdown_cancels_inflight_download_and_cleans_part_files() {
+async fn shutdown_cancels_inflight_download_and_cleans_temp_dir() {
     let dir = TempDir::new("smf-shutdown-test");
-    let download_dir = dir.path().join("downloads");
-    std::fs::create_dir_all(&download_dir).expect("create download dir");
+    let temp_dir = dir.path().join("work");
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
 
     let (base_url, server_handle) = start_slow_server().await;
-    let state = make_state(download_dir.clone(), "missing-yt-dlp".to_string());
+    let (state, storage) = make_state(temp_dir.clone(), "missing-yt-dlp".to_string());
 
     let job = state
         .manager
@@ -245,7 +243,7 @@ async fn shutdown_cancels_inflight_download_and_cleans_part_files() {
                 audio_url: None,
                 headers: std::collections::HashMap::new(),
                 filename_hint: Some("slow.mp4".to_string()),
-                media_kind: social_media_flexible::core::models::MediaKind::Video,
+                media_kind: MediaKind::Video,
             }]),
             cookies: None,
         })
@@ -254,12 +252,12 @@ async fn shutdown_cancels_inflight_download_and_cleans_part_files() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        if has_temp_files(&download_dir) {
+        if !is_dir_empty(&temp_dir) {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for in-flight .part file"
+            "timed out waiting for active scratch dir"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -268,8 +266,12 @@ async fn shutdown_cancels_inflight_download_and_cleans_part_files() {
     server_handle.abort();
 
     assert!(
-        !has_temp_files(&download_dir),
-        "expected no leftover .part or temp files after shutdown"
+        is_dir_empty(&temp_dir),
+        "expected empty scratch dir after shutdown"
+    );
+    assert!(
+        storage.keys().is_empty(),
+        "expected no uploaded objects after canceled shutdown"
     );
 
     let after = state.manager.get_job(job.id).await.expect("get job");
@@ -282,8 +284,8 @@ async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new("smf-cancel-retry-test");
-    let download_dir = dir.path().join("downloads");
-    std::fs::create_dir_all(&download_dir).expect("create download dir");
+    let temp_dir = dir.path().join("work");
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
 
     let (base_url, server_handle) = start_fast_media_server(b"fake-mp4-bytes".to_vec()).await;
     let marker = dir.path().join("first_run_marker");
@@ -307,7 +309,7 @@ async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
     perms.set_mode(0o755);
     std::fs::set_permissions(&script_path, perms).expect("chmod mock yt-dlp");
 
-    let state = make_state(download_dir, script_path.to_string_lossy().into_owned());
+    let (state, storage) = make_state(temp_dir.clone(), script_path.to_string_lossy().into_owned());
     let mut rx = state.manager.subscribe();
 
     let job = state
@@ -369,63 +371,25 @@ async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
 
     let stored = state.manager.get_job(job.id).await.expect("get final job");
     assert_eq!(stored.status, JobStatus::Completed);
+    assert_eq!(stored.output_files.len(), 1);
+    assert!(storage.contains_key(&stored.output_files[0].object_key));
+    assert!(is_dir_empty(&temp_dir));
 }
 
 #[tokio::test]
-async fn prune_storage_handles_ttl_quota_and_protects_active_and_outside_files() {
-    use social_media_flexible::core::models::JobLane;
-    use social_media_flexible::core::models::JobPatch;
-    use social_media_flexible::core::models::MediaKind;
-    use social_media_flexible::core::models::NewJobRecord;
-    use social_media_flexible::core::models::Platform;
-    use social_media_flexible::core::models::now_epoch_ms;
-    use social_media_flexible::core::retention::calculate_download_dir_bytes;
-    use social_media_flexible::core::retention::prune_storage;
-
+async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience() {
     let dir = TempDir::new("smf-retention-test");
-    let download_dir = dir.path().join("downloads");
-    let fb_dir = download_dir.join("facebook");
-    std::fs::create_dir_all(&fb_dir).expect("create fb dir");
-    let db_path = dir.path().join("retention.db");
+    let temp_dir = dir.path().join("work");
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
 
-    let config = AppConfig {
-        host: "127.0.0.1".to_string(),
-        port: 0,
-        api_token: "retention-test-token".to_string(),
-        download_dir: download_dir.clone(),
-        db_path: db_path.clone(),
-        ytdlp_path: "definitely-missing-yt-dlp".to_string(),
-        gallery_dl_path: "definitely-missing-gallery-dl".to_string(),
-        ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
-        deno_path: "definitely-missing-deno".to_string(),
-        allowed_origins: Vec::new(),
-        file_ttl_hours: 24,
-        max_storage_mb: 1,
-    };
-    let store = SqliteStore::open(&db_path).expect("open sqlite");
-    let state = AppState::new(config, store.clone()).expect("app state");
+    let (state, storage) = make_state(temp_dir, "definitely-missing-yt-dlp".to_string());
+    let store = state.store.clone();
     let mut rx = state.manager.subscribe();
-
-    let outside_file = dir.path().join("keep_outside.txt");
-    create_file(&outside_file, b"OUTSIDE");
-
-    // Temp artifact should be ignored by calculate_download_dir_bytes
-    let temp_part = fb_dir.join("inflight.mp4.part");
-    create_file(&temp_part, &vec![0u8; 256 * 1024]);
-
     let now = now_epoch_ms();
-    let set_updated_at = |job_id: Uuid, ts: i64| {
-        let conn = rusqlite::Connection::open(&db_path).expect("open raw conn");
-        conn.execute(
-            "UPDATE jobs SET updated_at_ms = ?2 WHERE id = ?1",
-            rusqlite::params![job_id.to_string(), ts],
-        )
-        .expect("backdate updated_at_ms");
-    };
 
-    // 1. Expired completed job (48h old) with inside + outside file
-    let expired_file = fb_dir.join("expired.mp4");
-    create_file(&expired_file, &vec![1u8; 100 * 1024]);
+    // 1. Expired completed job (expired 5m ago)
+    let expired_key = "jobs/expired/000_expired.mp4";
+    storage.put_raw(expired_key, vec![1u8; 100 * 1024], "video/mp4", now - 4_000_000);
     let expired_id = Uuid::new_v4();
     store
         .insert_job(NewJobRecord {
@@ -438,25 +402,29 @@ async fn prune_storage_handles_ttl_quota_and_protects_active_and_outside_files()
         })
         .await
         .expect("insert expired");
+    let expired_at = now - 300_000;
     store
         .update_job(
             expired_id,
             JobPatch {
                 status: Some(JobStatus::Completed),
-                output_paths: Some(vec![
-                    expired_file.to_string_lossy().into_owned(),
-                    outside_file.to_string_lossy().into_owned(),
-                ]),
+                output_files: Some(vec![StoredFile {
+                    object_key: expired_key.to_string(),
+                    filename: "expired.mp4".to_string(),
+                    content_type: "video/mp4".to_string(),
+                    size_bytes: 100 * 1024,
+                    crc32: 1,
+                }]),
+                expires_at_ms: Some(Some(expired_at)),
                 ..JobPatch::default()
             },
         )
         .await
         .expect("update expired");
-    set_updated_at(expired_id, now - 48 * 3_600_000);
 
-    // 2. Active (downloading) job with old timestamp -> must NEVER be pruned
-    let active_file = fb_dir.join("active.mp4");
-    create_file(&active_file, &vec![2u8; 50 * 1024]);
+    // 2. Active (uploading) job -> NEVER pruned
+    let active_key = "jobs/active/000_active.mp4";
+    storage.put_raw(active_key, vec![2u8; 50 * 1024], "video/mp4", now - 7_200_000);
     let active_id = Uuid::new_v4();
     store
         .insert_job(NewJobRecord {
@@ -473,18 +441,24 @@ async fn prune_storage_handles_ttl_quota_and_protects_active_and_outside_files()
         .update_job(
             active_id,
             JobPatch {
-                status: Some(JobStatus::Downloading),
-                output_paths: Some(vec![active_file.to_string_lossy().into_owned()]),
+                status: Some(JobStatus::Uploading),
+                output_files: Some(vec![StoredFile {
+                    object_key: active_key.to_string(),
+                    filename: "active.mp4".to_string(),
+                    content_type: "video/mp4".to_string(),
+                    size_bytes: 50 * 1024,
+                    crc32: 2,
+                }]),
+                expires_at_ms: Some(Some(now - 3_600_000)),
                 ..JobPatch::default()
             },
         )
         .await
         .expect("update active");
-    set_updated_at(active_id, now - 72 * 3_600_000);
 
-    // 3. Older fresh job (~700 KiB) and newer fresh job (~700 KiB) -> total ~1.45 MiB > 1 MiB quota
-    let quota_old_file = fb_dir.join("quota_old.mp4");
-    create_file(&quota_old_file, &vec![3u8; 700 * 1024]);
+    // 3. Old unexpired job (700 KiB, expires in 10m) & new unexpired job (700 KiB, expires in 55m)
+    let quota_old_key = "jobs/old/000_old.mp4";
+    storage.put_raw(quota_old_key, vec![3u8; 700 * 1024], "video/mp4", now - 3_000_000);
     let quota_old_id = Uuid::new_v4();
     store
         .insert_job(NewJobRecord {
@@ -502,16 +476,22 @@ async fn prune_storage_handles_ttl_quota_and_protects_active_and_outside_files()
             quota_old_id,
             JobPatch {
                 status: Some(JobStatus::Completed),
-                output_paths: Some(vec![quota_old_file.to_string_lossy().into_owned()]),
+                output_files: Some(vec![StoredFile {
+                    object_key: quota_old_key.to_string(),
+                    filename: "old.mp4".to_string(),
+                    content_type: "video/mp4".to_string(),
+                    size_bytes: 700 * 1024,
+                    crc32: 3,
+                }]),
+                expires_at_ms: Some(Some(now + 600_000)),
                 ..JobPatch::default()
             },
         )
         .await
         .expect("update quota old");
-    set_updated_at(quota_old_id, now - 2 * 3_600_000);
 
-    let quota_new_file = fb_dir.join("quota_new.mp4");
-    create_file(&quota_new_file, &vec![4u8; 700 * 1024]);
+    let quota_new_key = "jobs/new/000_new.mp4";
+    storage.put_raw(quota_new_key, vec![4u8; 700 * 1024], "video/mp4", now - 60_000);
     let quota_new_id = Uuid::new_v4();
     store
         .insert_job(NewJobRecord {
@@ -529,86 +509,82 @@ async fn prune_storage_handles_ttl_quota_and_protects_active_and_outside_files()
             quota_new_id,
             JobPatch {
                 status: Some(JobStatus::Completed),
-                output_paths: Some(vec![quota_new_file.to_string_lossy().into_owned()]),
+                output_files: Some(vec![StoredFile {
+                    object_key: quota_new_key.to_string(),
+                    filename: "new.mp4".to_string(),
+                    content_type: "video/mp4".to_string(),
+                    size_bytes: 700 * 1024,
+                    crc32: 4,
+                }]),
+                expires_at_ms: Some(Some(now + 3_300_000)),
                 ..JobPatch::default()
             },
         )
         .await
         .expect("update quota new");
-    set_updated_at(quota_new_id, now - 60_000);
 
-    // Confirm temp .part is excluded from byte calculation
-    let expected_before = (100 + 50 + 700 + 700) * 1024u64;
+    // 4. Orphan object older than 1h (should be swept) & fresh orphan object (should stay)
+    let orphan_old_key = "jobs/orphan/old.mp4";
+    storage.put_raw(orphan_old_key, vec![5u8; 10 * 1024], "video/mp4", now - 3_700_000);
+    let orphan_fresh_key = "jobs/orphan/fresh.mp4";
+    storage.put_raw(orphan_fresh_key, vec![6u8; 10 * 1024], "video/mp4", now - 10_000);
+
+    // 5. Object outside prefix must be untouched
+    let outside_key = "other/keep.txt";
+    storage.put_raw(outside_key, b"KEEP".to_vec(), "text/plain", now - 99_999_000);
+
+    let (bytes_before, count_before) = calculate_storage_usage(storage.as_ref(), "jobs")
+        .await
+        .expect("usage");
+    assert_eq!(count_before, 6);
+    assert_eq!(bytes_before, (100 + 50 + 700 + 700 + 10 + 10) * 1024);
+
+    // S3 outage resilience: if deletes fail, SQLite output_files must NOT be cleared
+    storage.set_fail_deletes(true);
+    let failed_sweep = prune_storage(&state.manager, storage.as_ref(), "jobs", 3600, 1)
+        .await
+        .expect("sweep should tolerate delete failures");
+    assert_eq!(failed_sweep.jobs_pruned, 0);
     assert_eq!(
-        calculate_download_dir_bytes(&download_dir).await,
-        expected_before
-    );
-
-    // Disabled TTL (0) and disabled quota (0) -> no-op
-    let noop = prune_storage(&state.manager, &download_dir, 0, 0)
-        .await
-        .expect("noop prune");
-    assert_eq!(noop.expired_files_removed, 0);
-    assert_eq!(noop.quota_files_removed, 0);
-    assert_eq!(noop.jobs_pruned, 0);
-    assert_eq!(noop.remaining_bytes, expected_before);
-
-    // Run real retention sweep (24h TTL, 1 MiB quota)
-    let report = prune_storage(&state.manager, &download_dir, 24, 1)
-        .await
-        .expect("prune storage");
-    assert_eq!(report.expired_files_removed, 1);
-    assert_eq!(report.quota_files_removed, 1);
-    assert_eq!(report.jobs_pruned, 2);
-    assert_eq!(report.remaining_bytes, (50 + 700) * 1024u64);
-
-    assert!(!expired_file.exists(), "expired file should be deleted");
-    assert!(!quota_old_file.exists(), "oldest over-quota file deleted");
-    assert!(quota_new_file.is_file(), "newest fresh file preserved");
-    assert!(active_file.is_file(), "active job file preserved");
-    assert!(outside_file.is_file(), "outside file preserved");
-    assert!(temp_part.is_file(), "temp file untouched by retention");
-
-    assert!(
         store
             .get_job(expired_id)
             .await
-            .expect("get expired")
+            .expect("get")
             .expect("present")
-            .output_paths
-            .is_empty()
-    );
-    assert!(
-        store
-            .get_job(quota_old_id)
-            .await
-            .expect("get quota old")
-            .expect("present")
-            .output_paths
-            .is_empty()
-    );
-    assert_eq!(
-        store
-            .get_job(quota_new_id)
-            .await
-            .expect("get quota new")
-            .expect("present")
-            .output_paths
+            .output_files
             .len(),
         1
     );
-    assert_eq!(
-        store
-            .get_job(active_id)
-            .await
-            .expect("get active")
-            .expect("present")
-            .output_paths
-            .len(),
-        1
-    );
+    storage.set_fail_deletes(false);
 
-    // Verify JobUpdated broadcast events emitted for cleared jobs
+    // Real retention sweep (3600s TTL, 1 MiB quota)
+    let report = prune_storage(&state.manager, storage.as_ref(), "jobs", 3600, 1)
+        .await
+        .expect("prune storage");
+    assert_eq!(report.expired_objects_removed, 1);
+    assert_eq!(report.quota_objects_removed, 1);
+    assert_eq!(report.orphan_objects_removed, 1);
+    assert_eq!(report.jobs_pruned, 2);
+    assert_eq!(report.remaining_objects, 3);
+    assert_eq!(report.remaining_bytes, (50 + 700 + 10) * 1024);
+
+    assert!(!storage.contains_key(expired_key));
+    assert!(!storage.contains_key(quota_old_key));
+    assert!(!storage.contains_key(orphan_old_key));
+    assert!(storage.contains_key(quota_new_key));
+    assert!(storage.contains_key(active_key));
+    assert!(storage.contains_key(orphan_fresh_key));
+    assert!(storage.contains_key(outside_key));
+
+    // Expired job cleared output_files while preserving expires_at_ms for UI notice
+    let expired_after = store
+        .get_job(expired_id)
+        .await
+        .expect("get expired")
+        .expect("present");
+    assert!(expired_after.output_files.is_empty());
+    assert_eq!(expired_after.expires_at_ms, Some(expired_at));
+
     let mut updated_ids = Vec::new();
     while let Ok(evt) = rx.try_recv() {
         if let JobEvent::JobUpdated { job } = evt {

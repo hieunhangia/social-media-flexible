@@ -1,32 +1,46 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::Request;
 use axum::http::StatusCode;
 use axum::http::header;
+use http_body_util::BodyExt;
 use social_media_flexible::api::state::AppState;
 use social_media_flexible::config::AppConfig;
+use social_media_flexible::storage::InMemoryObjectStorage;
 use social_media_flexible::storage::SqliteStore;
-use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 fn test_state() -> AppState {
+    let storage = Arc::new(InMemoryObjectStorage::new("smf-temp-downloads"));
     AppState::new(
         AppConfig {
             host: "127.0.0.1".to_string(),
             port: 8787,
             api_token: "test-token".to_string(),
-            download_dir: PathBuf::from("downloads"),
+            temp_dir: PathBuf::from("/tmp/smf-health-work"),
             db_path: PathBuf::from(":memory:"),
             ytdlp_path: "nonexistent-yt-dlp".to_string(),
             gallery_dl_path: "nonexistent-gallery-dl".to_string(),
             ffmpeg_path: "nonexistent-ffmpeg".to_string(),
             deno_path: "nonexistent-deno".to_string(),
             allowed_origins: Vec::new(),
-            file_ttl_hours: 24,
+            public_base_url: None,
+            file_ttl_seconds: 3600,
+            cleanup_interval_seconds: 60,
             max_storage_mb: 20480,
+            s3_endpoint: "http://memory.local:8333".to_string(),
+            s3_public_endpoint: None,
+            s3_bucket: "smf-temp-downloads".to_string(),
+            s3_region: "us-east-1".to_string(),
+            s3_access_key_id: "test-access-key".to_string(),
+            s3_secret_access_key: "test-secret-key".to_string(),
+            s3_force_path_style: true,
+            s3_key_prefix: "jobs".to_string(),
         },
         SqliteStore::open_in_memory().expect("in-memory sqlite"),
+        storage,
     )
     .expect("app state")
 }
@@ -81,6 +95,8 @@ async fn index_serves_embedded_html() {
     assert!(html.contains("id=\"settings-panel\""));
     assert!(html.contains("id=\"gallerydl-status\""));
     assert!(html.contains("id=\"deno-status\""));
+    assert!(html.contains("id=\"storage-status\""));
+    assert!(html.contains("id=\"object-storage-value\""));
     assert!(html.contains("id=\"storage-usage-value\""));
 }
 
@@ -123,7 +139,7 @@ async fn static_assets_serve_with_expected_content_types() {
 }
 
 #[tokio::test]
-async fn api_js_has_no_default_token_and_exports_archive_helper() {
+async fn api_js_has_no_default_token_and_exports_link_helpers() {
     let app = social_media_flexible::build_router(test_state());
     let response = app
         .oneshot(
@@ -144,7 +160,12 @@ async fn api_js_has_no_default_token_and_exports_archive_helper() {
         .to_bytes();
     let js = std::str::from_utf8(&body).expect("utf8");
     assert!(!js.contains("change-me-local-token"));
-    assert!(js.contains("buildJobArchiveUrl"));
+    assert!(js.contains("fetchJobFileLink"));
+    assert!(js.contains("fetchJobArchiveLink"));
+    assert!(!js.contains("buildJobFileUrl"));
+    assert!(!js.contains("buildJobArchiveUrl"));
+    assert!(!js.contains("delete_files"));
+    assert_eq!(js.matches("?token=").count(), 1); // WebSocket URL only
 }
 
 #[tokio::test]

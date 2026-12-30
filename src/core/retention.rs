@@ -1,150 +1,188 @@
-use std::path::Path;
+use std::collections::HashSet;
 
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::core::error::AppError;
 use crate::core::manager::JobManager;
-use crate::core::manager::is_temp_artifact_name;
 use crate::core::models::Job;
 use crate::core::models::now_epoch_ms;
+use crate::storage::ObjectStorage;
+use crate::storage::normalize_object_prefix;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionReport {
-    pub expired_files_removed: usize,
-    pub quota_files_removed: usize,
+    pub expired_objects_removed: usize,
+    pub orphan_objects_removed: usize,
+    pub quota_objects_removed: usize,
+    pub aborted_multipart_uploads: usize,
     pub jobs_pruned: usize,
     pub remaining_bytes: u64,
+    pub remaining_objects: usize,
 }
 
-pub async fn calculate_download_dir_bytes(download_dir: &Path) -> u64 {
-    let Ok(mut entries) = tokio::fs::read_dir(download_dir).await else {
-        return 0;
-    };
-
-    let mut total: u64 = 0;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let Ok(ft) = entry.file_type().await else {
-            continue;
-        };
-        let path = entry.path();
-        if ft.is_file() {
-            if !is_temp_artifact_name(&entry.file_name().to_string_lossy())
-                && let Ok(meta) = entry.metadata().await
-            {
-                total = total.saturating_add(meta.len());
-            }
-        } else if ft.is_dir() {
-            let Ok(mut sub_entries) = tokio::fs::read_dir(&path).await else {
-                continue;
-            };
-            while let Ok(Some(sub_entry)) = sub_entries.next_entry().await {
-                let Ok(sub_ft) = sub_entry.file_type().await else {
-                    continue;
-                };
-                if sub_ft.is_file()
-                    && !is_temp_artifact_name(&sub_entry.file_name().to_string_lossy())
-                    && let Ok(meta) = sub_entry.metadata().await
-                {
-                    total = total.saturating_add(meta.len());
-                }
-            }
-        }
-    }
-
-    total
+pub async fn calculate_storage_usage(
+    storage: &dyn ObjectStorage,
+    key_prefix: &str,
+) -> Result<(u64, usize), AppError> {
+    let prefix = normalize_object_prefix(key_prefix);
+    let objects = storage.list_objects(&prefix).await?;
+    let total_bytes = objects
+        .iter()
+        .fold(0u64, |acc, obj| acc.saturating_add(obj.size_bytes));
+    Ok((total_bytes, objects.len()))
 }
 
 pub async fn prune_storage(
     manager: &JobManager,
-    download_dir: &Path,
-    file_ttl_hours: u64,
+    storage: &dyn ObjectStorage,
+    key_prefix: &str,
+    file_ttl_seconds: u64,
     max_storage_mb: u64,
 ) -> Result<RetentionReport, AppError> {
-    let candidates = manager.list_terminal_jobs_with_outputs().await?;
+    let now = now_epoch_ms();
+    let ttl_ms = i64::try_from(file_ttl_seconds)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000);
+    let prefix = normalize_object_prefix(key_prefix);
+
+    let candidates = manager.list_jobs_with_stored_files().await?;
     let mut remaining_jobs: Vec<Job> = Vec::with_capacity(candidates.len());
 
-    let mut expired_files_removed = 0usize;
-    let mut quota_files_removed = 0usize;
+    let mut expired_objects_removed = 0usize;
+    let mut orphan_objects_removed = 0usize;
+    let mut quota_objects_removed = 0usize;
     let mut jobs_pruned = 0usize;
 
-    // 1. TTL pass
-    if file_ttl_hours > 0 {
-        let ttl_ms = i64::try_from(file_ttl_hours)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(3_600_000);
-        let cutoff = now_epoch_ms().saturating_sub(ttl_ms);
-
-        for job in candidates {
-            if job.updated_at_ms < cutoff {
-                let (removed_count, _) =
-                    delete_files_inside_dir(download_dir, &job.output_paths).await;
-                if manager.clear_job_outputs(job.id).await?.is_some() {
-                    expired_files_removed = expired_files_removed.saturating_add(removed_count);
-                    jobs_pruned = jobs_pruned.saturating_add(1);
+    // 1. TTL pass: delete expired jobs' objects from Object Storage, only clearing DB on success.
+    for job in candidates {
+        if job.expires_at_ms.is_some_and(|exp| now >= exp) {
+            let keys: Vec<String> = job
+                .output_files
+                .iter()
+                .map(|f| f.object_key.clone())
+                .collect();
+            match storage.delete_objects(&keys).await {
+                Ok(removed_count) => {
+                    if manager.clear_job_outputs(job.id).await?.is_some() {
+                        expired_objects_removed =
+                            expired_objects_removed.saturating_add(removed_count);
+                        jobs_pruned = jobs_pruned.saturating_add(1);
+                    }
                 }
-            } else {
-                remaining_jobs.push(job);
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed to delete expired objects for job {}: {err}; will retry on next sweep",
+                        job.id
+                    );
+                    remaining_jobs.push(job);
+                }
             }
+        } else {
+            remaining_jobs.push(job);
         }
-    } else {
-        remaining_jobs = candidates;
     }
 
-    // 2. Quota pass
+    // 2. Quota pass: evict oldest unexpired jobs when usage exceeds max_storage_mb.
+    let mut current_objects = storage.list_objects(&prefix).await?;
+    let mut remaining_bytes: u64 = current_objects
+        .iter()
+        .fold(0u64, |acc, obj| acc.saturating_add(obj.size_bytes));
+
     if max_storage_mb > 0 {
-        let mut remaining_bytes = calculate_download_dir_bytes(download_dir).await;
         let limit_bytes = max_storage_mb.saturating_mul(1024 * 1024);
+        let mut kept_jobs = Vec::with_capacity(remaining_jobs.len());
 
         for job in remaining_jobs {
             if remaining_bytes <= limit_bytes {
-                break;
+                kept_jobs.push(job);
+                continue;
             }
-            let (removed_count, removed_bytes) =
-                delete_files_inside_dir(download_dir, &job.output_paths).await;
-            if manager.clear_job_outputs(job.id).await?.is_some() {
-                quota_files_removed = quota_files_removed.saturating_add(removed_count);
-                jobs_pruned = jobs_pruned.saturating_add(1);
-                remaining_bytes = remaining_bytes.saturating_sub(removed_bytes);
+            let keys: Vec<String> = job
+                .output_files
+                .iter()
+                .map(|f| f.object_key.clone())
+                .collect();
+            let job_bytes: u64 = job
+                .output_files
+                .iter()
+                .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes));
+            match storage.delete_objects(&keys).await {
+                Ok(removed_count) => {
+                    if manager.clear_job_outputs(job.id).await?.is_some() {
+                        quota_objects_removed = quota_objects_removed.saturating_add(removed_count);
+                        jobs_pruned = jobs_pruned.saturating_add(1);
+                        remaining_bytes = remaining_bytes.saturating_sub(job_bytes);
+                    } else {
+                        kept_jobs.push(job);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed to delete over-quota objects for job {}: {err}",
+                        job.id
+                    );
+                    kept_jobs.push(job);
+                }
             }
         }
+        remaining_jobs = kept_jobs;
+        current_objects = storage.list_objects(&prefix).await?;
     }
 
-    let final_bytes = calculate_download_dir_bytes(download_dir).await;
-    Ok(RetentionReport {
-        expired_files_removed,
-        quota_files_removed,
-        jobs_pruned,
-        remaining_bytes: final_bytes,
-    })
-}
+    // 3. Orphan pass: delete unreferenced objects under prefix older than TTL.
+    let cutoff = now.saturating_sub(ttl_ms);
+    let active_keys = manager.list_active_stored_object_keys().await?;
+    let mut referenced_keys: HashSet<&str> = HashSet::new();
+    for job in &remaining_jobs {
+        for file in &job.output_files {
+            referenced_keys.insert(file.object_key.as_str());
+        }
+    }
+    for key in &active_keys {
+        referenced_keys.insert(key.as_str());
+    }
 
-async fn delete_files_inside_dir(download_dir: &Path, output_paths: &[String]) -> (usize, u64) {
-    let Ok(canon_root) = tokio::fs::canonicalize(download_dir).await else {
-        return (0, 0);
+    let orphan_keys: Vec<String> = current_objects
+        .iter()
+        .filter(|obj| !referenced_keys.contains(obj.key.as_str()) && obj.last_modified_ms <= cutoff)
+        .map(|obj| obj.key.clone())
+        .collect();
+
+    if !orphan_keys.is_empty() {
+        match storage.delete_objects(&orphan_keys).await {
+            Ok(removed) => {
+                orphan_objects_removed = orphan_objects_removed.saturating_add(removed);
+            }
+            Err(err) => {
+                tracing::warn!("Failed to delete orphan objects: {err}");
+            }
+        }
+        current_objects = storage.list_objects(&prefix).await?;
+    }
+
+    // 4. Stale incomplete multipart upload cleanup.
+    let aborted_multipart_uploads = match storage
+        .abort_stale_multipart_uploads(&prefix, cutoff)
+        .await
+    {
+        Ok(count) => count,
+        Err(err) => {
+            tracing::warn!("Failed to abort stale multipart uploads: {err}");
+            0
+        }
     };
 
-    let mut removed_count = 0usize;
-    let mut removed_bytes = 0u64;
-
-    for raw in output_paths {
-        let Ok(canon_file) = tokio::fs::canonicalize(Path::new(raw)).await else {
-            continue;
-        };
-        if !canon_file.starts_with(&canon_root) {
-            continue;
-        }
-        let Ok(meta) = tokio::fs::metadata(&canon_file).await else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        if tokio::fs::remove_file(&canon_file).await.is_ok() {
-            removed_count = removed_count.saturating_add(1);
-            removed_bytes = removed_bytes.saturating_add(meta.len());
-        }
-    }
-
-    (removed_count, removed_bytes)
+    let final_bytes = current_objects
+        .iter()
+        .fold(0u64, |acc, obj| acc.saturating_add(obj.size_bytes));
+    Ok(RetentionReport {
+        expired_objects_removed,
+        orphan_objects_removed,
+        quota_objects_removed,
+        aborted_multipart_uploads,
+        jobs_pruned,
+        remaining_bytes: final_bytes,
+        remaining_objects: current_objects.len(),
+    })
 }

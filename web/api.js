@@ -105,22 +105,19 @@ export function retryJob(token, id) {
   return apiRequest(`/api/jobs/${encodeURIComponent(id)}/retry`, { method: "POST", token });
 }
 
-export function deleteJob(token, id, deleteFiles = false) {
-  const suffix = deleteFiles ? "?delete_files=true" : "";
-  return apiRequest(`/api/jobs/${encodeURIComponent(id)}${suffix}`, {
+export function deleteJob(token, id) {
+  return apiRequest(`/api/jobs/${encodeURIComponent(id)}`, {
     method: "DELETE",
     token,
   });
 }
 
-export function buildJobFileUrl(id, index, token) {
-  const resolvedToken = token !== undefined ? token : getStoredToken();
-  return `/api/jobs/${encodeURIComponent(id)}/files/${index}?token=${encodeURIComponent(resolvedToken)}`;
+export function fetchJobFileLink(token, id, index) {
+  return apiRequest(`/api/jobs/${encodeURIComponent(id)}/files/${index}/link`, { token });
 }
 
-export function buildJobArchiveUrl(id, token) {
-  const resolvedToken = token !== undefined ? token : getStoredToken();
-  return `/api/jobs/${encodeURIComponent(id)}/archive?token=${encodeURIComponent(resolvedToken)}`;
+export function fetchJobArchiveLink(token, id) {
+  return apiRequest(`/api/jobs/${encodeURIComponent(id)}/archive/link`, { token });
 }
 
 export function buildWsUrl(token) {

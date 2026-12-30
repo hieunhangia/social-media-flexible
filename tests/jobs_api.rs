@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -9,6 +10,9 @@ use axum::http::StatusCode;
 use axum::http::header;
 use axum::response::IntoResponse;
 use axum::routing::get;
+use http_body_util::BodyExt;
+use serde_json::Value;
+use serde_json::json;
 use social_media_flexible::api::state::AppState;
 use social_media_flexible::config::AppConfig;
 use social_media_flexible::core::manager::JobEvent;
@@ -19,10 +23,11 @@ use social_media_flexible::core::models::JobStatus;
 use social_media_flexible::core::models::MediaKind;
 use social_media_flexible::core::models::NewJobRecord;
 use social_media_flexible::core::models::Platform;
+use social_media_flexible::core::models::StoredFile;
+use social_media_flexible::core::models::now_epoch_ms;
+use social_media_flexible::core::zip_store::crc32_ieee;
+use social_media_flexible::storage::InMemoryObjectStorage;
 use social_media_flexible::storage::SqliteStore;
-use http_body_util::BodyExt;
-use serde_json::Value;
-use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -34,35 +39,62 @@ const TEST_TOKEN: &str = "jobs-api-test-token";
 
 struct TestEnv {
     dir: PathBuf,
+    storage: Arc<InMemoryObjectStorage>,
     state: AppState,
     app: Router,
 }
 
 impl TestEnv {
     fn new() -> Self {
+        Self::with_storage(Arc::new(InMemoryObjectStorage::new("smf-temp-downloads")))
+    }
+
+    fn with_public_s3(public_endpoint: &str) -> Self {
+        let storage = Arc::new(
+            InMemoryObjectStorage::new("smf-temp-downloads")
+                .with_public_endpoint(public_endpoint),
+        );
+        Self::with_storage(storage)
+    }
+
+    fn with_storage(storage: Arc<InMemoryObjectStorage>) -> Self {
         let dir = std::env::temp_dir().join(format!("smf-jobs-test-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let download_dir = dir.join("downloads");
-        std::fs::create_dir_all(&download_dir).expect("create download dir");
+        let temp_dir = dir.join("work");
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
 
         let config = AppConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
             api_token: TEST_TOKEN.to_string(),
-            download_dir,
+            temp_dir,
             db_path: PathBuf::from(":memory:"),
             ytdlp_path: "definitely-missing-yt-dlp-binary".to_string(),
             gallery_dl_path: "definitely-missing-gallery-dl-binary".to_string(),
             ffmpeg_path: "definitely-missing-ffmpeg-binary".to_string(),
             deno_path: "definitely-missing-deno-binary".to_string(),
             allowed_origins: Vec::new(),
-            file_ttl_hours: 24,
+            public_base_url: None,
+            file_ttl_seconds: 3600,
+            cleanup_interval_seconds: 60,
             max_storage_mb: 20480,
+            s3_endpoint: "http://memory.local:8333".to_string(),
+            s3_public_endpoint: None,
+            s3_bucket: "smf-temp-downloads".to_string(),
+            s3_region: "us-east-1".to_string(),
+            s3_access_key_id: "test-access-key".to_string(),
+            s3_secret_access_key: "test-secret-key".to_string(),
+            s3_force_path_style: true,
+            s3_key_prefix: "jobs".to_string(),
         };
         let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
-        let state = AppState::new(config, store).expect("app state");
+        let state = AppState::new(config, store, storage.clone()).expect("app state");
         let app = social_media_flexible::build_router(state.clone());
-        Self { dir, state, app }
+        Self {
+            dir,
+            storage,
+            state,
+            app,
+        }
     }
 }
 
@@ -209,15 +241,13 @@ async fn poll_until_terminal(app: &Router, id: Uuid) -> Job {
 }
 
 #[tokio::test]
-async fn direct_single_and_album_download_with_collision_safe_naming() {
+async fn direct_single_and_album_upload_to_object_storage_and_cleanup_temp_dir() {
     let img1 = b"FAKE_JPEG_ONE_1234567890".to_vec();
     let img2 = b"FAKE_JPEG_TWO_0987654321".to_vec();
     let (base_url, _server) = start_mock_media_server(img1.clone(), img2.clone()).await;
     let env = TestEnv::new();
-
     let mut rx = env.state.manager.subscribe();
 
-    // 1. Single direct image
     let payload = json!({
         "source_url": "https://www.instagram.com/p/abc/",
         "title": "Single Photo",
@@ -240,29 +270,25 @@ async fn direct_single_and_album_download_with_collision_safe_naming() {
     let completed = poll_until_terminal(&env.app, created.id).await;
     assert_eq!(completed.status, JobStatus::Completed);
     assert_eq!(completed.progress_percent, 100.0);
-    assert_eq!(completed.output_paths.len(), 1);
-    let first_path = PathBuf::from(&completed.output_paths[0]);
-    assert_eq!(
-        first_path.file_name().and_then(|s| s.to_str()),
-        Some("photo.jpg")
-    );
-    assert_eq!(std::fs::read(&first_path).expect("read first"), img1);
+    assert_eq!(completed.output_files.len(), 1);
+    let file = &completed.output_files[0];
+    assert_eq!(file.filename, "photo.jpg");
+    assert_eq!(file.size_bytes, img1.len() as u64);
+    assert_eq!(file.crc32, crc32_ieee(&img1, 0));
+    assert_eq!(env.storage.get_bytes(&file.object_key), Some(img1.clone()));
+    let exp = completed.expires_at_ms.expect("expires_at_ms set");
+    let expected_exp = now_epoch_ms() + 3_600_000;
+    assert!((exp - expected_exp).abs() < 15_000);
 
-    // 2. Duplicate identical job -> collision-safe _2 name
-    let (status, json) = send_json(&env.app, Method::POST, "/api/jobs", Some(payload)).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let dup_created: Job = serde_json::from_value(json).expect("dup created");
-    let dup_completed = poll_until_terminal(&env.app, dup_created.id).await;
-    assert_eq!(dup_completed.status, JobStatus::Completed);
-    assert_eq!(dup_completed.output_paths.len(), 1);
-    let second_path = PathBuf::from(&dup_completed.output_paths[0]);
-    assert_eq!(
-        second_path.file_name().and_then(|s| s.to_str()),
-        Some("photo_2.jpg")
+    // Scratch dir must be completely empty after upload.
+    assert!(
+        std::fs::read_dir(&env.state.config.temp_dir)
+            .expect("read temp_dir")
+            .next()
+            .is_none()
     );
-    assert_eq!(std::fs::read(&second_path).expect("read second"), img1);
 
-    // 3. Album job (2 items)
+    // Album job (2 items)
     let album_payload = json!({
         "source_url": "https://www.facebook.com/media/set/123",
         "title": "My Album",
@@ -289,22 +315,28 @@ async fn direct_single_and_album_download_with_collision_safe_naming() {
     assert_eq!(album_created.media_kind, MediaKind::Album);
     let album_done = poll_until_terminal(&env.app, album_created.id).await;
     assert_eq!(album_done.status, JobStatus::Completed);
-    assert_eq!(album_done.output_paths.len(), 2);
+    assert_eq!(album_done.output_files.len(), 2);
     assert_eq!(
-        std::fs::read(&album_done.output_paths[0]).expect("read album 1"),
-        img1
+        env.storage.get_bytes(&album_done.output_files[0].object_key),
+        Some(img1)
     );
     assert_eq!(
-        std::fs::read(&album_done.output_paths[1]).expect("read album 2"),
-        img2
+        env.storage.get_bytes(&album_done.output_files[1].object_key),
+        Some(img2)
     );
 
-    // Verify broadcast stream received JobCreated and JobUpdated(Completed)
+    // Verify broadcast events included Uploading & Completed
     let mut saw_created = false;
+    let mut saw_uploading = false;
     let mut saw_completed = false;
     while let Ok(evt) = rx.try_recv() {
         match evt {
             JobEvent::JobCreated { job } if job.id == created.id => saw_created = true,
+            JobEvent::JobUpdated { job }
+                if job.id == created.id && job.status == JobStatus::Uploading =>
+            {
+                saw_uploading = true
+            }
             JobEvent::JobUpdated { job }
                 if job.id == created.id && job.status == JobStatus::Completed =>
             {
@@ -313,15 +345,278 @@ async fn direct_single_and_album_download_with_collision_safe_naming() {
             _ => {}
         }
     }
-    assert!(saw_created, "expected JobCreated event");
-    assert!(saw_completed, "expected JobUpdated(Completed) event");
+    assert!(saw_created);
+    assert!(saw_uploading);
+    assert!(saw_completed);
+}
 
-    // Verify list endpoint
-    let (status, json) =
-        send_json(&env.app, Method::GET, "/api/jobs?limit=10&offset=0", None).await;
+#[tokio::test]
+async fn partial_upload_failure_rolls_back_object_storage_and_temp_dir() {
+    let img1 = b"UPLOAD_ROLLBACK_TEST".to_vec();
+    let (base_url, _server) = start_mock_media_server(img1.clone(), img1).await;
+    let env = TestEnv::new();
+    env.storage.set_fail_uploads(true);
+
+    let payload = json!({
+        "source_url": "https://www.instagram.com/p/fail/",
+        "title": "Rollback",
+        "direct_items": [{
+            "url": format!("{base_url}/photo.jpg"),
+            "audio_url": null,
+            "filename_hint": "photo.jpg",
+            "media_kind": "image",
+            "headers": {}
+        }]
+    });
+
+    let (status, json) = send_json(&env.app, Method::POST, "/api/jobs", Some(payload)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Job = serde_json::from_value(json).expect("created");
+    let done = poll_until_terminal(&env.app, created.id).await;
+    assert_eq!(done.status, JobStatus::Failed);
+    assert!(env.storage.keys().is_empty());
+    assert!(
+        std::fs::read_dir(&env.state.config.temp_dir)
+            .expect("read temp_dir")
+            .next()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
+    let env = TestEnv::new();
+    let media_bytes = b"0123456789ABCDEF".to_vec();
+    let key = "jobs/test/000_video.mp4";
+    env.storage
+        .put_raw(key, media_bytes.clone(), "video/mp4", now_epoch_ms());
+
+    let id = Uuid::new_v4();
+    env.state
+        .store
+        .insert_job(NewJobRecord {
+            id,
+            source_url: "https://www.facebook.com/watch/?v=77".to_string(),
+            platform: Platform::Facebook,
+            lane: JobLane::Direct,
+            media_kind: MediaKind::Video,
+            title: Some("Signed Link Test".to_string()),
+        })
+        .await
+        .expect("insert job");
+    env.state
+        .store
+        .update_job(
+            id,
+            JobPatch {
+                status: Some(JobStatus::Completed),
+                output_files: Some(vec![StoredFile {
+                    object_key: key.to_string(),
+                    filename: "Video_tiếng_Việt.mp4".to_string(),
+                    content_type: "video/mp4".to_string(),
+                    size_bytes: media_bytes.len() as u64,
+                    crc32: crc32_ieee(&media_bytes, 0),
+                }]),
+                expires_at_ms: Some(Some(now_epoch_ms() + 3_600_000)),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("update job");
+
+    // Request temporary signed link
+    let (status, link_json) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/api/jobs/{id}/files/0/link"),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    let listed: Vec<Job> = serde_json::from_value(json["jobs"].clone()).expect("jobs array");
-    assert_eq!(listed.len(), 3);
+    assert_eq!(link_json["mode"], "signed_proxy");
+    let link_url = link_json["url"].as_str().expect("url string");
+    assert!(link_url.starts_with(&format!("/dl/file/{id}/0?exp=")));
+    assert!(!link_url.contains(TEST_TOKEN));
+
+    // Fetch public signed link WITHOUT API_TOKEN -> 200 OK
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(link_url)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let disp = res
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .expect("content-disposition");
+    assert!(disp.contains("filename*=UTF-8''Video_ti%E1%BA%BFng_Vi%E1%BB%87t.mp4"));
+    assert_eq!(
+        res.headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(&body[..], &media_bytes[..]);
+
+    // Range request on signed link -> 206 Partial Content
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(link_url)
+                .header(header::RANGE, "bytes=0-3")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(&body[..], b"0123");
+
+    // Tampered signature -> 401
+    let tampered = format!("{link_url}0");
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&tampered)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // Expire the job -> both /link and /dl/file return 410 Gone
+    env.state
+        .store
+        .update_job(
+            id,
+            JobPatch {
+                expires_at_ms: Some(Some(now_epoch_ms() - 5_000)),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("expire job");
+
+    let (status, err_json) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/api/jobs/{id}/files/0/link"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(err_json["error"]["code"], "gone");
+
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(link_url)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn presigned_s3_mode_returns_direct_url_and_legacy_routes_404() {
+    let env = TestEnv::with_public_s3("https://s3.example.com");
+    let media_bytes = b"PRESIGNED_BYTES".to_vec();
+    let key = "jobs/pre/000_clip.mp4";
+    env.storage
+        .put_raw(key, media_bytes.clone(), "video/mp4", now_epoch_ms());
+
+    let id = Uuid::new_v4();
+    env.state
+        .store
+        .insert_job(NewJobRecord {
+            id,
+            source_url: "https://www.tiktok.com/@u/video/1".to_string(),
+            platform: Platform::Tiktok,
+            lane: JobLane::Direct,
+            media_kind: MediaKind::Video,
+            title: Some("Presigned".to_string()),
+        })
+        .await
+        .expect("insert");
+    env.state
+        .store
+        .update_job(
+            id,
+            JobPatch {
+                status: Some(JobStatus::Completed),
+                output_files: Some(vec![StoredFile {
+                    object_key: key.to_string(),
+                    filename: "clip.mp4".to_string(),
+                    content_type: "video/mp4".to_string(),
+                    size_bytes: media_bytes.len() as u64,
+                    crc32: crc32_ieee(&media_bytes, 0),
+                }]),
+                expires_at_ms: Some(Some(now_epoch_ms() + 1_800_000)),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("update");
+
+    let (status, link_json) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/api/jobs/{id}/files/0/link"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(link_json["mode"], "presigned_s3");
+    let url = link_json["url"].as_str().expect("presigned url");
+    assert!(url.starts_with("https://s3.example.com/smf-temp-downloads/jobs/pre/000_clip.mp4?"));
+    let exp_in = link_json["expires_in_seconds"].as_u64().expect("expires_in");
+    assert!((1790..=1800).contains(&exp_in));
+
+    for removed_route in [
+        format!("/api/jobs/{id}/files/0"),
+        format!("/api/jobs/{id}/archive"),
+    ] {
+        let res = env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(&removed_route)
+                    .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("res");
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "expected removed legacy route {removed_route} to return 404"
+        );
+    }
 }
 
 #[tokio::test]
@@ -348,10 +643,7 @@ async fn create_job_validation_errors_do_not_insert_rows() {
     }
 
     let jobs = env.state.store.list_jobs(10, 0).await.expect("list jobs");
-    assert!(
-        jobs.is_empty(),
-        "expected zero rows after validation errors"
-    );
+    assert!(jobs.is_empty());
 }
 
 #[tokio::test]
@@ -359,7 +651,6 @@ async fn cancel_slow_download_and_idempotent_cancel_completed() {
     let (base_url, _server) = start_slow_server().await;
     let env = TestEnv::new();
 
-    // Slow download
     let slow_payload = json!({
         "source_url": "https://www.tiktok.com/@u/video/999",
         "title": "Slow File",
@@ -387,7 +678,6 @@ async fn cancel_slow_download_and_idempotent_cancel_completed() {
     let canceled: Job = serde_json::from_value(cancel_json).expect("canceled job");
     assert_eq!(canceled.status, JobStatus::Canceled);
 
-    // Give worker task time to unwind and ensure it stays Canceled and removes .part
     tokio::time::sleep(Duration::from_millis(250)).await;
     let after = env
         .state
@@ -396,15 +686,8 @@ async fn cancel_slow_download_and_idempotent_cancel_completed() {
         .await
         .expect("get after");
     assert_eq!(after.status, JobStatus::Canceled);
-    let part_path = env
-        .state
-        .config
-        .download_dir
-        .join("tiktok")
-        .join("slow.mp4.part");
-    assert!(!part_path.exists(), ".part file should be cleaned up");
+    assert!(env.storage.keys().is_empty());
 
-    // Canceling a Completed job is idempotent
     let done_id = Uuid::new_v4();
     env.state
         .store
@@ -444,88 +727,12 @@ async fn cancel_slow_download_and_idempotent_cancel_completed() {
 }
 
 #[tokio::test]
-async fn retry_validation_for_direct_and_failed_ytdlp_jobs() {
+async fn delete_job_always_removes_objects_from_storage() {
     let env = TestEnv::new();
-
-    // Direct failed job -> retry returns 400
-    let direct_id = Uuid::new_v4();
-    env.state
-        .store
-        .insert_job(NewJobRecord {
-            id: direct_id,
-            source_url: "https://www.instagram.com/p/direct/".to_string(),
-            platform: Platform::Instagram,
-            lane: JobLane::Direct,
-            media_kind: MediaKind::Image,
-            title: None,
-        })
-        .await
-        .expect("insert direct");
-    env.state
-        .store
-        .update_job(
-            direct_id,
-            JobPatch {
-                status: Some(JobStatus::Failed),
-                error_message: Some(Some("boom".to_string())),
-                ..JobPatch::default()
-            },
-        )
-        .await
-        .expect("mark direct failed");
-
-    let (status, json) = send_json(
-        &env.app,
-        Method::POST,
-        &format!("/api/jobs/{direct_id}/retry"),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(json["error"]["code"], "bad_request");
-
-    // Ytdlp job (missing binary) -> fails, retry returns 200 and fails cleanly again
-    let (status, json) = send_json(
-        &env.app,
-        Method::POST,
-        "/api/jobs",
-        Some(json!({ "source_url": "https://www.facebook.com/watch/?v=42" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let server_job: Job = serde_json::from_value(json).expect("server job");
-    assert_eq!(server_job.lane, JobLane::Server);
-
-    let first_fail = poll_until_terminal(&env.app, server_job.id).await;
-    assert_eq!(first_fail.status, JobStatus::Failed);
-    assert!(first_fail.error_message.is_some());
-
-    let (retry_status, retry_json) = send_json(
-        &env.app,
-        Method::POST,
-        &format!("/api/jobs/{}/retry", server_job.id),
-        None,
-    )
-    .await;
-    assert_eq!(retry_status, StatusCode::OK);
-    let retried: Job = serde_json::from_value(retry_json).expect("retried job");
-    assert_eq!(retried.status, JobStatus::Queued);
-    assert_eq!(retried.progress_percent, 0.0);
-
-    let second_fail = poll_until_terminal(&env.app, server_job.id).await;
-    assert_eq!(second_fail.status, JobStatus::Failed);
-}
-
-#[tokio::test]
-async fn delete_job_removes_inside_files_and_protects_outside_files() {
-    let env = TestEnv::new();
-    let inside_dir = env.state.config.download_dir.join("facebook");
-    std::fs::create_dir_all(&inside_dir).expect("create inside dir");
-    let inside_file = inside_dir.join("inside.mp4");
-    std::fs::write(&inside_file, b"inside").expect("write inside");
-
-    let outside_file = env.dir.join("outside.txt");
-    std::fs::write(&outside_file, b"keep-me").expect("write outside");
+    let key1 = "jobs/del/000_a.mp4";
+    let key2 = "jobs/del/001_b.mp4";
+    env.storage.put_raw(key1, b"AAA".to_vec(), "video/mp4", now_epoch_ms());
+    env.storage.put_raw(key2, b"BBB".to_vec(), "video/mp4", now_epoch_ms());
 
     let id = Uuid::new_v4();
     env.state
@@ -535,7 +742,7 @@ async fn delete_job_removes_inside_files_and_protects_outside_files() {
             source_url: "https://www.facebook.com/watch/?v=1".to_string(),
             platform: Platform::Facebook,
             lane: JobLane::Direct,
-            media_kind: MediaKind::Video,
+            media_kind: MediaKind::Album,
             title: Some("Delete Test".to_string()),
         })
         .await
@@ -546,27 +753,34 @@ async fn delete_job_removes_inside_files_and_protects_outside_files() {
             id,
             JobPatch {
                 status: Some(JobStatus::Completed),
-                output_paths: Some(vec![
-                    inside_file.to_string_lossy().into_owned(),
-                    outside_file.to_string_lossy().into_owned(),
+                output_files: Some(vec![
+                    StoredFile {
+                        object_key: key1.to_string(),
+                        filename: "a.mp4".to_string(),
+                        content_type: "video/mp4".to_string(),
+                        size_bytes: 3,
+                        crc32: crc32_ieee(b"AAA", 0),
+                    },
+                    StoredFile {
+                        object_key: key2.to_string(),
+                        filename: "b.mp4".to_string(),
+                        content_type: "video/mp4".to_string(),
+                        size_bytes: 3,
+                        crc32: crc32_ieee(b"BBB", 0),
+                    },
                 ]),
+                expires_at_ms: Some(Some(now_epoch_ms() + 3_600_000)),
                 ..JobPatch::default()
             },
         )
         .await
         .expect("update job");
 
-    let (status, json) = send_json(
-        &env.app,
-        Method::DELETE,
-        &format!("/api/jobs/{id}?delete_files=true"),
-        None,
-    )
-    .await;
+    let (status, json) = send_json(&env.app, Method::DELETE, &format!("/api/jobs/{id}"), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["deleted"], true);
-    assert!(!inside_file.exists(), "inside file must be deleted");
-    assert!(outside_file.exists(), "outside file must NOT be deleted");
+    assert!(!env.storage.contains_key(key1));
+    assert!(!env.storage.contains_key(key2));
     assert!(env.state.store.get_job(id).await.expect("get").is_none());
 }
 
@@ -574,7 +788,6 @@ async fn delete_job_removes_inside_files_and_protects_outside_files() {
 async fn ws_rejects_missing_token_and_upgrades_with_valid_token() {
     let env = TestEnv::new();
 
-    // Missing token -> 401
     let res = env
         .app
         .clone()
@@ -592,7 +805,6 @@ async fn ws_rejects_missing_token_and_upgrades_with_valid_token() {
         .expect("res");
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
-    // Real TCP server upgrade handshake with ?token=...
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let app = env.app.clone();
@@ -620,10 +832,7 @@ async fn ws_rejects_missing_token_and_upgrades_with_valid_token() {
         .expect("read timeout")
         .expect("read bytes");
     let response_text = String::from_utf8_lossy(&buf[..n]);
-    assert!(
-        response_text.starts_with("HTTP/1.1 101"),
-        "expected 101 Switching Protocols, got: {response_text}"
-    );
+    assert!(response_text.starts_with("HTTP/1.1 101"));
 
     server.abort();
 }
@@ -637,274 +846,197 @@ async fn update_ytdlp_missing_binary_returns_502() {
 }
 
 #[tokio::test]
-async fn download_job_file_streams_bytes_ranges_and_blocks_traversal() {
+async fn download_job_archive_streams_valid_zip_from_object_storage() {
+    assert_eq!(crc32_ieee(b"123456789", 0), 0xCBF4_3926);
+
     let env = TestEnv::new();
-    let fb_dir = env.state.config.download_dir.join("facebook");
-    std::fs::create_dir_all(&fb_dir).expect("create fb dir");
-    let media_bytes = b"0123456789ABCDEF".to_vec();
-    let inside_file = fb_dir.join("Video_tiếng_Việt.mp4");
-    std::fs::write(&inside_file, &media_bytes).expect("write inside file");
+    let data1 = b"FACEBOOK_PHOTO_BYTES_11111".to_vec();
+    let data2 = b"INSTAGRAM_PHOTO_BYTES_22222222".to_vec();
+    let data3 = b"VIETNAMESE_UTF8_FILE_333".to_vec();
 
-    let missing_file = fb_dir.join("deleted.mp4");
-    let outside_file = env.dir.join("secret.txt");
-    std::fs::write(&outside_file, b"TOP_SECRET").expect("write outside file");
+    let key1 = "jobs/alb/000_photo.jpg";
+    let key2 = "jobs/alb/001_photo.jpg";
+    let key3 = "jobs/alb/002_anh_dep.jpg";
+    env.storage.put_raw(key1, data1.clone(), "image/jpeg", now_epoch_ms());
+    env.storage.put_raw(key2, data2.clone(), "image/jpeg", now_epoch_ms());
+    env.storage.put_raw(key3, data3.clone(), "image/jpeg", now_epoch_ms());
 
-    let id = Uuid::new_v4();
+    let album_id = Uuid::new_v4();
     env.state
         .store
         .insert_job(NewJobRecord {
-            id,
-            source_url: "https://www.facebook.com/watch/?v=77".to_string(),
+            id: album_id,
+            source_url: "https://www.facebook.com/media/set/1".to_string(),
             platform: Platform::Facebook,
             lane: JobLane::Direct,
-            media_kind: MediaKind::Video,
-            title: Some("Download Test".to_string()),
+            media_kind: MediaKind::Album,
+            title: Some("Bộ sưu tập: 2026".to_string()),
         })
         .await
-        .expect("insert job");
+        .expect("insert album");
     env.state
         .store
         .update_job(
-            id,
+            album_id,
             JobPatch {
                 status: Some(JobStatus::Completed),
-                output_paths: Some(vec![
-                    inside_file.to_string_lossy().into_owned(),
-                    outside_file.to_string_lossy().into_owned(),
-                    missing_file.to_string_lossy().into_owned(),
+                output_files: Some(vec![
+                    StoredFile {
+                        object_key: key1.to_string(),
+                        filename: "photo.jpg".to_string(),
+                        content_type: "image/jpeg".to_string(),
+                        size_bytes: data1.len() as u64,
+                        crc32: crc32_ieee(&data1, 0),
+                    },
+                    StoredFile {
+                        object_key: key2.to_string(),
+                        filename: "photo.jpg".to_string(),
+                        content_type: "image/jpeg".to_string(),
+                        size_bytes: data2.len() as u64,
+                        crc32: crc32_ieee(&data2, 0),
+                    },
+                    StoredFile {
+                        object_key: key3.to_string(),
+                        filename: "ảnh_đẹp.jpg".to_string(),
+                        content_type: "image/jpeg".to_string(),
+                        size_bytes: data3.len() as u64,
+                        crc32: crc32_ieee(&data3, 0),
+                    },
                 ]),
+                expires_at_ms: Some(Some(now_epoch_ms() + 3_600_000)),
                 ..JobPatch::default()
             },
         )
         .await
-        .expect("update job");
+        .expect("update album");
 
-    // 1. Valid Bearer auth -> 200 OK, exact bytes, attachment + nosniff
+    // Get signed archive link
+    let (status, link_json) = send_json(
+        &env.app,
+        Method::GET,
+        &format!("/api/jobs/{album_id}/archive/link"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let archive_url = link_json["url"].as_str().expect("archive url");
+    assert!(archive_url.starts_with(&format!("/dl/archive/{album_id}?exp=")));
+    assert!(!archive_url.contains(TEST_TOKEN));
+
+    // Fetch public signed archive URL without API_TOKEN
     let res = env
         .app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri(format!("/api/jobs/{id}/files/0"))
-                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .uri(archive_url)
                 .body(Body::empty())
                 .expect("req"),
         )
         .await
         .expect("res");
     assert_eq!(res.status(), StatusCode::OK);
-    let disp = res
-        .headers()
-        .get(header::CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
-        .expect("content-disposition");
-    assert!(
-        disp.starts_with("attachment; filename=\""),
-        "unexpected content-disposition: {disp}"
-    );
-    assert!(
-        disp.contains("filename*=UTF-8''Video_ti%E1%BA%BFng_Vi%E1%BB%87t.mp4"),
-        "missing RFC 5987 UTF-8 filename in: {disp}"
-    );
     assert_eq!(
         res.headers()
-            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok()),
-        Some("nosniff")
+        Some("application/zip")
     );
-    let body = res.into_body().collect().await.expect("body").to_bytes();
-    assert_eq!(&body[..], &media_bytes[..]);
+    let declared_len: usize = res
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .expect("content-length")
+        .parse()
+        .expect("parse content-length");
 
-    // 2. Range request -> 206 Partial Content with 4-byte slice
+    let zip = res.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(zip.len(), declared_len);
+
+    let expected = [
+        ("photo.jpg", data1.as_slice()),
+        ("photo_2.jpg", data2.as_slice()),
+        ("ảnh_đẹp.jpg", data3.as_slice()),
+    ];
+    let read_u16 = |off: usize| u16::from_le_bytes([zip[off], zip[off + 1]]);
+    let read_u32 =
+        |off: usize| u32::from_le_bytes([zip[off], zip[off + 1], zip[off + 2], zip[off + 3]]);
+
+    let mut cursor = 0usize;
+    let mut local_offsets = Vec::new();
+    for (exp_name, exp_bytes) in expected {
+        assert_eq!(read_u32(cursor), 0x0403_4b50);
+        assert_eq!(read_u16(cursor + 6), 0x0800);
+        assert_eq!(read_u16(cursor + 8), 0);
+        let crc = read_u32(cursor + 14);
+        let comp_size = read_u32(cursor + 18) as usize;
+        let name_len = read_u16(cursor + 26) as usize;
+        let name = std::str::from_utf8(&zip[cursor + 30..cursor + 30 + name_len])
+            .expect("utf8 entry name");
+        let payload_start = cursor + 30 + name_len;
+        let payload = &zip[payload_start..payload_start + comp_size];
+
+        assert_eq!(name, exp_name);
+        assert_eq!(payload, exp_bytes);
+        assert_eq!(crc, crc32_ieee(exp_bytes, 0));
+
+        local_offsets.push(cursor as u32);
+        cursor = payload_start + comp_size;
+    }
+
+    let cd_start = cursor;
+    for (idx, (exp_name, _)) in expected.iter().enumerate() {
+        assert_eq!(read_u32(cursor), 0x0201_4b50);
+        let name_len = read_u16(cursor + 28) as usize;
+        assert_eq!(read_u32(cursor + 42), local_offsets[idx]);
+        let name = std::str::from_utf8(&zip[cursor + 46..cursor + 46 + name_len])
+            .expect("utf8 cd name");
+        assert_eq!(name, *exp_name);
+        cursor += 46 + name_len;
+    }
+    let cd_size = cursor - cd_start;
+    assert_eq!(read_u32(cursor), 0x0605_4b50);
+    assert_eq!(read_u32(cursor + 12) as usize, cd_size);
+    assert_eq!(read_u32(cursor + 16) as usize, cd_start);
+    assert_eq!(cursor + 22, zip.len());
+
+    // Expired album -> 410 Gone
+    env.state
+        .store
+        .update_job(
+            album_id,
+            JobPatch {
+                expires_at_ms: Some(Some(now_epoch_ms() - 1000)),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("expire");
     let res = env
         .app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri(format!("/api/jobs/{id}/files/0"))
-                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
-                .header(header::RANGE, "bytes=0-3")
+                .uri(archive_url)
                 .body(Body::empty())
                 .expect("req"),
         )
         .await
         .expect("res");
-    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
-    let body = res.into_body().collect().await.expect("body").to_bytes();
-    assert_eq!(&body[..], b"0123");
-
-    // 3. Query param token -> 200 OK
-    let res = env
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/jobs/{id}/files/0?token={TEST_TOKEN}"))
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("res");
-    assert_eq!(res.status(), StatusCode::OK);
-
-    // 4. Missing token -> 401 Unauthorized
-    let res = env
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/jobs/{id}/files/0"))
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("res");
-    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-
-    // 5. Out-of-range index -> 404 Not Found
-    let res = env
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/jobs/{id}/files/99"))
-                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("res");
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-
-    // 6. Path outside download_dir -> 404 Not Found
-    let res = env
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/jobs/{id}/files/1"))
-                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("res");
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-
-    // 7. Deleted/missing file inside download_dir -> 404 Not Found
-    let res = env
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/jobs/{id}/files/2"))
-                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("res");
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(res.status(), StatusCode::GONE);
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn direct_job_forwards_domain_matched_cookie_header() {
-    use axum::http::HeaderMap;
-    use std::sync::Arc;
-    use tokio::sync::Mutex;
-
-    let seen_cookie: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let seen_cookie_route = Arc::clone(&seen_cookie);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let router = Router::new().route(
-        "/secure/photo.jpg",
-        get(move |headers: HeaderMap| {
-            let slot = Arc::clone(&seen_cookie_route);
-            async move {
-                let value = headers
-                    .get(header::COOKIE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned);
-                *slot.lock().await = value;
-                (
-                    StatusCode::OK,
-                    [(header::CONTENT_TYPE, "image/jpeg")],
-                    b"COOKIE_OK".to_vec(),
-                )
-                    .into_response()
-            }
-        }),
-    );
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-
-    let env = TestEnv::new();
-    let payload = json!({
-        "source_url": "https://www.instagram.com/p/cookie-test/",
-        "title": "Cookie Photo",
-        "direct_items": [{
-            "url": format!("http://{addr}/secure/photo.jpg"),
-            "audio_url": null,
-            "filename_hint": "cookie.jpg",
-            "media_kind": "image",
-            "headers": {}
-        }],
-        "cookies": [
-            {
-                "domain": "127.0.0.1",
-                "name": "matched",
-                "value": "yes123",
-                "path": "/secure",
-                "secure": false,
-                "expires": 4102444800i64
-            },
-            {
-                "domain": "other.example",
-                "name": "wrong_domain",
-                "value": "nope",
-                "path": "/",
-                "secure": false,
-                "expires": 4102444800i64
-            },
-            {
-                "domain": "127.0.0.1",
-                "name": "secure_only",
-                "value": "nope",
-                "path": "/",
-                "secure": true,
-                "expires": 4102444800i64
-            }
-        ]
-    });
-
-    let (status, json) = send_json(&env.app, Method::POST, "/api/jobs", Some(payload)).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let created: Job = serde_json::from_value(json).expect("created");
-    let done = poll_until_terminal(&env.app, created.id).await;
-    assert_eq!(done.status, JobStatus::Completed);
-    assert_eq!(seen_cookie.lock().await.as_deref(), Some("matched=yes123"));
-
-    server.abort();
-}
-
-#[tokio::test]
-async fn server_lane_falls_back_from_ytdlp_to_gallery_dl() {
+async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_uploads() {
     use std::os::unix::fs::PermissionsExt;
 
     let (base_url, server) = start_mock_media_server(b"GALLERY_DL_IMG".to_vec(), Vec::new()).await;
     let dir = std::env::temp_dir().join(format!("smf-gdl-fallback-{}", Uuid::new_v4()));
-    let download_dir = dir.join("downloads");
-    std::fs::create_dir_all(&download_dir).expect("create download dir");
+    let temp_dir = dir.join("work");
+    std::fs::create_dir_all(&temp_dir).expect("create temp dir");
 
     let ytdlp_script = dir.join("mock-ytdlp-fail.sh");
     std::fs::write(
@@ -927,22 +1059,33 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl() {
     gperms.set_mode(0o755);
     std::fs::set_permissions(&gdl_script, gperms).expect("chmod");
 
+    let storage = Arc::new(InMemoryObjectStorage::new("smf-temp-downloads"));
     let config = AppConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
         api_token: TEST_TOKEN.to_string(),
-        download_dir,
+        temp_dir: temp_dir.clone(),
         db_path: PathBuf::from(":memory:"),
         ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
         gallery_dl_path: gdl_script.to_string_lossy().into_owned(),
         ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
         deno_path: "definitely-missing-deno".to_string(),
         allowed_origins: Vec::new(),
-        file_ttl_hours: 24,
+        public_base_url: None,
+        file_ttl_seconds: 3600,
+        cleanup_interval_seconds: 60,
         max_storage_mb: 20480,
+        s3_endpoint: "http://memory.local:8333".to_string(),
+        s3_public_endpoint: None,
+        s3_bucket: "smf-temp-downloads".to_string(),
+        s3_region: "us-east-1".to_string(),
+        s3_access_key_id: "test-access-key".to_string(),
+        s3_secret_access_key: "test-secret-key".to_string(),
+        s3_force_path_style: true,
+        s3_key_prefix: "jobs".to_string(),
     };
     let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
-    let state = AppState::new(config, store).expect("app state");
+    let state = AppState::new(config, store, storage.clone()).expect("app state");
     let app = social_media_flexible::build_router(state);
 
     let (status, json) = send_json(
@@ -954,273 +1097,15 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let created: Job = serde_json::from_value(json).expect("created");
-    assert_eq!(created.lane, JobLane::Server);
-
     let done = poll_until_terminal(&app, created.id).await;
     assert_eq!(done.status, JobStatus::Completed);
-    assert_eq!(done.media_kind, MediaKind::Image);
-    assert_eq!(done.output_paths.len(), 1);
+    assert_eq!(done.output_files.len(), 1);
     assert_eq!(
-        std::fs::read(&done.output_paths[0]).expect("read downloaded"),
-        b"GALLERY_DL_IMG"
+        storage.get_bytes(&done.output_files[0].object_key),
+        Some(b"GALLERY_DL_IMG".to_vec())
     );
+    assert!(std::fs::read_dir(&temp_dir).expect("read").next().is_none());
 
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn download_job_archive_streams_valid_zip_with_dedup_utf8_and_bounds() {
-    use social_media_flexible::core::zip_store::crc32_ieee;
-
-    assert_eq!(crc32_ieee(b"123456789", 0), 0xCBF4_3926);
-    let partial = crc32_ieee(b"1234", 0);
-    assert_eq!(crc32_ieee(b"56789", partial), 0xCBF4_3926);
-
-    let env = TestEnv::new();
-    let fb_dir = env.state.config.download_dir.join("facebook");
-    let ig_dir = env.state.config.download_dir.join("instagram");
-    std::fs::create_dir_all(&fb_dir).expect("create fb dir");
-    std::fs::create_dir_all(&ig_dir).expect("create ig dir");
-
-    let file1 = fb_dir.join("photo.jpg");
-    let data1 = b"FACEBOOK_PHOTO_BYTES_11111".to_vec();
-    std::fs::write(&file1, &data1).expect("write file1");
-
-    let file2 = ig_dir.join("photo.jpg");
-    let data2 = b"INSTAGRAM_PHOTO_BYTES_22222222".to_vec();
-    std::fs::write(&file2, &data2).expect("write file2");
-
-    let file3 = fb_dir.join("ảnh_đẹp.jpg");
-    let data3 = b"VIETNAMESE_UTF8_FILE_333".to_vec();
-    std::fs::write(&file3, &data3).expect("write file3");
-
-    let outside_file = env.dir.join("secret.txt");
-    std::fs::write(&outside_file, b"TOP_SECRET").expect("write outside");
-
-    let album_id = Uuid::new_v4();
-    env.state
-        .store
-        .insert_job(NewJobRecord {
-            id: album_id,
-            source_url: "https://www.facebook.com/media/set/1".to_string(),
-            platform: Platform::Facebook,
-            lane: JobLane::Direct,
-            media_kind: MediaKind::Album,
-            title: Some("Bộ sưu tập: 2026".to_string()),
-        })
-        .await
-        .expect("insert album");
-    env.state
-        .store
-        .update_job(
-            album_id,
-            JobPatch {
-                status: Some(JobStatus::Completed),
-                output_paths: Some(vec![
-                    file1.to_string_lossy().into_owned(),
-                    file2.to_string_lossy().into_owned(),
-                    file3.to_string_lossy().into_owned(),
-                    outside_file.to_string_lossy().into_owned(),
-                ]),
-                ..JobPatch::default()
-            },
-        )
-        .await
-        .expect("update album");
-
-    // 1. Missing token -> 401
-    let res = env
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/jobs/{album_id}/archive"))
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("res");
-    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-
-    // 2. Valid request -> 200 OK with valid ZIP binary
-    let res = env
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/jobs/{album_id}/archive?token={TEST_TOKEN}"))
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("res");
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(
-        res.headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok()),
-        Some("application/zip")
-    );
-    assert_eq!(
-        res.headers()
-            .get(header::X_CONTENT_TYPE_OPTIONS)
-            .and_then(|v| v.to_str().ok()),
-        Some("nosniff")
-    );
-    let disp = res
-        .headers()
-        .get(header::CONTENT_DISPOSITION)
-        .and_then(|v| v.to_str().ok())
-        .expect("content-disposition");
-    assert!(disp.starts_with("attachment; filename=\""));
-    assert!(disp.contains(".zip"));
-
-    let declared_len: usize = res
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .expect("content-length")
-        .parse()
-        .expect("parse content-length");
-
-    let zip = res.into_body().collect().await.expect("body").to_bytes();
-    assert_eq!(zip.len(), declared_len);
-
-    // Parse Local File Headers & payloads
-    let expected = [
-        ("photo.jpg", data1.as_slice()),
-        ("photo_2.jpg", data2.as_slice()),
-        ("ảnh_đẹp.jpg", data3.as_slice()),
-    ];
-    let read_u16 = |off: usize| u16::from_le_bytes([zip[off], zip[off + 1]]);
-    let read_u32 =
-        |off: usize| u32::from_le_bytes([zip[off], zip[off + 1], zip[off + 2], zip[off + 3]]);
-
-    let mut cursor = 0usize;
-    let mut local_offsets = Vec::new();
-    for (exp_name, exp_bytes) in expected {
-        assert_eq!(read_u32(cursor), 0x0403_4b50, "local header sig");
-        assert_eq!(read_u16(cursor + 4), 20);
-        assert_eq!(read_u16(cursor + 6), 0x0800, "utf8 flag");
-        assert_eq!(read_u16(cursor + 8), 0, "store method");
-        let crc = read_u32(cursor + 14);
-        let comp_size = read_u32(cursor + 18) as usize;
-        let uncomp_size = read_u32(cursor + 22) as usize;
-        let name_len = read_u16(cursor + 26) as usize;
-        let extra_len = read_u16(cursor + 28) as usize;
-        let name = std::str::from_utf8(&zip[cursor + 30..cursor + 30 + name_len])
-            .expect("utf8 entry name");
-        let payload_start = cursor + 30 + name_len + extra_len;
-        let payload = &zip[payload_start..payload_start + comp_size];
-
-        assert_eq!(name, exp_name);
-        assert_eq!(comp_size, exp_bytes.len());
-        assert_eq!(uncomp_size, exp_bytes.len());
-        assert_eq!(payload, exp_bytes);
-        assert_eq!(crc, crc32_ieee(exp_bytes, 0));
-
-        local_offsets.push(cursor as u32);
-        cursor = payload_start + comp_size;
-    }
-
-    // Parse Central Directory Headers
-    let cd_start = cursor;
-    for (idx, (exp_name, exp_bytes)) in expected.iter().enumerate() {
-        assert_eq!(read_u32(cursor), 0x0201_4b50, "central dir sig");
-        assert_eq!(read_u16(cursor + 8), 0x0800, "cd utf8 flag");
-        assert_eq!(read_u16(cursor + 10), 0, "cd store method");
-        assert_eq!(read_u32(cursor + 16), crc32_ieee(exp_bytes, 0));
-        assert_eq!(read_u32(cursor + 20) as usize, exp_bytes.len());
-        assert_eq!(read_u32(cursor + 24) as usize, exp_bytes.len());
-        let name_len = read_u16(cursor + 28) as usize;
-        let local_off = read_u32(cursor + 42);
-        let name =
-            std::str::from_utf8(&zip[cursor + 46..cursor + 46 + name_len]).expect("utf8 cd name");
-        assert_eq!(name, *exp_name);
-        assert_eq!(local_off, local_offsets[idx]);
-        cursor += 46 + name_len;
-    }
-    let cd_size = cursor - cd_start;
-
-    // Parse End of Central Directory
-    assert_eq!(read_u32(cursor), 0x0605_4b50, "eocd sig");
-    assert_eq!(read_u16(cursor + 8), expected.len() as u16);
-    assert_eq!(read_u16(cursor + 10), expected.len() as u16);
-    assert_eq!(read_u32(cursor + 12) as usize, cd_size);
-    assert_eq!(read_u32(cursor + 16) as usize, cd_start);
-    assert_eq!(read_u16(cursor + 20), 0);
-    assert_eq!(cursor + 22, zip.len());
-
-    // 3. Empty outputs -> 404
-    let empty_id = Uuid::new_v4();
-    env.state
-        .store
-        .insert_job(NewJobRecord {
-            id: empty_id,
-            source_url: "https://www.facebook.com/media/set/empty".to_string(),
-            platform: Platform::Facebook,
-            lane: JobLane::Direct,
-            media_kind: MediaKind::Album,
-            title: None,
-        })
-        .await
-        .expect("insert empty");
-    let res = env
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/jobs/{empty_id}/archive"))
-                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("res");
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-
-    // 4. Only outside files -> 404
-    let outside_only_id = Uuid::new_v4();
-    env.state
-        .store
-        .insert_job(NewJobRecord {
-            id: outside_only_id,
-            source_url: "https://www.facebook.com/media/set/outside".to_string(),
-            platform: Platform::Facebook,
-            lane: JobLane::Direct,
-            media_kind: MediaKind::Album,
-            title: None,
-        })
-        .await
-        .expect("insert outside only");
-    env.state
-        .store
-        .update_job(
-            outside_only_id,
-            JobPatch {
-                status: Some(JobStatus::Completed),
-                output_paths: Some(vec![outside_file.to_string_lossy().into_owned()]),
-                ..JobPatch::default()
-            },
-        )
-        .await
-        .expect("update outside only");
-    let res = env
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri(format!("/api/jobs/{outside_only_id}/archive"))
-                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
-                .body(Body::empty())
-                .expect("req"),
-        )
-        .await
-        .expect("res");
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }

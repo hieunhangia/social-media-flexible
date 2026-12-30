@@ -27,7 +27,10 @@ use crate::core::models::JobPatch;
 use crate::core::models::JobStatus;
 use crate::core::models::MediaKind;
 use crate::core::models::NewJobRecord;
+use crate::core::models::StoredFile;
 use crate::core::models::detect_platform;
+use crate::core::models::now_epoch_ms;
+use crate::core::zip_store::compute_file_size_and_crc32;
 use crate::downloaders::DownloadRequest;
 use crate::downloaders::ManifestDownloadRequest;
 use crate::downloaders::ProgressCallback;
@@ -44,7 +47,10 @@ use crate::extractors::build_cookie_header_for_url;
 use crate::extractors::extract_direct;
 use crate::extractors::extract_with_gallery_dl;
 use crate::extractors::extract_with_ytdlp;
+use crate::storage::ObjectStorage;
 use crate::storage::SqliteStore;
+use crate::storage::UploadObjectRequest;
+use crate::storage::normalize_object_prefix;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const BROADCAST_INTERVAL: Duration = Duration::from_millis(250);
@@ -85,6 +91,7 @@ struct ActiveRun {
 struct JobManagerInner {
     config: AppConfig,
     store: SqliteStore,
+    object_storage: Arc<dyn ObjectStorage>,
     downloader: SegmentedDownloader,
     semaphore: Arc<Semaphore>,
     active_runs: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
@@ -106,6 +113,16 @@ impl Drop for ActiveCancelGuard {
         {
             guard.remove(&self.job_id);
         }
+    }
+}
+
+struct ScratchDirGuard {
+    path: PathBuf,
+}
+
+impl Drop for ScratchDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -142,6 +159,7 @@ impl JobManager {
     pub fn new(
         config: AppConfig,
         store: SqliteStore,
+        object_storage: Arc<dyn ObjectStorage>,
         downloader: SegmentedDownloader,
         max_concurrent: usize,
     ) -> Self {
@@ -150,6 +168,7 @@ impl JobManager {
             inner: Arc::new(JobManagerInner {
                 config,
                 store,
+                object_storage,
                 downloader,
                 semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
                 active_runs: Arc::new(Mutex::new(HashMap::new())),
@@ -166,8 +185,12 @@ impl JobManager {
         self.inner.store.list_jobs(limit, offset).await
     }
 
-    pub async fn list_terminal_jobs_with_outputs(&self) -> Result<Vec<Job>, AppError> {
-        self.inner.store.list_terminal_jobs_with_outputs().await
+    pub async fn list_jobs_with_stored_files(&self) -> Result<Vec<Job>, AppError> {
+        self.inner.store.list_jobs_with_stored_files().await
+    }
+
+    pub async fn list_active_stored_object_keys(&self) -> Result<Vec<String>, AppError> {
+        self.inner.store.list_active_stored_object_keys().await
     }
 
     pub async fn clear_job_outputs(&self, id: Uuid) -> Result<Option<Job>, AppError> {
@@ -177,7 +200,7 @@ impl JobManager {
             .update_job(
                 id,
                 JobPatch {
-                    output_paths: Some(Vec::new()),
+                    output_files: Some(Vec::new()),
                     ..JobPatch::default()
                 },
             )
@@ -293,6 +316,15 @@ impl JobManager {
             ));
         }
 
+        if !job.output_files.is_empty() {
+            let old_keys: Vec<String> = job
+                .output_files
+                .iter()
+                .map(|f| f.object_key.clone())
+                .collect();
+            let _ = self.inner.object_storage.delete_objects(&old_keys).await;
+        }
+
         let updated = self
             .inner
             .store
@@ -304,7 +336,8 @@ impl JobManager {
                     downloaded_bytes: Some(0),
                     total_bytes: Some(None),
                     speed_bps: Some(0),
-                    output_paths: Some(Vec::new()),
+                    output_files: Some(Vec::new()),
+                    expires_at_ms: Some(None),
                     error_message: Some(None),
                     ..JobPatch::default()
                 },
@@ -329,15 +362,22 @@ impl JobManager {
         Ok(updated)
     }
 
-    pub async fn delete_job(&self, id: Uuid, delete_files: bool) -> Result<(), AppError> {
+    pub async fn delete_job(&self, id: Uuid) -> Result<(), AppError> {
         let job = self.get_job(id).await?;
 
         if let Some(run) = self.remove_run(id) {
             run.cancel.cancel();
         }
 
-        if delete_files {
-            delete_job_files(&self.inner.config.download_dir, &job.output_paths).await;
+        if !job.output_files.is_empty() {
+            let keys: Vec<String> = job
+                .output_files
+                .iter()
+                .map(|f| f.object_key.clone())
+                .collect();
+            if let Err(err) = self.inner.object_storage.delete_objects(&keys).await {
+                tracing::warn!("Failed to delete objects for job {id}: {err}");
+            }
         }
 
         self.inner.store.delete_job(id).await?;
@@ -385,7 +425,7 @@ impl JobManager {
             run.cancel.cancel();
         }
 
-        cleanup_temp_artifacts(&self.inner.config.download_dir).await;
+        cleanup_temp_dir(&self.inner.config.temp_dir).await;
     }
 
     fn register_run(&self, id: Uuid, run_id: Uuid, cancel: CancelHandle) -> Option<ActiveRun> {
@@ -427,6 +467,18 @@ fn is_current_run(inner: &JobManagerInner, job_id: Uuid, run_id: Uuid) -> bool {
     guard
         .get(&job_id)
         .is_some_and(|entry| entry.run_id == run_id)
+}
+
+async fn rollback_uploaded_objects(inner: &JobManagerInner, keys: &[String]) {
+    if keys.is_empty() {
+        return;
+    }
+    if let Err(err) = inner.object_storage.delete_objects(keys).await {
+        tracing::warn!(
+            "Failed to roll back {} uploaded object(s): {err}",
+            keys.len()
+        );
+    }
 }
 
 async fn run_job(
@@ -562,24 +614,35 @@ async fn run_job(
         return;
     }
 
-    let target_dir = inner.config.download_dir.join(job.platform.as_str());
-    if let Err(err) = tokio::fs::create_dir_all(&target_dir).await {
+    let short_id = short_uuid(job.id);
+    let short_run = short_uuid(run_id);
+    let work_dir = inner
+        .config
+        .temp_dir
+        .join(format!("run_{short_id}_{short_run}"));
+    if let Err(err) = tokio::fs::create_dir_all(&work_dir).await {
         mark_failed(
             &inner,
             job.id,
             run_id,
-            format!("failed to create download directory: {err}"),
+            format!("failed to create scratch directory: {err}"),
         )
         .await;
         return;
     }
+    let scratch_guard = ScratchDirGuard {
+        path: work_dir.clone(),
+    };
 
     let total_items = extracted.items.len().max(1);
-    let mut output_paths = Vec::with_capacity(extracted.items.len());
-    let short_id = short_job_id(job.id);
+    let mut output_files = Vec::with_capacity(extracted.items.len());
+    let mut uploaded_keys: Vec<String> = Vec::with_capacity(extracted.items.len());
+    let mut total_uploaded_bytes: u64 = 0;
+    let key_prefix = normalize_object_prefix(&inner.config.s3_key_prefix);
 
     for (idx, item) in extracted.items.into_iter().enumerate() {
         if cancel.is_canceled() {
+            rollback_uploaded_objects(&inner, &uploaded_keys).await;
             mark_canceled(&inner, job.id, run_id).await;
             return;
         }
@@ -599,23 +662,25 @@ async fn run_job(
             {
                 job = updated;
             } else {
+                rollback_uploaded_objects(&inner, &uploaded_keys).await;
                 return;
             }
         }
 
-        let final_path = unique_file_path(&target_dir, &item.filename_stem, &item.output_ext);
+        let display_filename = build_display_filename(&item.filename_stem, &item.output_ext);
+        let local_path = work_dir.join(format!("item_{idx:03}_{display_filename}"));
 
         let result = if item.audio.is_some() {
             download_and_remux_item(
                 &inner,
                 &mut job,
                 run_id,
-                &target_dir,
+                &work_dir,
                 &short_id,
                 idx,
                 total_items,
                 item,
-                &final_path,
+                &local_path,
                 &cancel,
             )
             .await
@@ -627,39 +692,131 @@ async fn run_job(
                 idx,
                 total_items,
                 item,
-                &final_path,
+                &local_path,
                 &cancel,
             )
             .await
         };
 
         if let Err(err) = result {
+            rollback_uploaded_objects(&inner, &uploaded_keys).await;
             handle_job_error(&inner, job.id, run_id, &cancel, err).await;
             return;
         }
 
-        output_paths.push(final_path.to_string_lossy().into_owned());
+        if cancel.is_canceled() {
+            remove_file_if_exists(&local_path).await;
+            rollback_uploaded_objects(&inner, &uploaded_keys).await;
+            mark_canceled(&inner, job.id, run_id).await;
+            return;
+        }
+
+        // Transition to Uploading and push to Object Storage
+        if let Some(updated) = update_and_broadcast(
+            &inner,
+            job.id,
+            run_id,
+            JobPatch {
+                status: Some(JobStatus::Uploading),
+                speed_bps: Some(0),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        {
+            job = updated;
+        } else {
+            remove_file_if_exists(&local_path).await;
+            rollback_uploaded_objects(&inner, &uploaded_keys).await;
+            return;
+        }
+
+        let (size_bytes, crc32) = match compute_file_size_and_crc32(&local_path).await {
+            Ok(stats) => stats,
+            Err(err) => {
+                remove_file_if_exists(&local_path).await;
+                rollback_uploaded_objects(&inner, &uploaded_keys).await;
+                handle_job_error(&inner, job.id, run_id, &cancel, err).await;
+                return;
+            }
+        };
+
+        let content_type = mime_guess::from_path(&display_filename)
+            .first_or_octet_stream()
+            .as_ref()
+            .to_owned();
+        let safe_key_name = sanitize_object_key_segment(&display_filename);
+        let object_key = format!("{key_prefix}{}/{idx:03}_{safe_key_name}", job.id);
+
+        let upload_res = inner
+            .object_storage
+            .upload_file(
+                UploadObjectRequest {
+                    key: &object_key,
+                    file_path: &local_path,
+                    content_type: &content_type,
+                    download_filename: &display_filename,
+                    size_bytes,
+                },
+                cancel.clone(),
+            )
+            .await;
+
+        // Always remove local scratch file immediately after upload attempt.
+        remove_file_if_exists(&local_path).await;
+
+        if let Err(err) = upload_res {
+            rollback_uploaded_objects(&inner, &uploaded_keys).await;
+            handle_job_error(&inner, job.id, run_id, &cancel, err).await;
+            return;
+        }
+
+        total_uploaded_bytes = total_uploaded_bytes.saturating_add(size_bytes);
+        uploaded_keys.push(object_key.clone());
+        output_files.push(StoredFile {
+            object_key,
+            filename: display_filename,
+            content_type,
+            size_bytes,
+            crc32,
+        });
     }
 
+    drop(scratch_guard);
+    let _ = tokio::fs::remove_dir_all(&work_dir).await;
+
     if cancel.is_canceled() {
+        rollback_uploaded_objects(&inner, &uploaded_keys).await;
         mark_canceled(&inner, job.id, run_id).await;
         return;
     }
 
-    let _ = update_and_broadcast(
+    let ttl_ms = i64::try_from(inner.config.file_ttl_seconds)
+        .unwrap_or(3600)
+        .saturating_mul(1000);
+    let expires_at_ms = now_epoch_ms().saturating_add(ttl_ms);
+
+    let updated = update_and_broadcast(
         &inner,
         job.id,
         run_id,
         JobPatch {
             status: Some(JobStatus::Completed),
             progress_percent: Some(100.0),
+            downloaded_bytes: Some(total_uploaded_bytes),
+            total_bytes: Some(Some(total_uploaded_bytes)),
             speed_bps: Some(0),
-            output_paths: Some(output_paths),
+            output_files: Some(output_files),
+            expires_at_ms: Some(Some(expires_at_ms)),
             error_message: Some(None),
             ..JobPatch::default()
         },
     )
     .await;
+
+    if updated.is_none() {
+        rollback_uploaded_objects(&inner, &uploaded_keys).await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1020,34 +1177,49 @@ fn is_terminal(status: JobStatus) -> bool {
     )
 }
 
-fn short_job_id(id: Uuid) -> String {
+fn short_uuid(id: Uuid) -> String {
     let hex = id.simple().to_string();
     hex.chars().take(8).collect()
 }
 
-pub fn unique_file_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    let first_name = if ext.is_empty() {
-        stem.to_owned()
+fn build_display_filename(stem: &str, ext: &str) -> String {
+    let cleaned_stem: String = stem
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | '\0' | '\r' | '\n'))
+        .collect();
+    let base_stem = if cleaned_stem.trim().is_empty() {
+        "media".to_owned()
     } else {
-        format!("{stem}.{ext}")
+        cleaned_stem.trim().to_owned()
     };
-    let first = dir.join(first_name);
-    if !first.exists() {
-        return first;
+    let cleaned_ext = ext
+        .trim()
+        .trim_start_matches('.')
+        .replace(['/', '\\', '\0', '\r', '\n'], "");
+    if cleaned_ext.is_empty() {
+        base_stem
+    } else {
+        format!("{base_stem}.{cleaned_ext}")
     }
+}
 
-    let mut counter: u32 = 2;
-    loop {
-        let candidate_name = if ext.is_empty() {
-            format!("{stem}_{counter}")
-        } else {
-            format!("{stem}_{counter}.{ext}")
-        };
-        let candidate = dir.join(candidate_name);
-        if !candidate.exists() {
-            return candidate;
-        }
-        counter = counter.saturating_add(1);
+fn sanitize_object_key_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    let limited: String = trimmed.chars().take(120).collect();
+    if limited.is_empty() {
+        "media".to_owned()
+    } else {
+        limited
     }
 }
 
@@ -1066,8 +1238,8 @@ async fn remove_file_if_exists(path: &Path) {
     }
 }
 
-pub async fn cleanup_temp_artifacts(download_dir: &Path) -> usize {
-    let Ok(mut entries) = tokio::fs::read_dir(download_dir).await else {
+pub async fn cleanup_temp_dir(temp_dir: &Path) -> usize {
+    let Ok(mut entries) = tokio::fs::read_dir(temp_dir).await else {
         return 0;
     };
 
@@ -1077,51 +1249,14 @@ pub async fn cleanup_temp_artifacts(download_dir: &Path) -> usize {
             continue;
         };
         let path = entry.path();
-        if ft.is_file() {
-            if is_temp_artifact_name(&entry.file_name().to_string_lossy())
-                && tokio::fs::remove_file(&path).await.is_ok()
-            {
+        if ft.is_dir() {
+            if tokio::fs::remove_dir_all(&path).await.is_ok() {
                 removed = removed.saturating_add(1);
             }
-        } else if ft.is_dir() {
-            let Ok(mut sub_entries) = tokio::fs::read_dir(&path).await else {
-                continue;
-            };
-            while let Ok(Some(sub_entry)) = sub_entries.next_entry().await {
-                let Ok(sub_ft) = sub_entry.file_type().await else {
-                    continue;
-                };
-                if sub_ft.is_file()
-                    && is_temp_artifact_name(&sub_entry.file_name().to_string_lossy())
-                    && tokio::fs::remove_file(sub_entry.path()).await.is_ok()
-                {
-                    removed = removed.saturating_add(1);
-                }
-            }
+        } else if tokio::fs::remove_file(&path).await.is_ok() {
+            removed = removed.saturating_add(1);
         }
     }
 
     removed
-}
-
-pub(crate) fn is_temp_artifact_name(name: &str) -> bool {
-    name.ends_with(".part")
-        || name.contains(".remuxing.")
-        || (name.starts_with('.') && (name.contains("_v.") || name.contains("_a.")))
-}
-
-async fn delete_job_files(download_dir: &Path, output_paths: &[String]) {
-    let Ok(canon_root) = tokio::fs::canonicalize(download_dir).await else {
-        return;
-    };
-
-    for raw in output_paths {
-        let path = Path::new(raw);
-        let Ok(canon_file) = tokio::fs::canonicalize(path).await else {
-            continue;
-        };
-        if canon_file.starts_with(&canon_root) {
-            remove_file_if_exists(&canon_file).await;
-        }
-    }
 }

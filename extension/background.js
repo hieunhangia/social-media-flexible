@@ -6,6 +6,7 @@ import {
   cookieDomainsForUrl,
   isHttpUrl,
   normalizeServerUrl,
+  resolveDownloadUrl,
   toBackendCookieItems,
 } from "./shared.js";
 
@@ -226,11 +227,19 @@ async function watchJobForAutoDownload(config, jobId) {
       const job = result.data;
       const status = job?.status;
       if (status === "completed") {
-        const target = buildServerDownloadTarget(config.serverUrl, config.apiToken, job);
+        const target = buildServerDownloadTarget(config.serverUrl, job);
         if (target && ext.downloads?.download) {
+          const linkRes = await callServer(config, target.linkPath);
+          if (!linkRes.ok) {
+            return;
+          }
+          const downloadUrl = resolveDownloadUrl(config.serverUrl, linkRes.data?.url);
+          if (!downloadUrl) {
+            return;
+          }
           try {
             await ext.downloads.download({
-              url: target.url,
+              url: downloadUrl,
               filename: target.filename,
               saveAs: false,
             });

@@ -67,12 +67,12 @@ pub fn build_router(state: AppState) -> Router {
             get(api::jobs::get_job).delete(api::jobs::delete_job),
         )
         .route(
-            "/api/jobs/{id}/files/{index}",
-            get(api::jobs::download_job_file),
+            "/api/jobs/{id}/files/{index}/link",
+            get(api::jobs::get_job_file_link),
         )
         .route(
-            "/api/jobs/{id}/archive",
-            get(api::jobs::download_job_archive),
+            "/api/jobs/{id}/archive/link",
+            get(api::jobs::get_job_archive_link),
         )
         .route("/api/jobs/{id}/cancel", post(api::jobs::cancel_job))
         .route("/api/jobs/{id}/retry", post(api::jobs::retry_job))
@@ -84,6 +84,11 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/api/health", get(health))
+        .route(
+            "/dl/file/{id}/{index}",
+            get(api::jobs::download_signed_file),
+        )
+        .route("/dl/archive/{id}", get(api::jobs::download_signed_archive))
         .route("/", get(index_handler))
         .route("/static/{*path}", get(static_handler))
         .merge(protected_api)

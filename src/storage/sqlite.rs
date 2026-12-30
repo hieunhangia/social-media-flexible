@@ -17,6 +17,7 @@ use crate::core::models::JobStatus;
 use crate::core::models::MediaKind;
 use crate::core::models::NewJobRecord;
 use crate::core::models::Platform;
+use crate::core::models::StoredFile;
 use crate::core::models::now_epoch_ms;
 
 const SCHEMA_SQL: &str = "
@@ -37,19 +38,21 @@ CREATE TABLE IF NOT EXISTS jobs (
     downloaded_bytes INTEGER NOT NULL DEFAULT 0,
     total_bytes INTEGER,
     speed_bps INTEGER NOT NULL DEFAULT 0,
-    output_paths_json TEXT NOT NULL DEFAULT '[]',
+    output_files_json TEXT NOT NULL DEFAULT '[]',
+    expires_at_ms INTEGER,
     error_message TEXT,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON jobs(created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_jobs_expires_at ON jobs(expires_at_ms);
 ";
 
 const SELECT_JOB_COLUMNS: &str = "
     id, source_url, platform, lane, media_kind, title, status,
     progress_percent, downloaded_bytes, total_bytes, speed_bps,
-    output_paths_json, error_message, created_at_ms, updated_at_ms
+    output_files_json, expires_at_ms, error_message, created_at_ms, updated_at_ms
 ";
 
 #[derive(Clone)]
@@ -114,21 +117,22 @@ impl SqliteStore {
                 downloaded_bytes: 0,
                 total_bytes: None,
                 speed_bps: 0,
-                output_paths: Vec::new(),
+                output_files: Vec::new(),
+                expires_at_ms: None,
                 error_message: None,
                 created_at_ms: now,
                 updated_at_ms: now,
             };
 
-            let output_paths_json = serde_json::to_string(&job.output_paths)
-                .map_err(|e| AppError::Storage(format!("failed to serialize output_paths: {e}")))?;
+            let output_files_json = serde_json::to_string(&job.output_files)
+                .map_err(|e| AppError::Storage(format!("failed to serialize output_files: {e}")))?;
 
             conn.execute(
                 "INSERT INTO jobs (
                     id, source_url, platform, lane, media_kind, title, status,
                     progress_percent, downloaded_bytes, total_bytes, speed_bps,
-                    output_paths_json, error_message, created_at_ms, updated_at_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    output_files_json, expires_at_ms, error_message, created_at_ms, updated_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     job.id.to_string(),
                     job.source_url,
@@ -141,7 +145,8 @@ impl SqliteStore {
                     u64_to_i64(job.downloaded_bytes),
                     job.total_bytes.map(u64_to_i64),
                     u64_to_i64(job.speed_bps),
-                    output_paths_json,
+                    output_files_json,
+                    job.expires_at_ms,
                     job.error_message,
                     job.created_at_ms,
                     job.updated_at_ms,
@@ -184,17 +189,17 @@ impl SqliteStore {
         .await
     }
 
-    pub async fn list_terminal_jobs_with_outputs(&self) -> Result<Vec<Job>, AppError> {
+    pub async fn list_jobs_with_stored_files(&self) -> Result<Vec<Job>, AppError> {
         self.run_blocking(|conn| {
             let sql = format!(
                 "SELECT {SELECT_JOB_COLUMNS} FROM jobs
-                 WHERE status IN ('completed', 'failed', 'canceled')
-                   AND output_paths_json != '[]'
-                 ORDER BY updated_at_ms ASC, created_at_ms ASC"
+                 WHERE status = 'completed'
+                   AND output_files_json != '[]'
+                 ORDER BY expires_at_ms ASC, created_at_ms ASC"
             );
             let mut stmt = conn.prepare(&sql).map_err(|e| {
                 AppError::Storage(format!(
-                    "failed to prepare list_terminal_jobs_with_outputs: {e}"
+                    "failed to prepare list_jobs_with_stored_files: {e}"
                 ))
             })?;
 
@@ -208,6 +213,42 @@ impl SqliteStore {
                 jobs.push(raw.into_job()?);
             }
             Ok(jobs)
+        })
+        .await
+    }
+
+    pub async fn list_active_stored_object_keys(&self) -> Result<Vec<String>, AppError> {
+        self.run_blocking(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT output_files_json FROM jobs
+                     WHERE status NOT IN ('completed', 'failed', 'canceled')
+                       AND output_files_json != '[]'",
+                )
+                .map_err(|e| {
+                    AppError::Storage(format!(
+                        "failed to prepare list_active_stored_object_keys: {e}"
+                    ))
+                })?;
+
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| {
+                    AppError::Storage(format!("failed to query active job objects: {e}"))
+                })?;
+
+            let mut keys = Vec::new();
+            for row in rows {
+                let raw =
+                    row.map_err(|e| AppError::Storage(format!("failed to read row: {e}")))?;
+                let files: Vec<StoredFile> = serde_json::from_str(&raw).map_err(|e| {
+                    AppError::Storage(format!("invalid output_files_json on active job: {e}"))
+                })?;
+                for file in files {
+                    keys.push(file.object_key);
+                }
+            }
+            Ok(keys)
         })
         .await
     }
@@ -238,8 +279,11 @@ impl SqliteStore {
             if let Some(speed_bps) = patch.speed_bps {
                 job.speed_bps = speed_bps;
             }
-            if let Some(output_paths) = patch.output_paths {
-                job.output_paths = output_paths;
+            if let Some(output_files) = patch.output_files {
+                job.output_files = output_files;
+            }
+            if let Some(expires_at_ms) = patch.expires_at_ms {
+                job.expires_at_ms = expires_at_ms;
             }
             if let Some(error_message) = patch.error_message {
                 job.error_message = error_message;
@@ -247,8 +291,8 @@ impl SqliteStore {
 
             job.updated_at_ms = now_epoch_ms();
 
-            let output_paths_json = serde_json::to_string(&job.output_paths)
-                .map_err(|e| AppError::Storage(format!("failed to serialize output_paths: {e}")))?;
+            let output_files_json = serde_json::to_string(&job.output_files)
+                .map_err(|e| AppError::Storage(format!("failed to serialize output_files: {e}")))?;
 
             let updated = conn
                 .execute(
@@ -260,9 +304,10 @@ impl SqliteStore {
                         downloaded_bytes = ?6,
                         total_bytes = ?7,
                         speed_bps = ?8,
-                        output_paths_json = ?9,
-                        error_message = ?10,
-                        updated_at_ms = ?11
+                        output_files_json = ?9,
+                        expires_at_ms = ?10,
+                        error_message = ?11,
+                        updated_at_ms = ?12
                      WHERE id = ?1",
                     params![
                         job.id.to_string(),
@@ -273,7 +318,8 @@ impl SqliteStore {
                         u64_to_i64(job.downloaded_bytes),
                         job.total_bytes.map(u64_to_i64),
                         u64_to_i64(job.speed_bps),
-                        output_paths_json,
+                        output_files_json,
+                        job.expires_at_ms,
                         job.error_message,
                         job.updated_at_ms,
                     ],
@@ -308,7 +354,7 @@ impl SqliteStore {
                      SET status = 'failed',
                          error_message = 'Interrupted by server restart',
                          updated_at_ms = ?1
-                     WHERE status IN ('queued', 'extracting', 'downloading', 'remuxing')",
+                     WHERE status IN ('queued', 'extracting', 'downloading', 'remuxing', 'uploading')",
                     params![now],
                 )
                 .map_err(|e| {
@@ -346,7 +392,8 @@ struct RawJobRow {
     downloaded_bytes: i64,
     total_bytes: Option<i64>,
     speed_bps: i64,
-    output_paths_json: String,
+    output_files_json: String,
+    expires_at_ms: Option<i64>,
     error_message: Option<String>,
     created_at_ms: i64,
     updated_at_ms: i64,
@@ -366,9 +413,9 @@ impl RawJobRow {
             .map(|v| i64_to_u64(v, "total_bytes"))
             .transpose()?;
         let speed_bps = i64_to_u64(self.speed_bps, "speed_bps")?;
-        let output_paths: Vec<String> =
-            serde_json::from_str(&self.output_paths_json).map_err(|e| {
-                AppError::Storage(format!("invalid output_paths_json for job {id}: {e}"))
+        let output_files: Vec<StoredFile> =
+            serde_json::from_str(&self.output_files_json).map_err(|e| {
+                AppError::Storage(format!("invalid output_files_json for job {id}: {e}"))
             })?;
 
         Ok(Job {
@@ -383,7 +430,8 @@ impl RawJobRow {
             downloaded_bytes,
             total_bytes,
             speed_bps,
-            output_paths,
+            output_files,
+            expires_at_ms: self.expires_at_ms,
             error_message: self.error_message,
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.updated_at_ms,
@@ -404,10 +452,11 @@ fn row_to_raw_job(row: &Row<'_>) -> rusqlite::Result<RawJobRow> {
         downloaded_bytes: row.get(8)?,
         total_bytes: row.get(9)?,
         speed_bps: row.get(10)?,
-        output_paths_json: row.get(11)?,
-        error_message: row.get(12)?,
-        created_at_ms: row.get(13)?,
-        updated_at_ms: row.get(14)?,
+        output_files_json: row.get(11)?,
+        expires_at_ms: row.get(12)?,
+        error_message: row.get(13)?,
+        created_at_ms: row.get(14)?,
+        updated_at_ms: row.get(15)?,
     })
 }
 

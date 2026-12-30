@@ -9,7 +9,7 @@ use tokio::process::Command;
 
 use crate::api::state::AppState;
 use crate::core::error::AppError;
-use crate::core::retention::calculate_download_dir_bytes;
+use crate::core::retention::calculate_storage_usage;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -32,15 +32,21 @@ pub struct BinariesStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageStatus {
+    pub provider: String,
+    pub endpoint: String,
+    pub public_endpoint: Option<String>,
+    pub bucket: String,
+    pub healthy: bool,
+    pub error: Option<String>,
+    pub object_count: usize,
     pub used_bytes: u64,
     pub max_storage_mb: u64,
-    pub file_ttl_hours: u64,
+    pub file_ttl_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SystemStatusResponse {
     pub version: &'static str,
-    pub download_dir: String,
     pub binaries: BinariesStatus,
     pub storage: StorageStatus,
 }
@@ -84,17 +90,28 @@ pub async fn probe_binary(program: &str, version_arg: &str) -> BinaryStatus {
 }
 
 pub async fn system_status(State(state): State<AppState>) -> Json<SystemStatusResponse> {
-    let (yt_dlp, gallery_dl, ffmpeg, deno, used_bytes) = tokio::join!(
+    let (yt_dlp, gallery_dl, ffmpeg, deno, storage_info, usage_res) = tokio::join!(
         probe_binary(&state.config.ytdlp_path, "--version"),
         probe_binary(&state.config.gallery_dl_path, "--version"),
         probe_binary(&state.config.ffmpeg_path, "-version"),
         probe_binary(&state.config.deno_path, "--version"),
-        calculate_download_dir_bytes(&state.config.download_dir),
+        state.object_storage.health_check(),
+        calculate_storage_usage(
+            state.object_storage.as_ref(),
+            &state.config.s3_key_prefix,
+        ),
     );
+
+    let (used_bytes, object_count) = match usage_res {
+        Ok(usage) => usage,
+        Err(err) => {
+            tracing::warn!("Failed to calculate object storage usage: {err}");
+            (0, 0)
+        }
+    };
 
     Json(SystemStatusResponse {
         version: env!("CARGO_PKG_VERSION"),
-        download_dir: state.config.download_dir.to_string_lossy().into_owned(),
         binaries: BinariesStatus {
             yt_dlp,
             gallery_dl,
@@ -102,9 +119,16 @@ pub async fn system_status(State(state): State<AppState>) -> Json<SystemStatusRe
             deno,
         },
         storage: StorageStatus {
+            provider: storage_info.provider,
+            endpoint: storage_info.endpoint,
+            public_endpoint: storage_info.public_endpoint,
+            bucket: storage_info.bucket,
+            healthy: storage_info.healthy,
+            error: storage_info.error,
+            object_count,
             used_bytes,
             max_storage_mb: state.config.max_storage_mb,
-            file_ttl_hours: state.config.file_ttl_hours,
+            file_ttl_seconds: state.config.file_ttl_seconds,
         },
     })
 }

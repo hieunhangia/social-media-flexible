@@ -1,4 +1,5 @@
-use std::path::Path as StdPath;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
@@ -12,15 +13,20 @@ use axum::http::header;
 use axum::response::Response;
 use serde::Deserialize;
 use serde::Serialize;
-use tower_http::services::ServeFile;
 use uuid::Uuid;
 
 use crate::api::state::AppState;
 use crate::core::error::AppError;
 use crate::core::manager::CreateJobInput;
 use crate::core::models::Job;
-use crate::core::zip_store::prepare_zip_entries;
-use crate::core::zip_store::stream_zip_archive;
+use crate::core::models::now_epoch_ms;
+use crate::core::signed_link::LinkTarget;
+use crate::core::signed_link::sign_link;
+use crate::core::signed_link::verify_link;
+use crate::core::zip_store::prepare_zip_entries_from_stored_files;
+use crate::core::zip_store::stream_zip_archive_from_storage;
+use crate::storage::PresignGetRequest;
+use crate::storage::build_content_disposition_string;
 
 #[derive(Debug, Deserialize)]
 pub struct ListJobsQuery {
@@ -33,15 +39,27 @@ pub struct ListJobsResponse {
     pub jobs: Vec<Job>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct DeleteJobQuery {
-    pub delete_files: Option<bool>,
-}
-
 #[derive(Debug, Serialize)]
 pub struct DeleteJobResponse {
     pub deleted: bool,
     pub id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SignedDownloadQuery {
+    pub exp: i64,
+    pub sig: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DownloadLinkResponse {
+    pub url: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    pub expires_at_ms: i64,
+    pub expires_in_seconds: u64,
+    pub mode: &'static str,
 }
 
 pub async fn create_job(
@@ -89,89 +107,200 @@ pub async fn retry_job(
 pub async fn delete_job(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    Query(query): Query<DeleteJobQuery>,
 ) -> Result<Json<DeleteJobResponse>, AppError> {
-    let delete_files = query.delete_files.unwrap_or(false);
-    state.manager.delete_job(id, delete_files).await?;
+    state.manager.delete_job(id).await?;
     Ok(Json(DeleteJobResponse { deleted: true, id }))
 }
 
-pub async fn download_job_file(
+pub async fn get_job_file_link(
     State(state): State<AppState>,
     Path((id, index)): Path<(Uuid, usize)>,
+) -> Result<Json<DownloadLinkResponse>, AppError> {
+    let job = state.manager.get_job(id).await?;
+    let (expires_at_ms, remaining_secs) =
+        ensure_job_not_expired(&job, state.config.file_ttl_seconds)?;
+    let file = job
+        .output_files
+        .get(index)
+        .ok_or_else(|| AppError::NotFound("file not available".to_owned()))?;
+
+    let presigned = state
+        .object_storage
+        .presign_get(PresignGetRequest {
+            key: &file.object_key,
+            download_filename: &file.filename,
+            content_type: &file.content_type,
+            expires_in: Duration::from_secs(remaining_secs),
+        })
+        .await?;
+
+    if let Some(url) = presigned {
+        return Ok(Json(DownloadLinkResponse {
+            url,
+            filename: file.filename.clone(),
+            content_type: file.content_type.clone(),
+            size_bytes: file.size_bytes,
+            expires_at_ms,
+            expires_in_seconds: remaining_secs,
+            mode: "presigned_s3",
+        }));
+    }
+
+    let exp_secs = compute_exp_secs(expires_at_ms);
+    let sig = sign_link(
+        &state.config.api_token,
+        LinkTarget::File { job_id: id, index },
+        exp_secs,
+    );
+    let url = format_signed_url(
+        state.config.public_base_url.as_deref(),
+        &format!("/dl/file/{id}/{index}"),
+        exp_secs,
+        &sig,
+    );
+
+    Ok(Json(DownloadLinkResponse {
+        url,
+        filename: file.filename.clone(),
+        content_type: file.content_type.clone(),
+        size_bytes: file.size_bytes,
+        expires_at_ms,
+        expires_in_seconds: remaining_secs,
+        mode: "signed_proxy",
+    }))
+}
+
+pub async fn get_job_archive_link(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<DownloadLinkResponse>, AppError> {
+    let job = state.manager.get_job(id).await?;
+    let (expires_at_ms, remaining_secs) =
+        ensure_job_not_expired(&job, state.config.file_ttl_seconds)?;
+    let (_, content_length) = prepare_zip_entries_from_stored_files(&job.output_files)?;
+    let archive_name = build_archive_name(&job, id);
+
+    let exp_secs = compute_exp_secs(expires_at_ms);
+    let sig = sign_link(
+        &state.config.api_token,
+        LinkTarget::Archive { job_id: id },
+        exp_secs,
+    );
+    let url = format_signed_url(
+        state.config.public_base_url.as_deref(),
+        &format!("/dl/archive/{id}"),
+        exp_secs,
+        &sig,
+    );
+
+    Ok(Json(DownloadLinkResponse {
+        url,
+        filename: archive_name,
+        content_type: "application/zip".to_owned(),
+        size_bytes: content_length,
+        expires_at_ms,
+        expires_in_seconds: remaining_secs,
+        mode: "signed_proxy",
+    }))
+}
+
+pub async fn download_signed_file(
+    State(state): State<AppState>,
+    Path((id, index)): Path<(Uuid, usize)>,
+    Query(query): Query<SignedDownloadQuery>,
     req: Request,
 ) -> Result<Response, AppError> {
+    verify_link(
+        &state.config.api_token,
+        LinkTarget::File { job_id: id, index },
+        query.exp,
+        &query.sig,
+    )?;
+    let range_header = req
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok());
+
     let job = state.manager.get_job(id).await?;
-    let raw_path = job
-        .output_paths
+    ensure_job_not_expired(&job, state.config.file_ttl_seconds)?;
+    let file = job
+        .output_files
         .get(index)
-        .ok_or_else(|| AppError::NotFound("file not available".to_string()))?;
+        .ok_or_else(|| AppError::NotFound("file not available".to_owned()))?;
 
-    let canon_root = tokio::fs::canonicalize(&state.config.download_dir)
-        .await
-        .map_err(|_| AppError::NotFound("file not available".to_string()))?;
-    let canon_file = tokio::fs::canonicalize(StdPath::new(raw_path))
-        .await
-        .map_err(|_| AppError::NotFound("file not available".to_string()))?;
+    let fetched = state
+        .object_storage
+        .get_object(&file.object_key, range_header)
+        .await?;
 
-    if !canon_file.starts_with(&canon_root) {
-        return Err(AppError::NotFound("file not available".to_string()));
+    let mut response = Response::new(Body::from_stream(fetched.stream));
+    *response.status_mut() = if fetched.is_partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+
+    let content_type = fetched
+        .content_type
+        .as_deref()
+        .unwrap_or(&file.content_type);
+    if let Ok(ct) = HeaderValue::from_str(content_type) {
+        response.headers_mut().insert(header::CONTENT_TYPE, ct);
     }
-
-    let is_file = tokio::fs::metadata(&canon_file)
-        .await
-        .map(|m| m.is_file())
-        .unwrap_or(false);
-    if !is_file {
-        return Err(AppError::NotFound("file not available".to_string()));
+    if let Some(len) = fetched.content_length
+        && let Ok(len_header) = HeaderValue::from_str(&len.to_string())
+    {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, len_header);
     }
-
-    let mut service = ServeFile::new(&canon_file);
-    let res = service
-        .try_call(req)
-        .await
-        .map_err(|err| AppError::Internal(format!("failed to stream file: {err}")))?;
-
-    let mut response = res.map(Body::new);
-    if response.status().is_success() {
-        let raw_name = canon_file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("download");
-        if let Some(disposition) = build_content_disposition(raw_name) {
-            response
-                .headers_mut()
-                .insert(header::CONTENT_DISPOSITION, disposition);
-        }
-        response.headers_mut().insert(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
+    if let Some(ref cr) = fetched.content_range
+        && let Ok(cr_header) = HeaderValue::from_str(cr)
+    {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_RANGE, cr_header);
     }
+    response
+        .headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+
+    let disp_str = build_content_disposition_string(&file.filename);
+    if let Ok(disposition) = HeaderValue::from_str(&disp_str) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, disposition);
+    }
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
 
     Ok(response)
 }
 
-pub async fn download_job_archive(
+pub async fn download_signed_archive(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    Query(query): Query<SignedDownloadQuery>,
 ) -> Result<Response, AppError> {
+    verify_link(
+        &state.config.api_token,
+        LinkTarget::Archive { job_id: id },
+        query.exp,
+        &query.sig,
+    )?;
+
     let job = state.manager.get_job(id).await?;
-    let (entries, content_length) =
-        prepare_zip_entries(&state.config.download_dir, &job.output_paths).await?;
+    ensure_job_not_expired(&job, state.config.file_ttl_seconds)?;
+    let (entries, content_length) = prepare_zip_entries_from_stored_files(&job.output_files)?;
+    let archive_name = build_archive_name(&job, id);
 
-    let archive_stem = job
-        .title
-        .as_deref()
-        .map(sanitize_archive_stem)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            let short_id: String = id.simple().to_string().chars().take(8).collect();
-            format!("album_{short_id}")
-        });
-    let archive_name = format!("{archive_stem}.zip");
-
-    let body = stream_zip_archive(entries);
+    let body = stream_zip_archive_from_storage(Arc::clone(&state.object_storage), entries);
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
@@ -183,7 +312,8 @@ pub async fn download_job_archive(
             .headers_mut()
             .insert(header::CONTENT_LENGTH, len_header);
     }
-    if let Some(disposition) = build_content_disposition(&archive_name) {
+    let disp_str = build_content_disposition_string(&archive_name);
+    if let Ok(disposition) = HeaderValue::from_str(&disp_str) {
         response
             .headers_mut()
             .insert(header::CONTENT_DISPOSITION, disposition);
@@ -192,8 +322,53 @@ pub async fn download_job_archive(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
 
     Ok(response)
+}
+
+fn ensure_job_not_expired(job: &Job, file_ttl_seconds: u64) -> Result<(i64, u64), AppError> {
+    let Some(expires_at_ms) = job.expires_at_ms else {
+        return Err(AppError::NotFound("file not available".to_owned()));
+    };
+    let now = now_epoch_ms();
+    if now >= expires_at_ms {
+        return Err(AppError::Gone(
+            "file and download link have expired".to_owned(),
+        ));
+    }
+    let remaining_ms = expires_at_ms.saturating_sub(now);
+    let remaining_secs = ((remaining_ms + 999) / 1000).max(1) as u64;
+    let clamped = remaining_secs.min(file_ttl_seconds.max(1));
+    Ok((expires_at_ms, clamped))
+}
+
+fn compute_exp_secs(expires_at_ms: i64) -> i64 {
+    let ceil_secs = (expires_at_ms.saturating_add(999)) / 1000;
+    ceil_secs.max((now_epoch_ms() / 1000).saturating_add(1))
+}
+
+fn format_signed_url(base: Option<&str>, path: &str, exp_secs: i64, sig: &str) -> String {
+    match base {
+        Some(origin) => format!("{origin}{path}?exp={exp_secs}&sig={sig}"),
+        None => format!("{path}?exp={exp_secs}&sig={sig}"),
+    }
+}
+
+fn build_archive_name(job: &Job, id: Uuid) -> String {
+    let archive_stem = job
+        .title
+        .as_deref()
+        .map(sanitize_archive_stem)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let short_id: String = id.simple().to_string().chars().take(8).collect();
+            format!("album_{short_id}")
+        });
+    format!("{archive_stem}.zip")
 }
 
 fn sanitize_archive_stem(raw: &str) -> String {
@@ -214,50 +389,4 @@ fn sanitize_archive_stem(raw: &str) -> String {
         .chars()
         .take(120)
         .collect()
-}
-
-fn build_content_disposition(raw_name: &str) -> Option<HeaderValue> {
-    let cleaned: String = raw_name
-        .chars()
-        .filter(|c| !matches!(c, '\r' | '\n' | '"' | '\\' | '/'))
-        .collect();
-    let display_name = if cleaned.trim().is_empty() {
-        "download".to_string()
-    } else {
-        cleaned
-    };
-
-    let ascii_safe: String = display_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_graphic() || c == ' ' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let encoded = percent_encode_rfc5987(&display_name);
-    let value = format!("attachment; filename=\"{ascii_safe}\"; filename*=UTF-8''{encoded}");
-    HeaderValue::from_str(&value).ok()
-}
-
-fn percent_encode_rfc5987(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        let is_attr_char = b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-            );
-        if is_attr_char {
-            out.push(char::from(b));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 0x0f)]));
-        }
-    }
-    out
 }

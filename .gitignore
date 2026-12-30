@@ -5,7 +5,6 @@
 # Env & local runtime data
 .env
 data/
-downloads/
 bin/
 *.db
 *.db-wal

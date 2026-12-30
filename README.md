@@ -1,73 +1,85 @@
 # social-media-flexible
 
-Công cụ tải video và ảnh từ Facebook, Instagram, TikTok để bạn tự chạy trên VPS Linux của mình.
+Công cụ tải video và ảnh từ Facebook, Instagram, TikTok để bạn tự chạy trên VPS Linux.
 
-Toàn bộ phần máy chủ được gói gọn trong **1 file chạy Rust duy nhất** (dùng `axum`, `tokio`, `reqwest`, `rusqlite`, `rust-embed`), đi kèm sẵn các công cụ hỗ trợ tải media (`yt-dlp` có `curl_cffi`, `deno`, `gallery-dl`, `ffmpeg`), có sẵn giao diện web và tiện ích mở rộng (extension) cho cả trình duyệt nhân Chromium lẫn Firefox.
+Toàn bộ máy chủ API được gói gọn trong **1 file chạy Rust duy nhất** (`axum`, `tokio`, `reqwest`, `aws-sdk-s3`, `rusqlite`, `rust-embed`), đi kèm `yt-dlp`, `deno`, `gallery-dl`, `ffmpeg`, giao diện web nhúng sẵn và tiện ích mở rộng (extension) cho trình duyệt nhân Chromium & Firefox.
 
-Dự án được thiết kế để triển khai nhanh bằng **Coolify** (Docker) trên VPS ARM64 (`aarch64`) hoặc AMD64 (`x86_64`), kết hợp với **Cloudflare Tunnel** để truy cập qua HTTPS an toàn.
+Toàn bộ file media sau khi tải được đẩy thẳng lên **Object Storage chuẩn S3** — mặc định đi kèm container **SeaweedFS (`chrislusf/seaweedfs`)** ổn định, Apache 2.0, hỗ trợ multi-arch (`linux/amd64`, `linux/arm64`) và **TTL gốc theo giờ/phút** (`60m`). Mọi file và liên kết tải đều **tự động hết hạn sau đúng 1 tiếng (3600 giây)** và bị xóa tự động khỏi hệ thống.
 
-## Cách hoạt động
+> **Vì sao chọn SeaweedFS thay vì MinIO?** Phiên bản cộng đồng `minio/minio` đã ngừng bảo trì và bị gỡ khỏi Docker Hub. SeaweedFS có hơn 10 năm thực chiến, image Docker đa kiến trúc gọn nhẹ (`weed mini`), hỗ trợ S3 SigV4 đầy đủ, và đặc biệt hỗ trợ native TTL theo phút/giờ (`60m` / `1h`) trực tiếp ở tầng lưu trữ. Ngoài ra vì app giao tiếp qua chuẩn S3 (`aws-sdk-s3`), bạn có thể đổi sang bất kỳ kho S3 nào khác (RustFS, Garage, Cloudflare R2, AWS S3) chỉ bằng biến môi trường.
 
-- **Gọn nhẹ trong một file chạy:** Ứng dụng Rust nhúng sẵn giao diện web (từ thư mục `web/`) và lưu trạng thái các lượt tải vào cơ sở dữ liệu SQLite đặt tại `/data`.
-- **Hai chế độ tải linh hoạt:**
-  - *Tải trực tiếp (Direct lane):* Tải nhanh nhiều luồng với các link media trực tiếp, và có thể ghép hình/tiếng bằng `ffmpeg` mà không làm giảm chất lượng.
-  - *Tải qua công cụ máy chủ (Server lane):* Dùng `yt-dlp` (có sẵn `curl_cffi` giả lập trình duyệt và `deno` chạy JavaScript) cùng `gallery-dl` (cài trong môi trường Python riêng tại `/app/venv`) để xử lý link bài viết, reels và album ảnh.
-- **Tải file mượt, không tốn ổ cứng gấp đôi:** Hỗ trợ tải tiếp/tua video (HTTP Range) cho từng file lẻ, còn với album nhiều file sẽ được gom thành file `.zip` vừa nén vừa gửi thẳng về trình duyệt.
-- **Tự động dọn dẹp:** Ứng dụng chạy định kỳ để xóa file hết hạn (`FILE_TTL_HOURS`) hoặc khi dung lượng vượt mức giới hạn (`MAX_STORAGE_MB`). Khi khởi động lại hoặc tắt server (`SIGTERM`), các tác vụ đang chạy dở sẽ được hủy gọn gàng và dọn sạch file tạm.
-- **An toàn khi chạy:** Chạy trên nền Debian Trixie (`debian:trixie-slim`) thông qua `tini` với tài khoản không phải root (`appuser`, UID/GID `10001`). Không có khóa bí mật nào bị ghi cứng vào Docker image.
+## Kiến trúc lưu trữ tạm 1 tiếng (3 lớp tự động)
+
+1. **Vùng đệm tải tạm (`TEMP_DIR`, mặc định `/tmp/smf-work`):** Chỉ dùng trong lúc đang tải hoặc ghép hình/tiếng bằng `ffmpeg`. Ngay khi upload từng file lên Object Storage (stream `PutObject` với file `< 16 MiB`, Multipart Upload với file `≥ 16 MiB`), file tạm trên ổ đĩa cục bộ bị xóa ngay lập tức. Thư mục `/data` của container app chỉ chứa cơ sở dữ liệu SQLite (`social_media_flexible.db`).
+2. **Liên kết tải tạm 1 tiếng (không lộ `API_TOKEN`):**
+   - Mỗi tác vụ hoàn thành ghi nhận `expires_at_ms = completed_at_ms + FILE_TTL_SECONDS * 1000` (mặc định 1 tiếng).
+   - **Chế độ 1 tên miền (mặc định, SeaweedFS nội bộ):** `/api/jobs/{id}/files/{index}/link` và `/api/jobs/{id}/archive/link` trả về link ký số HMAC-SHA256 (`/dl/file/...`, `/dl/archive/...`) có hạn đúng bằng thời gian còn lại. Hỗ trợ tua/tải tiếp (HTTP Range `206`) và nén `.zip` stream trực tiếp từ Object Storage.
+   - **Chế độ 2 tên miền (có `S3_PUBLIC_ENDPOINT`):** App sinh trực tiếp **S3 SigV4 Presigned GET URL** với `X-Amz-Expires` bị khóa theo `expires_at_ms` để trình duyệt tải thẳng từ Object Storage.
+   - Truy cập sau khi hết hạn sẽ nhận ngay HTTP `410 Gone`.
+3. **3 lớp xóa tự động:**
+   - **Lớp 1 — API & Link:** Mọi link ký số/presigned đều hết hạn tại `expires_at_ms` (`410 Gone`).
+   - **Lớp 2 — Retention Sweeper trong app:** Chạy khi khởi động và định kỳ mỗi `CLEANUP_INTERVAL_SECONDS` (mặc định `60s`) để xóa object hết hạn, object mồ côi quá hạn, dọn multipart upload dở dang quá hạn, và ép giới hạn dung lượng `MAX_STORAGE_MB`. Nếu kho S3 tạm lỗi mạng, app **không xóa bản ghi SQLite** để tự thử lại ở chu kỳ sau.
+   - **Lớp 3 — SeaweedFS Native TTL:** Container `seaweedfs-init` áp quy tắc `fs.configure -locationPrefix=/buckets/${S3_BUCKET}/ -ttl=${SEAWEEDFS_TTL_MINUTES}m -apply` (mặc định `60m`) để tự hủy object và thu hồi dung lượng ngay cả khi container app đang dừng.
 
 ## Biến môi trường
 
-Bạn cấu hình các biến này trong Coolify (xem thêm file mẫu [`.env.example`](.env.example)):
+Xem file mẫu [`.env.example`](.env.example):
 
 | Biến | Bắt buộc | Mặc định | Ý nghĩa |
 | --- | --- | --- | --- |
-| `API_TOKEN` | **Có** | *(không có)* | Mã bí mật để bảo vệ các API `/api/*`. Máy chủ sẽ không khởi động nếu để trống. Nên tạo bằng lệnh `openssl rand -hex 32`. |
-| `ALLOWED_ORIGINS` | Nên đặt | *(trống)* | Danh sách các địa chỉ HTTPS được phép gọi API (cách nhau bằng dấu phẩy, ví dụ: `https://dl.example.com`). |
-| `HOST` | Không | `0.0.0.0` | Địa chỉ mạng mà server lắng nghe bên trong container. |
-| `PORT` | Không | `8787` | Cổng HTTP của server bên trong container. |
-| `DOWNLOAD_DIR` | Không | `/data/downloads` | Thư mục lưu video/ảnh đã tải về. |
-| `DB_PATH` | Không | `/data/social_media_flexible.db` | Đường dẫn tới file cơ sở dữ liệu SQLite. |
-| `YTDLP_PATH` | Không | `/app/bin/yt-dlp` | Đường dẫn tới file chạy `yt-dlp`. |
-| `GALLERY_DL_PATH` | Không | `/app/bin/gallery-dl` | Đường dẫn tới `gallery-dl` (liên kết từ `/app/venv/bin/gallery-dl`). |
-| `FFMPEG_PATH` | Không | `ffmpeg` | Tên lệnh hoặc đường dẫn tới `ffmpeg`. |
-| `DENO_PATH` | Không | `deno` | Tên lệnh hoặc đường dẫn tới `deno`. |
-| `FILE_TTL_HOURS` | Không | `24` | Số giờ giữ lại file đã tải; quá thời gian này file sẽ tự động bị xóa. |
-| `MAX_STORAGE_MB` | Không | `20480` | Giới hạn dung lượng (MB) cho thư mục `/data/downloads`; khi đầy sẽ ưu tiên xóa file cũ nhất. |
-| `RUST_LOG` | Không | `info` | Mức độ ghi log (`info`, `debug`, `warn`...). |
+| `API_TOKEN` | **Có** | *(trống)* | Mã bí mật bảo vệ API `/api/*` và làm gốc dẫn xuất khóa ký link tải tạm `/dl/*`. Tạo bằng `openssl rand -hex 32`. |
+| `S3_ENDPOINT` | **Có** | *(trống)* | Địa chỉ nội bộ S3 API (khi dùng Compose: `http://seaweedfs:8333`). |
+| `S3_ACCESS_KEY_ID` | **Có** | *(trống)* | Access Key cho Object Storage. |
+| `S3_SECRET_ACCESS_KEY` | **Có** | *(trống)* | Secret Key cho Object Storage. |
+| `S3_PUBLIC_ENDPOINT` | Không | *(trống)* | Địa chỉ HTTPS công khai của S3 để trả trực tiếp Presigned GET URL. Để trống nếu giữ SeaweedFS kín trong mạng Docker. |
+| `S3_BUCKET` | Không | `smf-temp-downloads` | Tên bucket lưu file tạm. |
+| `S3_REGION` | Không | `us-east-1` | Region ký chữ ký SigV4. |
+| `S3_FORCE_PATH_STYLE` | Không | `true` | Dùng path-style URL (`endpoint/bucket/key`). |
+| `S3_KEY_PREFIX` | Không | `jobs` | Tiền tố object key dùng cho lưu trữ và quét dọn. |
+| `FILE_TTL_SECONDS` | Không | `3600` | Thời hạn giữ file và link tải (giây, `60..=604800`). Mặc định `3600` = 1 tiếng. |
+| `CLEANUP_INTERVAL_SECONDS` | Không | `60` | Chu kỳ quét dọn object hết hạn của app (giây, tối thiểu `10`). |
+| `SEAWEEDFS_TTL_MINUTES` | Không | `60` | TTL gốc của SeaweedFS cho bucket (phút), nên khớp với `FILE_TTL_SECONDS / 60`. |
+| `MAX_STORAGE_MB` | Không | `20480` | Giới hạn dung lượng tối đa (MB); khi vượt sẽ xóa tác vụ cũ nhất trước. |
+| `TEMP_DIR` | Không | `/tmp/smf-work` | Thư mục đệm tải tạm trước khi upload lên S3. |
+| `DB_PATH` | Không | `/data/social_media_flexible.db` | Đường dẫn SQLite. |
+| `ALLOWED_ORIGINS` | Nên đặt | *(trống)* | Danh sách origin HTTPS được phép CORS (cách nhau dấu phẩy). |
+| `PUBLIC_BASE_URL` | Không | *(trống)* | URL công khai của app để gắn vào link `/dl/*` (để trống = trả URL tương đối). |
+| `HOST` / `PORT` | Không | `0.0.0.0` / `8787` | Địa chỉ và cổng lắng nghe trong container. |
+| `RUST_LOG` | Không | `info` | Mức log (`info`, `debug`, `warn`...). |
 
-## Triển khai trên Coolify
+## Triển khai bằng Docker Compose (hoặc Coolify)
 
-File `Dockerfile` hỗ trợ build sẵn cho cả `linux/arm64` (ví dụ Oracle Cloud Always Free Ampere A1) và `linux/amd64`.
+Stack đi kèm tại [`docker-compose.yml`](docker-compose.yml) gồm 3 service: `seaweedfs`, `seaweedfs-init` (cấu hình TTL `60m`), và `app`.
 
-1. **Tạo ứng dụng mới:** Trong Coolify, thêm resource mới và trỏ tới repository GitHub này.
-2. **Chọn cách build:** Chọn **Dockerfile** (dùng file `Dockerfile` ở thư mục gốc; build nhiều tầng `rust:1-trixie` → `debian:trixie-slim` với `CARGO_BUILD_JOBS=2` để tiết kiệm RAM).
-3. **Điền biến môi trường:** Thiết lập `API_TOKEN` (tạo bằng `openssl rand -hex 32`) và `ALLOWED_ORIGINS=https://<tên-miền-của-bạn>`. Các đường dẫn khác có thể giữ mặc định.
-4. **Gắn ổ đĩa lưu dữ liệu:** Tạo một **Named Volume** gắn vào đường dẫn `/data` để giữ lại dữ liệu và file tải về sau mỗi lần cập nhật/deploy lại. Nếu bạn gắn thư mục trực tiếp từ máy chủ (bind mount), hãy cấp quyền ghi cho UID/GID `10001` (`appuser`).
-5. **Cổng mạng & kiểm tra sức khỏe:**
-   - Cổng mở (Exposed Port): `8787`
-   - Đường dẫn kiểm tra (Healthcheck Path): `/api/health` (công khai, không cần `API_TOKEN`)
-   - Lưu ý: Docker image đã cấu hình sẵn `HEALTHCHECK` tự động gọi `/api/health` mỗi 30 giây.
-6. **Chạy và kiểm tra:** Sau khi deploy xong, mở giao diện web tại `https://<tên-miền-của-bạn>` hoặc gọi `GET /api/system/status` (kèm header `Authorization: Bearer <API_TOKEN>`) để chắc chắn cả 4 công cụ `yt_dlp`, `gallery_dl`, `ffmpeg`, `deno` đều báo `available: true`.
-7. **Cập nhật công cụ tải:** Vì `/app/bin` và `/app/venv` thuộc quyền sở hữu của `appuser`, bạn có thể gọi `POST /api/system/update-ytdlp` để chạy `yt-dlp -U` ngay trong container đang chạy (lưu ý: nếu build lại image thì sẽ quay về bản đi kèm image).
+```bash
+cp .env.example .env
+# Điền API_TOKEN, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY và ALLOWED_ORIGINS
+docker compose up -d --build
+```
 
-## Thiết lập Cloudflare Tunnel
-
-1. Mở phần quản lý tunnel trong **Cloudflare Zero Trust → Networks → Tunnels**.
-2. Thêm một **Public Hostname** (ví dụ: `dl.example.com`), chọn kiểu dịch vụ **HTTP**, và trỏ tới reverse proxy của Coolify (hoặc địa chỉ nội bộ container ở cổng `8787`).
-3. Đảm bảo đã bật **WebSockets** trên domain Cloudflare (mặc định có sẵn) để thanh tiến trình tải cập nhật trực tiếp qua `wss://<tên-miền-của-bạn>`.
-4. Cloudflare sẽ tự lo HTTPS (TLS) và giữ nguyên hỗ trợ HTTP Range giúp tải file, tua video mượt mà.
-
-> **Lưu ý bảo mật:** Luôn giữ bí mật `API_TOKEN` và tuyệt đối không đẩy file `.env` lên Git. Nếu muốn thêm một lớp bảo vệ cho tên miền công khai, bạn có thể bật Cloudflare Access cho giao diện web (lưu ý: cần cho phép các request API từ extension hoặc dùng service token nếu bật Access).
+- **Coolify:** Tạo resource loại **Docker Compose**, trỏ vào repo GitHub này, điền các biến bắt buộc (`API_TOKEN`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `ALLOWED_ORIGINS`), và trỏ domain HTTPS / Cloudflare Tunnel vào cổng `8787` của service `app`.
+- **Bảo mật mạng:** Service `seaweedfs` không mở port ra host — chỉ kết nối nội bộ qua mạng Docker `smf-net`. Nếu muốn browser tải thẳng từ SeaweedFS qua presigned URL, hãy tạo thêm 1 hostname HTTPS trỏ tới `seaweedfs:8333` rồi điền vào `S3_PUBLIC_ENDPOINT`.
+- **Kiểm tra trạng thái:** Gọi `GET /api/system/status` (kèm `Authorization: Bearer <API_TOKEN>`) để kiểm tra 4 công cụ `yt_dlp`, `gallery_dl`, `ffmpeg`, `deno` và `storage.healthy: true`.
+- **Kiểm tra sức khỏe:** `GET /api/health` công khai trả `{"status":"ok"}`.
 
 ## Cài đặt tiện ích mở rộng (Extension)
 
-Tiện ích mở rộng nằm trong thư mục `extension/`, giúp bạn bắt link media ngay khi lướt web và gửi về VPS để tải.
+- **Chrome / Edge / Brave:** `chrome://extensions` → bật **Developer mode** → **Load unpacked** → chọn thư mục `extension/`.
+- **Firefox (128+):** `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** → chọn `extension/manifest.json`.
+- Nhập **Server URL** (`https://<tên-miền-của-bạn>`) và `API_TOKEN`. Khi bật **Tự động tải về thiết bị**, extension sẽ tự gọi API lấy link tạm 1 tiếng rồi tải về mà **không gắn `API_TOKEN` vào lịch sử tải của trình duyệt**.
 
-- **Chrome / Edge / Brave:** Mở `chrome://extensions` → bật **Chế độ dành cho nhà phát triển (Developer mode)** → bấm **Load unpacked** → chọn thư mục `extension/`.
-- **Firefox (128+):** Mở `about:debugging#/runtime/this-firefox` → bấm **Load Temporary Add-on...** → chọn file `extension/manifest.json`.
-- **Thiết lập lần đầu:**
-  1. Bấm vào biểu tượng extension, điền **Server URL** là `https://<tên-miền-của-bạn>`.
-  2. Dán `API_TOKEN` của bạn vào.
-  3. Tùy chọn: bật **Tự động tải về thiết bị (Auto-download to device)** nếu muốn trình duyệt tự kéo file về thư mục Downloads ngay khi VPS tải xong.
-  4. Cấp quyền truy cập cho `https://<tên-miền-của-bạn>/*` và các mạng xã hội được hỗ trợ khi trình duyệt hỏi.
+## Chạy kiểm thử
+
+```bash
+# Unit & integration test offline (dùng InMemoryObjectStorage)
+cargo test --offline
+cargo clippy --all-targets --offline -- -D warnings
+node --test extension/*.test.mjs
+
+# Kiểm thử tích hợp trực tiếp với SeaweedFS thật
+TEST_S3_ENDPOINT=http://127.0.0.1:8333 \
+TEST_S3_BUCKET=smf-temp-downloads \
+TEST_S3_ACCESS_KEY_ID=... \
+TEST_S3_SECRET_ACCESS_KEY=... \
+cargo test --test s3_integration -- --nocapture
+```

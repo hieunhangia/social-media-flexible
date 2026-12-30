@@ -43,7 +43,7 @@ RUN set -eu; \
         amd64) ytdlp_url="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" ;; \
         *) echo "Unsupported TARGETARCH: ${arch}" >&2; exit 1 ;; \
     esac; \
-    mkdir -p /app/bin /data/downloads; \
+    mkdir -p /app/bin /data /tmp/smf-work; \
     curl -fsSL "${ytdlp_url}" -o /app/bin/yt-dlp; \
     chmod 755 /app/bin/yt-dlp
 
@@ -58,17 +58,22 @@ RUN /app/bin/yt-dlp --version \
 
 COPY --from=builder /build/target/release/social-media-flexible /app/social-media-flexible
 RUN chmod 755 /app/social-media-flexible \
-    && chown -R appuser:appuser /app/bin /app/venv /data
+    && chown -R appuser:appuser /app/bin /app/venv /data /tmp/smf-work
 
 ENV HOST=0.0.0.0 \
     PORT=8787 \
-    DOWNLOAD_DIR=/data/downloads \
+    TEMP_DIR=/tmp/smf-work \
     DB_PATH=/data/social_media_flexible.db \
+    S3_BUCKET=smf-temp-downloads \
+    S3_REGION=us-east-1 \
+    S3_FORCE_PATH_STYLE=true \
+    S3_KEY_PREFIX=jobs \
     YTDLP_PATH=/app/bin/yt-dlp \
     GALLERY_DL_PATH=/app/bin/gallery-dl \
     FFMPEG_PATH=ffmpeg \
     DENO_PATH=deno \
-    FILE_TTL_HOURS=24 \
+    FILE_TTL_SECONDS=3600 \
+    CLEANUP_INTERVAL_SECONDS=60 \
     MAX_STORAGE_MB=20480 \
     RUST_LOG=info
 
