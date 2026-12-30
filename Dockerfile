@@ -43,7 +43,7 @@ RUN set -eu; \
         amd64) ytdlp_url="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" ;; \
         *) echo "Unsupported TARGETARCH: ${arch}" >&2; exit 1 ;; \
     esac; \
-    mkdir -p /app/bin /data /tmp/smf-work; \
+    mkdir -p /app/bin /app/.cache/deno /app/.cache/yt-dlp /data /tmp/smf-work; \
     curl -fsSL "${ytdlp_url}" -o /app/bin/yt-dlp; \
     chmod 755 /app/bin/yt-dlp
 
@@ -52,15 +52,19 @@ RUN python3 -m venv /app/venv \
     && ln -sf /app/venv/bin/gallery-dl /app/bin/gallery-dl
 
 RUN /app/bin/yt-dlp --version \
+    && /app/bin/yt-dlp --list-impersonate-targets \
     && /app/bin/gallery-dl --version \
     && ffmpeg -version \
     && deno --version
 
 COPY --from=builder /build/target/release/social-media-flexible /app/social-media-flexible
 RUN chmod 755 /app/social-media-flexible \
-    && chown -R appuser:appuser /app/bin /app/venv /data /tmp/smf-work
+    && chown -R appuser:appuser /app/bin /app/venv /app/.cache /data /tmp/smf-work
 
-ENV HOST=0.0.0.0 \
+ENV HOME=/app \
+    XDG_CACHE_HOME=/app/.cache \
+    DENO_DIR=/app/.cache/deno \
+    HOST=0.0.0.0 \
     PORT=8787 \
     TEMP_DIR=/tmp/smf-work \
     DB_PATH=/data/social_media_flexible.db \

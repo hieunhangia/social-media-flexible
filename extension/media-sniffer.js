@@ -7,6 +7,7 @@ export const MAX_TAB_MEDIA_ITEMS = 60;
 const HLS_MIME_TYPES = new Set([
   "application/vnd.apple.mpegurl",
   "application/x-mpegurl",
+  "application/mpegurl",
   "audio/mpegurl",
   "audio/x-mpegurl",
 ]);
@@ -277,8 +278,11 @@ export function classifyNetworkResponse({
     contentType === "application/octet-stream" ||
     contentType === "binary/octet-stream";
 
+  const isBogusManifestMime =
+    contentType.startsWith("text/html") || contentType.startsWith("image/");
+
   // Rule A: HLS manifest (.m3u8)
-  if (HLS_MIME_TYPES.has(contentType) || ext === "m3u8") {
+  if (!isBogusManifestMime && (HLS_MIME_TYPES.has(contentType) || ext === "m3u8")) {
     const lowerUrl = normalizedUrl.toLowerCase();
     const isMaster = MASTER_MANIFEST_TOKENS.some((tok) => lowerUrl.includes(tok));
     const qualityScore = 900_000 + (isMaster ? 100_000 : 0);
@@ -307,7 +311,7 @@ export function classifyNetworkResponse({
   }
 
   // Rule B: DASH manifest (.mpd)
-  if (contentType === "application/dash+xml" || ext === "mpd") {
+  if (!isBogusManifestMime && (contentType === "application/dash+xml" || ext === "mpd")) {
     return {
       type: "media",
       candidate: {

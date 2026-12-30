@@ -199,6 +199,113 @@ async fn api_js_has_no_default_token_and_exports_link_helpers() {
 }
 
 #[tokio::test]
+async fn static_and_html_assets_return_no_cache_etag_and_304() {
+    for uri in ["/", "/capture", "/static/api.js"] {
+        let app = social_media_flexible::build_router(test_state());
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).expect("req"))
+            .await
+            .expect("res");
+
+        assert_eq!(response.status(), StatusCode::OK, "expected 200 for {uri}");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache"),
+            "missing no-cache on {uri}"
+        );
+        let etag = response
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("etag header")
+            .to_owned();
+        assert!(etag.starts_with('"') && etag.ends_with('"'));
+
+        // Exact strong ETag -> 304 Not Modified
+        let not_mod = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::IF_NONE_MATCH, etag.as_str())
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("res");
+        assert_eq!(
+            not_mod.status(),
+            StatusCode::NOT_MODIFIED,
+            "expected 304 for {uri}"
+        );
+        assert_eq!(
+            not_mod
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        assert_eq!(
+            not_mod
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        let empty_body = not_mod
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        assert!(empty_body.is_empty());
+
+        // Weak ETag (Cloudflare style) -> 304 Not Modified
+        let weak_etag = format!("W/{etag}");
+        let weak_not_mod = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::IF_NONE_MATCH, weak_etag.as_str())
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("res");
+        assert_eq!(
+            weak_not_mod.status(),
+            StatusCode::NOT_MODIFIED,
+            "expected 304 for weak ETag on {uri}"
+        );
+
+        // Stale ETag -> 200 OK with full body
+        let stale = app
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::IF_NONE_MATCH, "\"stale\"")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("res");
+        assert_eq!(stale.status(), StatusCode::OK);
+        let stale_body = stale
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        assert!(!stale_body.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn missing_static_asset_returns_not_found() {
     let app = social_media_flexible::build_router(test_state());
     let response = app

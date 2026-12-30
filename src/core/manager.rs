@@ -36,7 +36,7 @@ use crate::downloaders::ManifestDownloadRequest;
 use crate::downloaders::ProgressCallback;
 use crate::downloaders::RemuxRequest;
 use crate::downloaders::SegmentedDownloader;
-use crate::downloaders::download_manifest_via_ffmpeg;
+use crate::downloaders::download_manifest;
 use crate::downloaders::remux_lossless;
 use crate::extractors::CookieItem;
 use crate::extractors::ExtractedMedia;
@@ -543,6 +543,7 @@ async fn run_job(
         None => {
             let res = match extract_with_ytdlp(
                 &inner.config.ytdlp_path,
+                &inner.config.deno_path,
                 &job.source_url,
                 cookies.as_deref(),
                 cancel.clone(),
@@ -940,20 +941,6 @@ async fn download_single_item(
     final_path: &Path,
     cancel: &CancelToken,
 ) -> Result<(), AppError> {
-    if item.primary.delivery == TrackDelivery::ManifestFfmpeg {
-        return download_manifest_via_ffmpeg(
-            &inner.config.ffmpeg_path,
-            ManifestDownloadRequest {
-                url: item.primary.url,
-                output_path: final_path.to_path_buf(),
-                headers: item.primary.headers,
-            },
-            cancel.clone(),
-        )
-        .await
-        .map(|_| ());
-    }
-
     let atomics = Arc::new(TrackProgressAtomics::new());
     let emitter = spawn_progress_emitter(
         Arc::clone(inner),
@@ -965,21 +952,37 @@ async fn download_single_item(
         None,
     );
 
-    let req = DownloadRequest {
-        url: item.primary.url,
-        dest_path: final_path.to_path_buf(),
-        headers: item.primary.headers,
-    };
+    let dl_res = if item.primary.delivery == TrackDelivery::ManifestFfmpeg {
+        download_manifest(
+            &inner.config.ffmpeg_path,
+            ManifestDownloadRequest {
+                url: item.primary.url,
+                output_path: final_path.to_path_buf(),
+                headers: item.primary.headers,
+            },
+            cancel.clone(),
+            Some(atomics.callback()),
+        )
+        .await
+        .map(|_| ())
+    } else {
+        let req = DownloadRequest {
+            url: item.primary.url,
+            dest_path: final_path.to_path_buf(),
+            headers: item.primary.headers,
+        };
 
-    let dl_res = inner
-        .downloader
-        .download(req, cancel.clone(), Some(atomics.callback()))
-        .await;
+        inner
+            .downloader
+            .download(req, cancel.clone(), Some(atomics.callback()))
+            .await
+            .map(|_| ())
+    };
 
     emitter.abort();
     let _ = emitter.await;
 
-    dl_res.map(|_| ())
+    dl_res
 }
 
 fn attach_cookies_to_extraction(res: &mut ExtractionResult, cookies: &[CookieItem]) {

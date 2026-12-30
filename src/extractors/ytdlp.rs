@@ -37,14 +37,26 @@ const FORMAT_SELECTOR: &str = "bv*[protocol=https]+ba[protocol=https]/b[protocol
 
 pub fn build_ytdlp_args(
     source_url: &str,
+    deno_path: &str,
     cookie_file: Option<&Path>,
     impersonate: bool,
 ) -> Vec<OsString> {
+    let deno_trimmed = deno_path.trim();
+    let js_runtime = if deno_trimmed.is_empty() || deno_trimmed == "deno" {
+        "deno".to_owned()
+    } else {
+        format!("deno:{deno_trimmed}")
+    };
+
     let mut args = vec![
         OsString::from("--dump-single-json"),
         OsString::from("--no-warnings"),
         OsString::from("--skip-download"),
         OsString::from("--no-playlist"),
+        OsString::from("--js-runtimes"),
+        OsString::from(js_runtime),
+        OsString::from("--remote-components"),
+        OsString::from("ejs:github"),
         OsString::from("-f"),
         OsString::from(FORMAT_SELECTOR),
     ];
@@ -131,6 +143,7 @@ pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionRe
 
 pub async fn extract_with_ytdlp(
     ytdlp_path: &str,
+    deno_path: &str,
     source_url: &str,
     cookies: Option<&[CookieItem]>,
     cancel: CancelToken,
@@ -153,18 +166,35 @@ pub async fn extract_with_ytdlp(
     let cookie_path = cookie_file.as_ref().map(EphemeralCookieFile::path);
 
     // Attempt 1: standard extraction with provided cookies.
-    let mut last_err =
-        match run_ytdlp_once(ytdlp_path, source_url, cookie_path, false, &cancel).await {
-            Ok(res) => return Ok(res),
-            Err(err) => err,
-        };
+    let mut last_err = match run_ytdlp_once(
+        ytdlp_path,
+        deno_path,
+        source_url,
+        cookie_path,
+        false,
+        &cancel,
+    )
+    .await
+    {
+        Ok(res) => return Ok(res),
+        Err(err) => err,
+    };
 
     // Attempt 2: retry with --impersonate chrome on bot-block / 403 / 429 style errors.
     if let AppError::ExternalTool(ref msg) = last_err
         && !cancel.is_canceled()
         && should_retry_with_impersonate(msg)
     {
-        match run_ytdlp_once(ytdlp_path, source_url, cookie_path, true, &cancel).await {
+        match run_ytdlp_once(
+            ytdlp_path,
+            deno_path,
+            source_url,
+            cookie_path,
+            true,
+            &cancel,
+        )
+        .await
+        {
             Ok(res) => return Ok(res),
             Err(err) => last_err = err,
         }
@@ -177,7 +207,7 @@ pub async fn extract_with_ytdlp(
         && has_cookies
         && should_retry_without_cookies(msg)
     {
-        return run_ytdlp_once(ytdlp_path, source_url, None, true, &cancel).await;
+        return run_ytdlp_once(ytdlp_path, deno_path, source_url, None, true, &cancel).await;
     }
 
     Err(last_err)
@@ -185,6 +215,7 @@ pub async fn extract_with_ytdlp(
 
 async fn run_ytdlp_once(
     ytdlp_path: &str,
+    deno_path: &str,
     source_url: &str,
     cookie_file: Option<&Path>,
     impersonate: bool,
@@ -194,7 +225,7 @@ async fn run_ytdlp_once(
         return Err(AppError::Canceled("yt-dlp extraction canceled".to_owned()));
     }
 
-    let args = build_ytdlp_args(source_url, cookie_file, impersonate);
+    let args = build_ytdlp_args(source_url, deno_path, cookie_file, impersonate);
 
     let mut command = Command::new(ytdlp_path);
     command

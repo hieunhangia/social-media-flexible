@@ -62,6 +62,31 @@ test("classifyNetworkResponse detects HLS, DASH, direct video/audio, and filters
   assert.equal("authorization" in hls.candidate, false);
   assert.equal("headers" in hls.candidate, false);
 
+  // HLS by application/mpegurl MIME (disguised extension)
+  const hlsAltMime = classifyNetworkResponse({
+    url: "https://rr3---sn-abc.example.com/manifest-s1/01003.vl",
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "application/mpegurl" }],
+  });
+  assert.equal(hlsAltMime.type, "media");
+  assert.equal(hlsAltMime.candidate.delivery, "manifest_ffmpeg");
+  assert.equal(hlsAltMime.candidate.stream_type, "hls");
+
+  // HTML soft-404 on .m3u8 / .mpd paths ignored
+  for (const bogusUrl of [
+    "https://cdn.example.com/playlist.m3u8",
+    "https://cdn.example.com/stream.mpd",
+  ]) {
+    assert.equal(
+      classifyNetworkResponse({
+        url: bogusUrl,
+        statusCode: 200,
+        responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
+      }).type,
+      "ignore",
+    );
+  }
+
   // DASH by extension
   const dash = classifyNetworkResponse({
     url: "https://cdn.example.com/stream/manifest.mpd?sig=1",

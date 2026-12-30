@@ -5,9 +5,12 @@ pub mod downloaders;
 pub mod extractors;
 pub mod storage;
 
+use std::fmt::Write as _;
+
 use axum::Json;
 use axum::Router;
 use axum::extract::Path;
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::http::header;
 use axum::middleware;
@@ -34,24 +37,71 @@ async fn health() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
 }
 
-async fn index_handler() -> Response {
-    serve_asset("index.html")
+async fn index_handler(headers: HeaderMap) -> Response {
+    serve_asset("index.html", &headers)
 }
 
-async fn capture_handler() -> Response {
-    serve_asset("capture.html")
+async fn capture_handler(headers: HeaderMap) -> Response {
+    serve_asset("capture.html", &headers)
 }
 
-async fn static_handler(Path(path): Path<String>) -> Response {
+async fn static_handler(Path(path): Path<String>, headers: HeaderMap) -> Response {
     let trimmed = path.trim_start_matches('/');
-    serve_asset(trimmed)
+    serve_asset(trimmed, &headers)
 }
 
-fn serve_asset(path: &str) -> Response {
+fn format_etag(hash: [u8; 32]) -> String {
+    let mut etag = String::with_capacity(66);
+    etag.push('"');
+    for byte in hash {
+        let _ = write!(&mut etag, "{byte:02x}");
+    }
+    etag.push('"');
+    etag
+}
+
+fn etag_matches(req_headers: &HeaderMap, etag: &str) -> bool {
+    let Some(if_none_match) = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+
+    if_none_match.split(',').any(|raw| {
+        let token = raw.trim();
+        if token == "*" {
+            return true;
+        }
+        let normalized = token.strip_prefix("W/").unwrap_or(token);
+        normalized == etag
+    })
+}
+
+fn serve_asset(path: &str, req_headers: &HeaderMap) -> Response {
     match WebAssets::get(path) {
         Some(file) => {
+            let etag = format_etag(file.metadata.sha256_hash());
+            if etag_matches(req_headers, &etag) {
+                return (
+                    StatusCode::NOT_MODIFIED,
+                    [
+                        (header::CACHE_CONTROL, "no-cache"),
+                        (header::ETAG, etag.as_str()),
+                    ],
+                )
+                    .into_response();
+            }
             let mime = mime_guess::from_path(path).first_or_octet_stream();
-            ([(header::CONTENT_TYPE, mime.as_ref())], file.data).into_response()
+            (
+                [
+                    (header::CONTENT_TYPE, mime.as_ref()),
+                    (header::CACHE_CONTROL, "no-cache"),
+                    (header::ETAG, etag.as_str()),
+                ],
+                file.data,
+            )
+                .into_response()
         }
         None => StatusCode::NOT_FOUND.into_response(),
     }

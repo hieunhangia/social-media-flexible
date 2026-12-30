@@ -17,11 +17,13 @@ use uuid::Uuid;
 
 use social_media_flexible::core::cancel::cancel_pair;
 use social_media_flexible::core::error::AppError;
-use social_media_flexible::downloaders::hls::build_hls_ffmpeg_args;
+use social_media_flexible::downloaders::hls::{
+    ManifestFormat, build_manifest_ffmpeg_args, strip_disguised_ts_prefix,
+};
 use social_media_flexible::downloaders::remux::build_ffmpeg_args;
 use social_media_flexible::downloaders::{
-    DownloadConfig, DownloadProgress, DownloadRequest, ManifestDownloadRequest, RemuxRequest,
-    SegmentedDownloader, download_manifest_via_ffmpeg, remux_lossless,
+    DEFAULT_USER_AGENT, DownloadConfig, DownloadProgress, DownloadRequest, ManifestDownloadRequest,
+    RemuxRequest, SegmentedDownloader, download_manifest, remux_lossless,
 };
 
 struct TempDirGuard {
@@ -561,8 +563,47 @@ async fn remux_lossless_error_paths_and_no_leftover_temp() {
     assert!(!temp.exists());
 }
 
+fn make_ts_packet(payload_fill: u8) -> Vec<u8> {
+    let mut pkt = vec![payload_fill; 188];
+    pkt[0] = 0x47;
+    pkt
+}
+
 #[test]
-fn build_hls_ffmpeg_args_headers_and_bitstream_filter() {
+fn strip_disguised_ts_prefix_handles_fake_image_headers_and_raw_streams() {
+    let mut valid_ts = Vec::new();
+    valid_ts.extend(make_ts_packet(0x11));
+    valid_ts.extend(make_ts_packet(0x22));
+    valid_ts.extend(make_ts_packet(0x33));
+
+    // Raw TS untouched
+    assert_eq!(strip_disguised_ts_prefix(&valid_ts), valid_ts.as_slice());
+
+    // Fake PNG header + TS
+    let mut png_wrapped = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00];
+    png_wrapped.extend_from_slice(&valid_ts);
+    assert_eq!(strip_disguised_ts_prefix(&png_wrapped), valid_ts.as_slice());
+
+    // Fake JPEG header + TS
+    let mut jpg_wrapped = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    jpg_wrapped.extend_from_slice(&valid_ts);
+    assert_eq!(strip_disguised_ts_prefix(&jpg_wrapped), valid_ts.as_slice());
+
+    // Fake GIF header + 2-packet TS
+    let mut two_pkt = Vec::new();
+    two_pkt.extend(make_ts_packet(0x44));
+    two_pkt.extend(make_ts_packet(0x55));
+    let mut gif_wrapped = b"GIF89a\x01\x00\x01\x00".to_vec();
+    gif_wrapped.extend_from_slice(&two_pkt);
+    assert_eq!(strip_disguised_ts_prefix(&gif_wrapped), two_pkt.as_slice());
+
+    // Non-TS fMP4 passthrough
+    let fmp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso6mp41";
+    assert_eq!(strip_disguised_ts_prefix(fmp4), fmp4.as_slice());
+}
+
+#[test]
+fn build_manifest_ffmpeg_args_hls_and_dash_security_and_resilience() {
     let mut headers = HashMap::new();
     headers.insert(
         "Referer".to_owned(),
@@ -571,15 +612,16 @@ fn build_hls_ffmpeg_args_headers_and_bitstream_filter() {
     headers.insert("User-Agent".to_owned(), "TestUA\n".to_owned());
     headers.insert(" \r\n ".to_owned(), "ignored".to_owned());
 
-    let m3u8_mp4 = ManifestDownloadRequest {
-        url: "https://cdn.example.com/live/master.m3u8?token=1".to_owned(),
+    let hls_mp4 = ManifestDownloadRequest {
+        url: "https://cdn.example.com/manifest-s1/01003.vl".to_owned(),
         output_path: PathBuf::from("out.mp4"),
         headers,
     };
-    let args: Vec<String> = build_hls_ffmpeg_args(&m3u8_mp4, Path::new("out.remuxing.mp4"))
-        .into_iter()
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
+    let args: Vec<String> =
+        build_manifest_ffmpeg_args(&hls_mp4, ManifestFormat::Hls, Path::new("out.remuxing.mp4"))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
 
     let hdr_idx = args
         .iter()
@@ -591,47 +633,193 @@ fn build_hls_ffmpeg_args_headers_and_bitstream_filter() {
         args[hdr_idx + 1],
         "Referer: https://www.instagram.com/Injected: bad\r\nUser-Agent: TestUA\r\n"
     );
-    assert!(args.windows(2).any(|w| w == ["-bsf:a", "aac_adtstoasc"]));
-    assert!(args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
 
-    let mpd_mp4 = ManifestDownloadRequest {
+    // Security & resilience flags must be before -i and never allow file://
+    let proto_idx = args
+        .iter()
+        .position(|s| s == "-protocol_whitelist")
+        .expect("protocol_whitelist");
+    assert!(proto_idx < input_idx);
+    assert_eq!(args[proto_idx + 1], "http,https,tcp,tls,crypto");
+    assert!(!args[proto_idx + 1].contains("file"));
+    assert!(args.windows(2).any(|w| w == ["-allowed_extensions", "ALL"]));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["-allowed_segment_extensions", "ALL"])
+    );
+    assert!(args.windows(2).any(|w| w == ["-extension_picky", "0"]));
+    assert!(args.windows(2).any(|w| w == ["-seg_max_retry", "3"]));
+    assert!(args.windows(2).any(|w| w == ["-reconnect", "1"]));
+    assert!(args.windows(2).any(|w| w == ["-rw_timeout", "30000000"]));
+    assert!(args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+    assert!(!args.contains(&"-bsf:a".to_owned()));
+
+    // DASH must NOT include HLS-only options, and injects default Chrome UA when missing
+    let dash_mp4 = ManifestDownloadRequest {
         url: "https://cdn.example.com/manifest.mpd".to_owned(),
         output_path: PathBuf::from("out.mp4"),
         headers: HashMap::new(),
     };
-    let mpd_args: Vec<String> = build_hls_ffmpeg_args(&mpd_mp4, Path::new("out.remuxing.mp4"))
-        .into_iter()
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
-    assert!(!mpd_args.contains(&"-headers".to_owned()));
-    assert!(!mpd_args.contains(&"-bsf:a".to_owned()));
+    let dash_args: Vec<String> =
+        build_manifest_ffmpeg_args(&dash_mp4, ManifestFormat::Dash, Path::new("out.remuxing.mp4"))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+    let dash_hdr_idx = dash_args
+        .iter()
+        .position(|s| s == "-headers")
+        .expect("-headers flag on dash");
+    assert_eq!(
+        dash_args[dash_hdr_idx + 1],
+        format!("User-Agent: {DEFAULT_USER_AGENT}\r\n")
+    );
     assert!(
-        mpd_args
+        dash_args
+            .windows(2)
+            .any(|w| w == ["-protocol_whitelist", "http,https,tcp,tls,crypto"])
+    );
+    assert!(
+        dash_args
+            .windows(2)
+            .any(|w| w == ["-allowed_extensions", "ALL"])
+    );
+    assert!(!dash_args.contains(&"-allowed_segment_extensions".to_owned()));
+    assert!(!dash_args.contains(&"-extension_picky".to_owned()));
+    assert!(!dash_args.contains(&"-seg_max_retry".to_owned()));
+    assert!(!dash_args.contains(&"-bsf:a".to_owned()));
+    assert!(
+        dash_args
             .windows(2)
             .any(|w| w == ["-movflags", "+faststart"])
     );
 
-    let m3u8_mkv = ManifestDownloadRequest {
+    // Non-MP4 output omits -movflags
+    let hls_mkv = ManifestDownloadRequest {
         url: "https://cdn.example.com/master.m3u8".to_owned(),
         output_path: PathBuf::from("out.mkv"),
         headers: HashMap::new(),
     };
-    let mkv_args: Vec<String> = build_hls_ffmpeg_args(&m3u8_mkv, Path::new("out.remuxing.mkv"))
-        .into_iter()
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
-    assert!(!mkv_args.contains(&"-bsf:a".to_owned()));
+    let mkv_args: Vec<String> =
+        build_manifest_ffmpeg_args(&hls_mkv, ManifestFormat::Hls, Path::new("out.remuxing.mkv"))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
     assert!(!mkv_args.contains(&"-movflags".to_owned()));
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn download_manifest_via_ffmpeg_missing_binary_returns_external_tool() {
+async fn native_hls_vod_downloads_disguised_png_segments_and_reports_progress() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut clean_ts = Vec::new();
+    clean_ts.extend(make_ts_packet(0x11));
+    clean_ts.extend(make_ts_packet(0x22));
+    clean_ts.extend(make_ts_packet(0x33));
+    let mut disguised_seg = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xDE, 0xAD];
+    disguised_seg.extend_from_slice(&clean_ts);
+
+    let seg_bytes = Arc::new(disguised_seg);
+    let router = Router::new()
+        .route(
+            "/manifest-s1/01003.vl",
+            axum::routing::get(|| async move {
+                (
+                    [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\n/stream/low.vl\n#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080\n/stream/high.vl\n",
+                )
+            }),
+        )
+        .route(
+            "/stream/high.vl",
+            axum::routing::get(|| async move {
+                (
+                    [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\n/obj/seg_a\n#EXTINF:2.0,\n/obj/seg_b\n#EXTINF:2.0,\n/obj/seg_c\n#EXT-X-ENDLIST\n",
+                )
+            }),
+        )
+        .route(
+            "/obj/{id}",
+            axum::routing::get({
+                let seg_bytes = Arc::clone(&seg_bytes);
+                move || {
+                    let bytes = (*seg_bytes).clone();
+                    async move { ([(header::CONTENT_TYPE, "image/png")], bytes) }
+                }
+            }),
+        );
+
+    let base_url = spawn_server(router).await;
+    let dir = TempDirGuard::new("hls-native-vod");
+    let output = dir.path().join("movie.mp4");
+
+    // Mock ffmpeg validates input starts with 0x47 (PNG prefix stripped) and copies bytes to output.
+    let mock_ffmpeg = dir.path().join("mock-ffmpeg.sh");
+    let script = "#!/usr/bin/env bash\n\
+set -eu\n\
+in=\"\"\n\
+out=\"${@: -1}\"\n\
+prev=\"\"\n\
+for arg in \"$@\"; do\n\
+  if [ \"$prev\" = \"-i\" ]; then in=\"$arg\"; fi\n\
+  prev=\"$arg\"\n\
+done\n\
+first=$(od -An -tx1 -N1 \"$in\" | tr -d ' \\n')\n\
+if [ \"$first\" != \"47\" ]; then\n\
+  echo \"expected TS sync 0x47, got 0x$first\" >&2\n\
+  exit 9\n\
+fi\n\
+cp \"$in\" \"$out\"\n";
+    std::fs::write(&mock_ffmpeg, script).expect("write mock ffmpeg");
+    let mut perms = std::fs::metadata(&mock_ffmpeg).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_ffmpeg, perms).expect("chmod");
+
+    let events: Arc<Mutex<Vec<DownloadProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    let cb = Arc::new(move |p: DownloadProgress| {
+        if let Ok(mut g) = events_cb.try_lock() {
+            g.push(p);
+        }
+    });
+
+    let (_handle, token) = cancel_pair();
+    let res = download_manifest(
+        mock_ffmpeg.to_str().expect("utf8 path"),
+        ManifestDownloadRequest {
+            url: format!("{base_url}/manifest-s1/01003.vl"),
+            output_path: output.clone(),
+            headers: HashMap::new(),
+        },
+        token,
+        Some(cb),
+    )
+    .await
+    .expect("native HLS VOD should succeed");
+
+    assert_eq!(res, output);
+    let written = std::fs::read(&output).expect("read output");
+    assert_eq!(written.len(), clean_ts.len() * 3);
+    assert_eq!(written[0], 0x47);
+    assert!(!written.starts_with(b"\x89PNG"));
+
+    let recorded = events.lock().await;
+    assert!(!recorded.is_empty(), "expected progress updates");
+    assert_eq!(
+        recorded.last().unwrap().downloaded_bytes,
+        (clean_ts.len() * 3) as u64
+    );
+}
+
+#[tokio::test]
+async fn download_manifest_missing_binary_returns_external_tool() {
     let dir = TempDirGuard::new("hls-missing");
     let output = dir.path().join("stream.mp4");
     let temp = dir.path().join("stream.remuxing.mp4");
     let (_handle, token) = cancel_pair();
 
-    let err = download_manifest_via_ffmpeg(
+    let err = download_manifest(
         "definitely-not-a-real-ffmpeg-binary-xyz",
         ManifestDownloadRequest {
             url: "https://cdn.example.com/master.m3u8".to_owned(),
@@ -639,6 +827,7 @@ async fn download_manifest_via_ffmpeg_missing_binary_returns_external_tool() {
             headers: HashMap::new(),
         },
         token,
+        None,
     )
     .await
     .expect_err("missing ffmpeg binary must fail");

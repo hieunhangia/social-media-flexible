@@ -493,11 +493,27 @@ fn parse_ytdlp_json_errors_on_invalid_json_and_missing_url() {
 
 #[test]
 fn build_ytdlp_args_with_and_without_cookie_file_and_impersonate() {
-    let without = build_ytdlp_args("https://www.tiktok.com/@a/video/1", None, false);
+    let without = build_ytdlp_args("https://www.tiktok.com/@a/video/1", "deno", None, false);
     let without_strs: Vec<String> = without
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
+    let sep_without = without_strs
+        .iter()
+        .position(|s| s == "--")
+        .expect("separator");
+    let js_idx = without_strs
+        .iter()
+        .position(|s| s == "--js-runtimes")
+        .expect("js-runtimes flag");
+    assert_eq!(without_strs[js_idx + 1], "deno");
+    assert!(js_idx < sep_without);
+    let rc_idx = without_strs
+        .iter()
+        .position(|s| s == "--remote-components")
+        .expect("remote-components flag");
+    assert_eq!(without_strs[rc_idx + 1], "ejs:github");
+    assert!(rc_idx < sep_without);
     assert!(!without_strs.contains(&"--cookies".to_owned()));
     assert!(!without_strs.contains(&"--impersonate".to_owned()));
     assert_eq!(without_strs[without_strs.len() - 2], "--");
@@ -508,6 +524,7 @@ fn build_ytdlp_args_with_and_without_cookie_file_and_impersonate() {
 
     let with_cookie = build_ytdlp_args(
         "https://www.facebook.com/reel/1",
+        "/usr/local/bin/deno",
         Some(Path::new("/tmp/cookies.txt")),
         true,
     );
@@ -515,6 +532,11 @@ fn build_ytdlp_args_with_and_without_cookie_file_and_impersonate() {
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
+    let custom_js_idx = with_strs
+        .iter()
+        .position(|s| s == "--js-runtimes")
+        .expect("js-runtimes flag");
+    assert_eq!(with_strs[custom_js_idx + 1], "deno:/usr/local/bin/deno");
     let imp_idx = with_strs
         .iter()
         .position(|s| s == "--impersonate")
@@ -527,6 +549,7 @@ fn build_ytdlp_args_with_and_without_cookie_file_and_impersonate() {
     assert_eq!(with_strs[idx + 1], "/tmp/cookies.txt");
     let sep_idx = with_strs.iter().position(|s| s == "--").expect("separator");
     assert!(imp_idx < sep_idx);
+    assert!(custom_js_idx < sep_idx);
     assert_eq!(with_strs[with_strs.len() - 2], "--");
 }
 
@@ -761,6 +784,7 @@ async fn extract_with_ytdlp_retries_impersonate_and_tiktok_cookieless() {
     let (_handle, token) = cancel_pair();
     let res = extract_with_ytdlp(
         script_path.to_str().expect("utf8 path"),
+        "deno",
         "https://www.tiktok.com/@creator/video/123",
         Some(&cookies),
         token,
@@ -787,6 +811,7 @@ async fn extract_with_ytdlp_precanceled_and_missing_binary() {
     handle.cancel();
     let err = extract_with_ytdlp(
         "definitely-missing-yt-dlp-binary-xyz",
+        "deno",
         "https://www.facebook.com/reel/1",
         None,
         token,
@@ -808,6 +833,7 @@ async fn extract_with_ytdlp_precanceled_and_missing_binary() {
 
     let err = extract_with_ytdlp(
         "definitely-missing-yt-dlp-binary-xyz",
+        "deno",
         "https://www.facebook.com/reel/1",
         Some(&cookies),
         token2,

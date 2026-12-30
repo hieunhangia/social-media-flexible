@@ -102,9 +102,14 @@ async function notifyTab(tabId, state) {
   }
 }
 
-async function mergeIntoTab(tabId, incomingItems, youtubeDetectedFlag = false) {
+async function mergeIntoTab(tabId, incomingItems, youtubeDetectedFlag = false, pageUrl = "") {
   return enqueueTabTask(tabId, async () => {
     const current = await loadTabState(tabId);
+    const inferredRoute = isHttpUrl(pageUrl) ? computeRouteKey(pageUrl) : "";
+    const nextRouteKey = current.routeKey || tabRoutes.get(tabId) || inferredRoute;
+    if (nextRouteKey) {
+      tabRoutes.set(tabId, nextRouteKey);
+    }
     const nextItems =
       Array.isArray(incomingItems) && incomingItems.length > 0
         ? mergeMediaCandidates(current.items, incomingItems)
@@ -112,13 +117,14 @@ async function mergeIntoTab(tabId, incomingItems, youtubeDetectedFlag = false) {
     const nextYoutube = current.youtubeDetected || Boolean(youtubeDetectedFlag);
     const changed =
       nextYoutube !== current.youtubeDetected ||
+      nextRouteKey !== current.routeKey ||
       nextItems.length !== current.items.length ||
       JSON.stringify(nextItems) !== JSON.stringify(current.items);
 
     const nextState = {
       items: nextItems,
       youtubeDetected: nextYoutube,
-      routeKey: current.routeKey || tabRoutes.get(tabId) || "",
+      routeKey: nextRouteKey,
     };
 
     if (changed) {
@@ -232,9 +238,9 @@ function installWebRequestListeners() {
         });
 
         if (classified.type === "youtube_stream") {
-          void mergeIntoTab(details.tabId, [], true);
+          void mergeIntoTab(details.tabId, [], true, pageUrl);
         } else if (classified.type === "media" && classified.candidate) {
-          void mergeIntoTab(details.tabId, [classified.candidate], false);
+          void mergeIntoTab(details.tabId, [classified.candidate], false, pageUrl);
         }
       },
       REQUEST_FILTER,
@@ -272,12 +278,20 @@ ext.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
     return;
   }
   const nextRoute = computeRouteKey(changeInfo.url);
-  const prevRoute = tabRoutes.get(tabId);
-  if (prevRoute && prevRoute !== nextRoute) {
-    void clearTab(tabId, nextRoute);
-  } else {
-    tabRoutes.set(tabId, nextRoute);
-  }
+  void enqueueTabTask(tabId, async () => {
+    const cachedRoute = tabRoutes.get(tabId);
+    const current = cachedRoute ? null : await loadTabState(tabId);
+    const prevRoute = cachedRoute || current?.routeKey || "";
+    if (prevRoute && prevRoute !== nextRoute) {
+      tabRoutes.set(tabId, nextRoute);
+      await sessionRemove(tabKey(tabId));
+      const emptyState = { items: [], youtubeDetected: false, routeKey: nextRoute };
+      updateBadge(tabId, emptyState);
+      void notifyTab(tabId, emptyState);
+    } else {
+      tabRoutes.set(tabId, nextRoute);
+    }
+  });
 });
 
 ext.contextMenus?.onClicked?.addListener((info, tab) => {
@@ -350,7 +364,8 @@ async function handleMessage(msg, sender) {
         return { ok: false, error: "missing tab id" };
       }
       const incoming = Array.isArray(msg.items) ? msg.items : [];
-      const nextState = await mergeIntoTab(targetTabId, incoming, false);
+      const pageUrl = sender?.tab?.url || "";
+      const nextState = await mergeIntoTab(targetTabId, incoming, false, pageUrl);
       return {
         ok: true,
         items: nextState.items,
