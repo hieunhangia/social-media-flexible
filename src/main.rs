@@ -1,4 +1,8 @@
+use std::time::Duration;
+
 use tracing_subscriber::EnvFilter;
+
+const RETENTION_INTERVAL: Duration = Duration::from_secs(900);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -24,6 +28,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = flexible_social_dl::api::state::AppState::new(cfg.clone(), store)?;
     let manager = state.manager.clone();
 
+    match flexible_social_dl::core::retention::prune_storage(
+        &manager,
+        &cfg.download_dir,
+        cfg.file_ttl_hours,
+        cfg.max_storage_mb,
+    )
+    .await
+    {
+        Ok(report)
+            if report.expired_files_removed > 0
+                || report.quota_files_removed > 0
+                || report.jobs_pruned > 0 =>
+        {
+            tracing::info!(
+                "Startup retention pruned {} job(s) ({} expired, {} quota file(s) removed; {} bytes remaining)",
+                report.jobs_pruned,
+                report.expired_files_removed,
+                report.quota_files_removed,
+                report.remaining_bytes,
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!("Startup retention sweep failed: {err}");
+        }
+    }
+
+    let (retention_cancel, retention_token) = flexible_social_dl::core::cancel::cancel_pair();
+    let retention_manager = manager.clone();
+    let retention_dir = cfg.download_dir.clone();
+    let retention_ttl = cfg.file_ttl_hours;
+    let retention_max_mb = cfg.max_storage_mb;
+    let retention_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(RETENTION_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip immediate first tick since startup sweep already ran.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = retention_token.cancelled() => break,
+                _ = ticker.tick() => {
+                    match flexible_social_dl::core::retention::prune_storage(
+                        &retention_manager,
+                        &retention_dir,
+                        retention_ttl,
+                        retention_max_mb,
+                    )
+                    .await
+                    {
+                        Ok(report)
+                            if report.expired_files_removed > 0
+                                || report.quota_files_removed > 0
+                                || report.jobs_pruned > 0 =>
+                        {
+                            tracing::info!(
+                                "Retention sweep pruned {} job(s) ({} expired, {} quota file(s) removed; {} bytes remaining)",
+                                report.jobs_pruned,
+                                report.expired_files_removed,
+                                report.quota_files_removed,
+                                report.remaining_bytes,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!("Retention sweep failed: {err}");
+                        }
+                    }
+                }
+            }
+        }
+    });
+
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("Server running at http://{addr}");
@@ -33,6 +109,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    retention_cancel.cancel();
+    let _ = retention_task.await;
     manager.shutdown().await;
     tracing::info!("Shutdown complete");
     Ok(())

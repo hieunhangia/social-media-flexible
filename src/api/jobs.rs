@@ -19,6 +19,8 @@ use crate::api::state::AppState;
 use crate::core::error::AppError;
 use crate::core::manager::CreateJobInput;
 use crate::core::models::Job;
+use crate::core::zip_store::prepare_zip_entries;
+use crate::core::zip_store::stream_zip_archive;
 
 #[derive(Debug, Deserialize)]
 pub struct ListJobsQuery {
@@ -148,6 +150,70 @@ pub async fn download_job_file(
     }
 
     Ok(response)
+}
+
+pub async fn download_job_archive(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, AppError> {
+    let job = state.manager.get_job(id).await?;
+    let (entries, content_length) =
+        prepare_zip_entries(&state.config.download_dir, &job.output_paths).await?;
+
+    let archive_stem = job
+        .title
+        .as_deref()
+        .map(sanitize_archive_stem)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let short_id: String = id.simple().to_string().chars().take(8).collect();
+            format!("album_{short_id}")
+        });
+    let archive_name = format!("{archive_stem}.zip");
+
+    let body = stream_zip_archive(entries);
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    if let Ok(len_header) = HeaderValue::from_str(&content_length.to_string()) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, len_header);
+    }
+    if let Some(disposition) = build_content_disposition(&archive_name) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, disposition);
+    }
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+
+    Ok(response)
+}
+
+fn sanitize_archive_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned
+        .trim()
+        .trim_matches('.')
+        .trim()
+        .chars()
+        .take(120)
+        .collect()
 }
 
 fn build_content_disposition(raw_name: &str) -> Option<HeaderValue> {

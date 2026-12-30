@@ -70,6 +70,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/jobs/{id}/files/{index}",
             get(api::jobs::download_job_file),
         )
+        .route(
+            "/api/jobs/{id}/archive",
+            get(api::jobs::download_job_archive),
+        )
         .route("/api/jobs/{id}/cancel", post(api::jobs::cancel_job))
         .route("/api/jobs/{id}/retry", post(api::jobs::retry_job))
         .route("/api/ws", get(api::ws::ws_handler))

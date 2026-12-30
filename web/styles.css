@@ -633,6 +633,17 @@ a.job-url {
   padding: 8px 10px;
 }
 
+.job-outputs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  font-weight: 550;
+  color: var(--text);
+}
+
 .job-output-row {
   display: flex;
   align-items: center;

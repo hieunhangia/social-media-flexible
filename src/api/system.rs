@@ -9,6 +9,7 @@ use tokio::process::Command;
 
 use crate::api::state::AppState;
 use crate::core::error::AppError;
+use crate::core::retention::calculate_download_dir_bytes;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -29,11 +30,19 @@ pub struct BinariesStatus {
     pub deno: BinaryStatus,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageStatus {
+    pub used_bytes: u64,
+    pub max_storage_mb: u64,
+    pub file_ttl_hours: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SystemStatusResponse {
     pub version: &'static str,
     pub download_dir: String,
     pub binaries: BinariesStatus,
+    pub storage: StorageStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,11 +84,12 @@ pub async fn probe_binary(program: &str, version_arg: &str) -> BinaryStatus {
 }
 
 pub async fn system_status(State(state): State<AppState>) -> Json<SystemStatusResponse> {
-    let (yt_dlp, gallery_dl, ffmpeg, deno) = tokio::join!(
+    let (yt_dlp, gallery_dl, ffmpeg, deno, used_bytes) = tokio::join!(
         probe_binary(&state.config.ytdlp_path, "--version"),
         probe_binary(&state.config.gallery_dl_path, "--version"),
         probe_binary(&state.config.ffmpeg_path, "-version"),
         probe_binary(&state.config.deno_path, "--version"),
+        calculate_download_dir_bytes(&state.config.download_dir),
     );
 
     Json(SystemStatusResponse {
@@ -90,6 +100,11 @@ pub async fn system_status(State(state): State<AppState>) -> Json<SystemStatusRe
             gallery_dl,
             ffmpeg,
             deno,
+        },
+        storage: StorageStatus {
+            used_bytes,
+            max_storage_mb: state.config.max_storage_mb,
+            file_ttl_hours: state.config.file_ttl_hours,
         },
     })
 }

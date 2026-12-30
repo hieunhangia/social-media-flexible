@@ -79,6 +79,9 @@ async fn index_serves_embedded_html() {
     assert!(html.contains("id=\"download-form\""));
     assert!(html.contains("id=\"jobs-list\""));
     assert!(html.contains("id=\"settings-panel\""));
+    assert!(html.contains("id=\"gallerydl-status\""));
+    assert!(html.contains("id=\"deno-status\""));
+    assert!(html.contains("id=\"storage-usage-value\""));
 }
 
 #[tokio::test]
@@ -117,6 +120,31 @@ async fn static_assets_serve_with_expected_content_types() {
             "expected content-type containing '{expected_mime_part}' for {uri}, got '{content_type}'"
         );
     }
+}
+
+#[tokio::test]
+async fn api_js_has_no_default_token_and_exports_archive_helper() {
+    let app = flexible_social_dl::build_router(test_state());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/static/api.js")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let js = std::str::from_utf8(&body).expect("utf8");
+    assert!(!js.contains("change-me-local-token"));
+    assert!(js.contains("buildJobArchiveUrl"));
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 import {
   ApiError,
+  buildJobArchiveUrl,
   buildJobFileUrl,
   buildWsUrl,
   cancelJob,
@@ -39,7 +40,9 @@ const state = {
 const els = {
   wsStatus: document.getElementById("ws-status"),
   ytdlpStatus: document.getElementById("ytdlp-status"),
+  gallerydlStatus: document.getElementById("gallerydl-status"),
   ffmpegStatus: document.getElementById("ffmpeg-status"),
+  denoStatus: document.getElementById("deno-status"),
   btnUpdateYtdlp: document.getElementById("btn-update-ytdlp"),
   btnSettings: document.getElementById("btn-settings"),
   settingsPanel: document.getElementById("settings-panel"),
@@ -49,6 +52,7 @@ const els = {
   btnSaveToken: document.getElementById("btn-save-token"),
   downloadDirValue: document.getElementById("download-dir-value"),
   serverVersion: document.getElementById("server-version"),
+  storageUsageValue: document.getElementById("storage-usage-value"),
   downloadForm: document.getElementById("download-form"),
   inputUrl: document.getElementById("input-url"),
   inputTitle: document.getElementById("input-title"),
@@ -258,7 +262,19 @@ async function loadSystemStatus() {
     els.serverVersion.value = data.version || "—";
     els.downloadDirValue.value = data.download_dir || "—";
     setBinaryBadge(els.ytdlpStatus, "yt-dlp", data.binaries?.yt_dlp);
+    setBinaryBadge(els.gallerydlStatus, "gallery-dl", data.binaries?.gallery_dl);
     setBinaryBadge(els.ffmpegStatus, "ffmpeg", data.binaries?.ffmpeg);
+    setBinaryBadge(els.denoStatus, "deno", data.binaries?.deno);
+    if (data.storage) {
+      const used = Number(data.storage.used_bytes) || 0;
+      const maxMb = Number(data.storage.max_storage_mb) || 0;
+      const ttl = Number(data.storage.file_ttl_hours) || 0;
+      const maxLabel = maxMb > 0 ? formatBytes(maxMb * 1024 * 1024) : "Không giới hạn";
+      const ttlLabel = ttl > 0 ? `${ttl}h` : "Tắt";
+      els.storageUsageValue.value = `${formatBytes(used)} / ${maxLabel} (TTL: ${ttlLabel})`;
+    } else {
+      els.storageUsageValue.value = "—";
+    }
     return true;
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
@@ -266,7 +282,10 @@ async function loadSystemStatus() {
       return false;
     }
     setBinaryBadge(els.ytdlpStatus, "yt-dlp", null);
+    setBinaryBadge(els.gallerydlStatus, "gallery-dl", null);
     setBinaryBadge(els.ffmpegStatus, "ffmpeg", null);
+    setBinaryBadge(els.denoStatus, "deno", null);
+    els.storageUsageValue.value = "—";
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
       setWsBadge("Server Offline", "err");
     }
@@ -459,6 +478,23 @@ function buildJobCard(job) {
   if (outputs.length > 0) {
     const outBox = document.createElement("div");
     outBox.className = "job-outputs";
+    if (outputs.length > 1) {
+      const outHeader = document.createElement("div");
+      outHeader.className = "job-outputs-header";
+
+      const countSpan = document.createElement("span");
+      countSpan.textContent = `${outputs.length} tệp`;
+
+      const zipLink = document.createElement("a");
+      zipLink.className = "btn btn-sm btn-primary";
+      zipLink.href = buildJobArchiveUrl(job.id, getStoredToken());
+      zipLink.setAttribute("download", "");
+      zipLink.textContent = "Tải tất cả (.zip)";
+
+      outHeader.appendChild(countSpan);
+      outHeader.appendChild(zipLink);
+      outBox.appendChild(outHeader);
+    }
     outputs.forEach((filePath, idx) => {
       const row = document.createElement("div");
       row.className = "job-output-row";
@@ -627,6 +663,10 @@ function bindEvents() {
   els.btnSaveToken.addEventListener("click", async () => {
     const saved = setStoredToken(els.inputToken.value);
     els.inputToken.value = saved;
+    if (!saved) {
+      handleAuthFailure("Chưa có API_TOKEN. Vui lòng nhập API_TOKEN của VPS để kết nối.");
+      return;
+    }
     clearAuthFailure();
     state.reconnectAttempt = 0;
     const statusOk = await loadSystemStatus();
@@ -731,9 +771,15 @@ function bindEvents() {
 }
 
 async function init() {
-  els.inputToken.value = getStoredToken();
+  const token = getStoredToken();
+  els.inputToken.value = token;
   updatePlatformPill();
   bindEvents();
+
+  if (!token) {
+    handleAuthFailure("Chưa có API_TOKEN. Vui lòng nhập API_TOKEN của VPS để kết nối.");
+    return;
+  }
 
   const statusOk = await loadSystemStatus();
   if (state.authError) {

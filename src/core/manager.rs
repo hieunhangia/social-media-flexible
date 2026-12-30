@@ -166,6 +166,34 @@ impl JobManager {
         self.inner.store.list_jobs(limit, offset).await
     }
 
+    pub async fn list_terminal_jobs_with_outputs(&self) -> Result<Vec<Job>, AppError> {
+        self.inner.store.list_terminal_jobs_with_outputs().await
+    }
+
+    pub async fn clear_job_outputs(&self, id: Uuid) -> Result<Option<Job>, AppError> {
+        match self
+            .inner
+            .store
+            .update_job(
+                id,
+                JobPatch {
+                    output_paths: Some(Vec::new()),
+                    ..JobPatch::default()
+                },
+            )
+            .await
+        {
+            Ok(updated) => {
+                self.broadcast(JobEvent::JobUpdated {
+                    job: updated.clone(),
+                });
+                Ok(Some(updated))
+            }
+            Err(AppError::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     pub async fn get_job(&self, id: Uuid) -> Result<Job, AppError> {
         self.inner
             .store
@@ -1076,7 +1104,7 @@ pub async fn cleanup_temp_artifacts(download_dir: &Path) -> usize {
     removed
 }
 
-fn is_temp_artifact_name(name: &str) -> bool {
+pub(crate) fn is_temp_artifact_name(name: &str) -> bool {
     name.ends_with(".part")
         || name.contains(".remuxing.")
         || (name.starts_with('.') && (name.contains("_v.") || name.contains("_a.")))

@@ -968,3 +968,259 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl() {
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn download_job_archive_streams_valid_zip_with_dedup_utf8_and_bounds() {
+    use flexible_social_dl::core::zip_store::crc32_ieee;
+
+    assert_eq!(crc32_ieee(b"123456789", 0), 0xCBF4_3926);
+    let partial = crc32_ieee(b"1234", 0);
+    assert_eq!(crc32_ieee(b"56789", partial), 0xCBF4_3926);
+
+    let env = TestEnv::new();
+    let fb_dir = env.state.config.download_dir.join("facebook");
+    let ig_dir = env.state.config.download_dir.join("instagram");
+    std::fs::create_dir_all(&fb_dir).expect("create fb dir");
+    std::fs::create_dir_all(&ig_dir).expect("create ig dir");
+
+    let file1 = fb_dir.join("photo.jpg");
+    let data1 = b"FACEBOOK_PHOTO_BYTES_11111".to_vec();
+    std::fs::write(&file1, &data1).expect("write file1");
+
+    let file2 = ig_dir.join("photo.jpg");
+    let data2 = b"INSTAGRAM_PHOTO_BYTES_22222222".to_vec();
+    std::fs::write(&file2, &data2).expect("write file2");
+
+    let file3 = fb_dir.join("ảnh_đẹp.jpg");
+    let data3 = b"VIETNAMESE_UTF8_FILE_333".to_vec();
+    std::fs::write(&file3, &data3).expect("write file3");
+
+    let outside_file = env.dir.join("secret.txt");
+    std::fs::write(&outside_file, b"TOP_SECRET").expect("write outside");
+
+    let album_id = Uuid::new_v4();
+    env.state
+        .store
+        .insert_job(NewJobRecord {
+            id: album_id,
+            source_url: "https://www.facebook.com/media/set/1".to_string(),
+            platform: Platform::Facebook,
+            lane: JobLane::Direct,
+            media_kind: MediaKind::Album,
+            title: Some("Bộ sưu tập: 2026".to_string()),
+        })
+        .await
+        .expect("insert album");
+    env.state
+        .store
+        .update_job(
+            album_id,
+            JobPatch {
+                status: Some(JobStatus::Completed),
+                output_paths: Some(vec![
+                    file1.to_string_lossy().into_owned(),
+                    file2.to_string_lossy().into_owned(),
+                    file3.to_string_lossy().into_owned(),
+                    outside_file.to_string_lossy().into_owned(),
+                ]),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("update album");
+
+    // 1. Missing token -> 401
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/jobs/{album_id}/archive"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Valid request -> 200 OK with valid ZIP binary
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/jobs/{album_id}/archive?token={TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/zip")
+    );
+    assert_eq!(
+        res.headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let disp = res
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .expect("content-disposition");
+    assert!(disp.starts_with("attachment; filename=\""));
+    assert!(disp.contains(".zip"));
+
+    let declared_len: usize = res
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .expect("content-length")
+        .parse()
+        .expect("parse content-length");
+
+    let zip = res.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(zip.len(), declared_len);
+
+    // Parse Local File Headers & payloads
+    let expected = [
+        ("photo.jpg", data1.as_slice()),
+        ("photo_2.jpg", data2.as_slice()),
+        ("ảnh_đẹp.jpg", data3.as_slice()),
+    ];
+    let read_u16 = |off: usize| u16::from_le_bytes([zip[off], zip[off + 1]]);
+    let read_u32 =
+        |off: usize| u32::from_le_bytes([zip[off], zip[off + 1], zip[off + 2], zip[off + 3]]);
+
+    let mut cursor = 0usize;
+    let mut local_offsets = Vec::new();
+    for (exp_name, exp_bytes) in expected {
+        assert_eq!(read_u32(cursor), 0x0403_4b50, "local header sig");
+        assert_eq!(read_u16(cursor + 4), 20);
+        assert_eq!(read_u16(cursor + 6), 0x0800, "utf8 flag");
+        assert_eq!(read_u16(cursor + 8), 0, "store method");
+        let crc = read_u32(cursor + 14);
+        let comp_size = read_u32(cursor + 18) as usize;
+        let uncomp_size = read_u32(cursor + 22) as usize;
+        let name_len = read_u16(cursor + 26) as usize;
+        let extra_len = read_u16(cursor + 28) as usize;
+        let name = std::str::from_utf8(&zip[cursor + 30..cursor + 30 + name_len])
+            .expect("utf8 entry name");
+        let payload_start = cursor + 30 + name_len + extra_len;
+        let payload = &zip[payload_start..payload_start + comp_size];
+
+        assert_eq!(name, exp_name);
+        assert_eq!(comp_size, exp_bytes.len());
+        assert_eq!(uncomp_size, exp_bytes.len());
+        assert_eq!(payload, exp_bytes);
+        assert_eq!(crc, crc32_ieee(exp_bytes, 0));
+
+        local_offsets.push(cursor as u32);
+        cursor = payload_start + comp_size;
+    }
+
+    // Parse Central Directory Headers
+    let cd_start = cursor;
+    for (idx, (exp_name, exp_bytes)) in expected.iter().enumerate() {
+        assert_eq!(read_u32(cursor), 0x0201_4b50, "central dir sig");
+        assert_eq!(read_u16(cursor + 8), 0x0800, "cd utf8 flag");
+        assert_eq!(read_u16(cursor + 10), 0, "cd store method");
+        assert_eq!(read_u32(cursor + 16), crc32_ieee(exp_bytes, 0));
+        assert_eq!(read_u32(cursor + 20) as usize, exp_bytes.len());
+        assert_eq!(read_u32(cursor + 24) as usize, exp_bytes.len());
+        let name_len = read_u16(cursor + 28) as usize;
+        let local_off = read_u32(cursor + 42);
+        let name =
+            std::str::from_utf8(&zip[cursor + 46..cursor + 46 + name_len]).expect("utf8 cd name");
+        assert_eq!(name, *exp_name);
+        assert_eq!(local_off, local_offsets[idx]);
+        cursor += 46 + name_len;
+    }
+    let cd_size = cursor - cd_start;
+
+    // Parse End of Central Directory
+    assert_eq!(read_u32(cursor), 0x0605_4b50, "eocd sig");
+    assert_eq!(read_u16(cursor + 8), expected.len() as u16);
+    assert_eq!(read_u16(cursor + 10), expected.len() as u16);
+    assert_eq!(read_u32(cursor + 12) as usize, cd_size);
+    assert_eq!(read_u32(cursor + 16) as usize, cd_start);
+    assert_eq!(read_u16(cursor + 20), 0);
+    assert_eq!(cursor + 22, zip.len());
+
+    // 3. Empty outputs -> 404
+    let empty_id = Uuid::new_v4();
+    env.state
+        .store
+        .insert_job(NewJobRecord {
+            id: empty_id,
+            source_url: "https://www.facebook.com/media/set/empty".to_string(),
+            platform: Platform::Facebook,
+            lane: JobLane::Direct,
+            media_kind: MediaKind::Album,
+            title: None,
+        })
+        .await
+        .expect("insert empty");
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/jobs/{empty_id}/archive"))
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // 4. Only outside files -> 404
+    let outside_only_id = Uuid::new_v4();
+    env.state
+        .store
+        .insert_job(NewJobRecord {
+            id: outside_only_id,
+            source_url: "https://www.facebook.com/media/set/outside".to_string(),
+            platform: Platform::Facebook,
+            lane: JobLane::Direct,
+            media_kind: MediaKind::Album,
+            title: None,
+        })
+        .await
+        .expect("insert outside only");
+    env.state
+        .store
+        .update_job(
+            outside_only_id,
+            JobPatch {
+                status: Some(JobStatus::Completed),
+                output_paths: Some(vec![outside_file.to_string_lossy().into_owned()]),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("update outside only");
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/jobs/{outside_only_id}/archive"))
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}

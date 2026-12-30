@@ -370,3 +370,251 @@ async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
     let stored = state.manager.get_job(job.id).await.expect("get final job");
     assert_eq!(stored.status, JobStatus::Completed);
 }
+
+#[tokio::test]
+async fn prune_storage_handles_ttl_quota_and_protects_active_and_outside_files() {
+    use flexible_social_dl::core::models::JobLane;
+    use flexible_social_dl::core::models::JobPatch;
+    use flexible_social_dl::core::models::MediaKind;
+    use flexible_social_dl::core::models::NewJobRecord;
+    use flexible_social_dl::core::models::Platform;
+    use flexible_social_dl::core::models::now_epoch_ms;
+    use flexible_social_dl::core::retention::calculate_download_dir_bytes;
+    use flexible_social_dl::core::retention::prune_storage;
+
+    let dir = TempDir::new("fsdl-retention-test");
+    let download_dir = dir.path().join("downloads");
+    let fb_dir = download_dir.join("facebook");
+    std::fs::create_dir_all(&fb_dir).expect("create fb dir");
+    let db_path = dir.path().join("retention.db");
+
+    let config = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        api_token: "retention-test-token".to_string(),
+        download_dir: download_dir.clone(),
+        db_path: db_path.clone(),
+        ytdlp_path: "definitely-missing-yt-dlp".to_string(),
+        gallery_dl_path: "definitely-missing-gallery-dl".to_string(),
+        ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
+        deno_path: "definitely-missing-deno".to_string(),
+        allowed_origins: Vec::new(),
+        file_ttl_hours: 24,
+        max_storage_mb: 1,
+    };
+    let store = SqliteStore::open(&db_path).expect("open sqlite");
+    let state = AppState::new(config, store.clone()).expect("app state");
+    let mut rx = state.manager.subscribe();
+
+    let outside_file = dir.path().join("keep_outside.txt");
+    create_file(&outside_file, b"OUTSIDE");
+
+    // Temp artifact should be ignored by calculate_download_dir_bytes
+    let temp_part = fb_dir.join("inflight.mp4.part");
+    create_file(&temp_part, &vec![0u8; 256 * 1024]);
+
+    let now = now_epoch_ms();
+    let set_updated_at = |job_id: Uuid, ts: i64| {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw conn");
+        conn.execute(
+            "UPDATE jobs SET updated_at_ms = ?2 WHERE id = ?1",
+            rusqlite::params![job_id.to_string(), ts],
+        )
+        .expect("backdate updated_at_ms");
+    };
+
+    // 1. Expired completed job (48h old) with inside + outside file
+    let expired_file = fb_dir.join("expired.mp4");
+    create_file(&expired_file, &vec![1u8; 100 * 1024]);
+    let expired_id = Uuid::new_v4();
+    store
+        .insert_job(NewJobRecord {
+            id: expired_id,
+            source_url: "https://www.facebook.com/watch/?v=expired".to_string(),
+            platform: Platform::Facebook,
+            lane: JobLane::Direct,
+            media_kind: MediaKind::Video,
+            title: Some("Expired".to_string()),
+        })
+        .await
+        .expect("insert expired");
+    store
+        .update_job(
+            expired_id,
+            JobPatch {
+                status: Some(JobStatus::Completed),
+                output_paths: Some(vec![
+                    expired_file.to_string_lossy().into_owned(),
+                    outside_file.to_string_lossy().into_owned(),
+                ]),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("update expired");
+    set_updated_at(expired_id, now - 48 * 3_600_000);
+
+    // 2. Active (downloading) job with old timestamp -> must NEVER be pruned
+    let active_file = fb_dir.join("active.mp4");
+    create_file(&active_file, &vec![2u8; 50 * 1024]);
+    let active_id = Uuid::new_v4();
+    store
+        .insert_job(NewJobRecord {
+            id: active_id,
+            source_url: "https://www.facebook.com/watch/?v=active".to_string(),
+            platform: Platform::Facebook,
+            lane: JobLane::Direct,
+            media_kind: MediaKind::Video,
+            title: Some("Active".to_string()),
+        })
+        .await
+        .expect("insert active");
+    store
+        .update_job(
+            active_id,
+            JobPatch {
+                status: Some(JobStatus::Downloading),
+                output_paths: Some(vec![active_file.to_string_lossy().into_owned()]),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("update active");
+    set_updated_at(active_id, now - 72 * 3_600_000);
+
+    // 3. Older fresh job (~700 KiB) and newer fresh job (~700 KiB) -> total ~1.45 MiB > 1 MiB quota
+    let quota_old_file = fb_dir.join("quota_old.mp4");
+    create_file(&quota_old_file, &vec![3u8; 700 * 1024]);
+    let quota_old_id = Uuid::new_v4();
+    store
+        .insert_job(NewJobRecord {
+            id: quota_old_id,
+            source_url: "https://www.facebook.com/watch/?v=old".to_string(),
+            platform: Platform::Facebook,
+            lane: JobLane::Direct,
+            media_kind: MediaKind::Video,
+            title: Some("Old".to_string()),
+        })
+        .await
+        .expect("insert quota old");
+    store
+        .update_job(
+            quota_old_id,
+            JobPatch {
+                status: Some(JobStatus::Completed),
+                output_paths: Some(vec![quota_old_file.to_string_lossy().into_owned()]),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("update quota old");
+    set_updated_at(quota_old_id, now - 2 * 3_600_000);
+
+    let quota_new_file = fb_dir.join("quota_new.mp4");
+    create_file(&quota_new_file, &vec![4u8; 700 * 1024]);
+    let quota_new_id = Uuid::new_v4();
+    store
+        .insert_job(NewJobRecord {
+            id: quota_new_id,
+            source_url: "https://www.facebook.com/watch/?v=new".to_string(),
+            platform: Platform::Facebook,
+            lane: JobLane::Direct,
+            media_kind: MediaKind::Video,
+            title: Some("New".to_string()),
+        })
+        .await
+        .expect("insert quota new");
+    store
+        .update_job(
+            quota_new_id,
+            JobPatch {
+                status: Some(JobStatus::Completed),
+                output_paths: Some(vec![quota_new_file.to_string_lossy().into_owned()]),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("update quota new");
+    set_updated_at(quota_new_id, now - 60_000);
+
+    // Confirm temp .part is excluded from byte calculation
+    let expected_before = (100 + 50 + 700 + 700) * 1024u64;
+    assert_eq!(
+        calculate_download_dir_bytes(&download_dir).await,
+        expected_before
+    );
+
+    // Disabled TTL (0) and disabled quota (0) -> no-op
+    let noop = prune_storage(&state.manager, &download_dir, 0, 0)
+        .await
+        .expect("noop prune");
+    assert_eq!(noop.expired_files_removed, 0);
+    assert_eq!(noop.quota_files_removed, 0);
+    assert_eq!(noop.jobs_pruned, 0);
+    assert_eq!(noop.remaining_bytes, expected_before);
+
+    // Run real retention sweep (24h TTL, 1 MiB quota)
+    let report = prune_storage(&state.manager, &download_dir, 24, 1)
+        .await
+        .expect("prune storage");
+    assert_eq!(report.expired_files_removed, 1);
+    assert_eq!(report.quota_files_removed, 1);
+    assert_eq!(report.jobs_pruned, 2);
+    assert_eq!(report.remaining_bytes, (50 + 700) * 1024u64);
+
+    assert!(!expired_file.exists(), "expired file should be deleted");
+    assert!(!quota_old_file.exists(), "oldest over-quota file deleted");
+    assert!(quota_new_file.is_file(), "newest fresh file preserved");
+    assert!(active_file.is_file(), "active job file preserved");
+    assert!(outside_file.is_file(), "outside file preserved");
+    assert!(temp_part.is_file(), "temp file untouched by retention");
+
+    assert!(
+        store
+            .get_job(expired_id)
+            .await
+            .expect("get expired")
+            .expect("present")
+            .output_paths
+            .is_empty()
+    );
+    assert!(
+        store
+            .get_job(quota_old_id)
+            .await
+            .expect("get quota old")
+            .expect("present")
+            .output_paths
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .get_job(quota_new_id)
+            .await
+            .expect("get quota new")
+            .expect("present")
+            .output_paths
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .get_job(active_id)
+            .await
+            .expect("get active")
+            .expect("present")
+            .output_paths
+            .len(),
+        1
+    );
+
+    // Verify JobUpdated broadcast events emitted for cleared jobs
+    let mut updated_ids = Vec::new();
+    while let Ok(evt) = rx.try_recv() {
+        if let JobEvent::JobUpdated { job } = evt {
+            updated_ids.push(job.id);
+        }
+    }
+    assert!(updated_ids.contains(&expired_id));
+    assert!(updated_ids.contains(&quota_old_id));
+}

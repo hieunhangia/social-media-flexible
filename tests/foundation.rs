@@ -349,6 +349,9 @@ async fn auth_middleware_enforces_token_on_system_status() {
     assert!(json["binaries"]["yt_dlp"]["version"].is_null());
     assert!(json["binaries"]["gallery_dl"]["version"].is_null());
     assert!(json["binaries"]["deno"]["version"].is_null());
+    assert_eq!(json["storage"]["used_bytes"], 0);
+    assert_eq!(json["storage"]["max_storage_mb"], 20480);
+    assert_eq!(json["storage"]["file_ttl_hours"], 24);
 
     // Valid query param -> 200
     let res = app

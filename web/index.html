@@ -14,7 +14,9 @@
           <div class="status-group">
             <span id="ws-status" class="badge">Đang kết nối...</span>
             <span id="ytdlp-status" class="badge">yt-dlp: —</span>
+            <span id="gallerydl-status" class="badge">gallery-dl: —</span>
             <span id="ffmpeg-status" class="badge">ffmpeg: —</span>
+            <span id="deno-status" class="badge">deno: —</span>
           </div>
         </div>
         <div class="header-actions">
@@ -47,7 +49,7 @@
                 type="password"
                 autocomplete="off"
                 spellcheck="false"
-                placeholder="Nhập API token..."
+                placeholder="Nhập API_TOKEN đã cấu hình trên VPS..."
               />
               <button
                 id="btn-toggle-token"
@@ -69,6 +71,10 @@
           <div class="field">
             <label for="server-version">Phiên bản máy chủ</label>
             <input id="server-version" type="text" readonly value="—" />
+          </div>
+          <div class="field">
+            <label for="storage-usage-value">Dung lượng lưu trữ</label>
+            <input id="storage-usage-value" type="text" readonly value="—" />
           </div>
         </div>
       </section>

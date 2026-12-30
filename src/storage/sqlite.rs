@@ -184,6 +184,34 @@ impl SqliteStore {
         .await
     }
 
+    pub async fn list_terminal_jobs_with_outputs(&self) -> Result<Vec<Job>, AppError> {
+        self.run_blocking(|conn| {
+            let sql = format!(
+                "SELECT {SELECT_JOB_COLUMNS} FROM jobs
+                 WHERE status IN ('completed', 'failed', 'canceled')
+                   AND output_paths_json != '[]'
+                 ORDER BY updated_at_ms ASC, created_at_ms ASC"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| {
+                AppError::Storage(format!(
+                    "failed to prepare list_terminal_jobs_with_outputs: {e}"
+                ))
+            })?;
+
+            let rows = stmt
+                .query_map([], row_to_raw_job)
+                .map_err(|e| AppError::Storage(format!("failed to query terminal jobs: {e}")))?;
+
+            let mut jobs = Vec::new();
+            for row in rows {
+                let raw = row.map_err(|e| AppError::Storage(format!("failed to read row: {e}")))?;
+                jobs.push(raw.into_job()?);
+            }
+            Ok(jobs)
+        })
+        .await
+    }
+
     pub async fn update_job(&self, id: Uuid, patch: JobPatch) -> Result<Job, AppError> {
         self.run_blocking(move |conn| {
             let mut job = get_job_sync(conn, id)?

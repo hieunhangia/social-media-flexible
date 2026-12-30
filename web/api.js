@@ -1,5 +1,4 @@
 const TOKEN_STORAGE_KEY = "fsdl_api_token";
-const DEFAULT_TOKEN = "change-me-local-token";
 
 export class ApiError extends Error {
   constructor(status, code, message) {
@@ -14,11 +13,11 @@ export function getStoredToken() {
   try {
     const raw = window.localStorage.getItem(TOKEN_STORAGE_KEY);
     if (raw === null || raw.trim() === "") {
-      return DEFAULT_TOKEN;
+      return "";
     }
     return raw.trim();
   } catch {
-    return DEFAULT_TOKEN;
+    return "";
   }
 }
 
@@ -33,7 +32,7 @@ export function setStoredToken(token) {
   } catch {
     // Ignore storage quota / privacy mode failures.
   }
-  return cleaned || DEFAULT_TOKEN;
+  return cleaned;
 }
 
 export async function apiRequest(path, { method = "GET", body, token } = {}) {
@@ -117,6 +116,11 @@ export function deleteJob(token, id, deleteFiles = false) {
 export function buildJobFileUrl(id, index, token) {
   const resolvedToken = token !== undefined ? token : getStoredToken();
   return `/api/jobs/${encodeURIComponent(id)}/files/${index}?token=${encodeURIComponent(resolvedToken)}`;
+}
+
+export function buildJobArchiveUrl(id, token) {
+  const resolvedToken = token !== undefined ? token : getStoredToken();
+  return `/api/jobs/${encodeURIComponent(id)}/archive?token=${encodeURIComponent(resolvedToken)}`;
 }
 
 export function buildWsUrl(token) {
