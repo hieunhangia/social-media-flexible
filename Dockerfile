@@ -6,15 +6,21 @@ WORKDIR /build
 ENV CARGO_BUILD_JOBS=2
 
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src \
-    && printf 'fn main() {}\n' > src/main.rs \
-    && : > src/lib.rs \
-    && cargo build --release --locked
+COPY crates/core/Cargo.toml crates/core/Cargo.toml
+COPY crates/server/Cargo.toml crates/server/Cargo.toml
+COPY crates/desktop/Cargo.toml crates/desktop/Cargo.toml
+RUN mkdir -p crates/core/src crates/server/src crates/desktop/src \
+    && : > crates/core/src/lib.rs \
+    && : > crates/server/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/server/src/main.rs \
+    && printf 'fn main() {}\n' > crates/desktop/src/main.rs \
+    && cargo build --release --locked -p smf-server
 
-COPY src ./src
+COPY crates/core ./crates/core
+COPY crates/server ./crates/server
 COPY web ./web
-RUN touch src/main.rs src/lib.rs \
-    && cargo build --release --locked
+RUN touch crates/core/src/lib.rs crates/server/src/lib.rs crates/server/src/main.rs \
+    && cargo build --release --locked -p smf-server
 
 FROM debian:trixie-slim AS runtime
 

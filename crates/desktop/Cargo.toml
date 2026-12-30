@@ -1,0 +1,23 @@
+[package]
+name = "smf-desktop"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "social-media-flexible"
+path = "src/main.rs"
+
+[dependencies]
+smf-core = { path = "../core" }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "crisp"] }
+rfd = { version = "0.15", default-features = false, features = ["tokio"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iced = { version = "0.14", default-features = false, features = ["wayland", "x11"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }

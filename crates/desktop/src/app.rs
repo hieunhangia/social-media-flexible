@@ -1,0 +1,1225 @@
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::hash::Hasher;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use iced::Alignment;
+use iced::Background;
+use iced::Border;
+use iced::Color;
+use iced::Element;
+use iced::Length;
+use iced::Size;
+use iced::Subscription;
+use iced::Task;
+use iced::Theme;
+use iced::futures::SinkExt as _;
+use iced::widget::button;
+use iced::widget::column;
+use iced::widget::container;
+use iced::widget::progress_bar;
+use iced::widget::row;
+use iced::widget::scrollable;
+use iced::widget::text;
+use iced::widget::text_input;
+use iced::window;
+use smf_core::JobEvent;
+use smf_core::JobManager;
+use smf_core::capture::build_job_input_from_url;
+use smf_core::core::manager::cleanup_temp_dir;
+use smf_core::core::models::Job;
+use smf_core::core::models::JobLane;
+use smf_core::core::models::JobStatus;
+use smf_core::downloaders::DownloadConfig;
+use smf_core::downloaders::SegmentedDownloader;
+use smf_core::storage::FileStorage;
+use smf_core::storage::LocalFileStorage;
+use smf_core::storage::SqliteStore;
+use smf_core::tools::BinariesStatus;
+use smf_core::tools::probe_all_binaries;
+use smf_core::tools::update_ytdlp;
+use tokio::sync::broadcast::error::RecvError;
+use uuid::Uuid;
+
+use crate::config::DesktopSettings;
+use crate::format::detect_input_badge;
+use crate::format::format_bytes;
+use crate::format::format_speed;
+use crate::format::is_active_status;
+use crate::format::status_label;
+use crate::platform::open_path_in_os;
+
+const MAX_CONCURRENT_DOWNLOADS: usize = 3;
+
+const BG_CARD: Color = Color::from_rgb(0.11, 0.13, 0.19);
+const BG_JOB: Color = Color::from_rgb(0.08, 0.10, 0.15);
+const BG_BADGE_OK: Color = Color::from_rgba(0.13, 0.77, 0.37, 0.18);
+const BG_BADGE_ERR: Color = Color::from_rgba(0.94, 0.27, 0.27, 0.20);
+const BG_BADGE_INFO: Color = Color::from_rgba(0.22, 0.74, 0.97, 0.18);
+const BG_BADGE_WARN: Color = Color::from_rgba(0.96, 0.62, 0.04, 0.18);
+const BG_BADGE_PURPLE: Color = Color::from_rgba(0.65, 0.55, 0.98, 0.20);
+const BORDER_SUBTLE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.10);
+const TEXT_MUTED: Color = Color::from_rgb(0.62, 0.67, 0.78);
+const TEXT_OK: Color = Color::from_rgb(0.35, 0.90, 0.55);
+const TEXT_ERR: Color = Color::from_rgb(0.99, 0.45, 0.45);
+const TEXT_INFO: Color = Color::from_rgb(0.45, 0.82, 0.99);
+const TEXT_WARN: Color = Color::from_rgb(0.99, 0.75, 0.25);
+const TEXT_PURPLE: Color = Color::from_rgb(0.76, 0.68, 0.99);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterTab {
+    All,
+    Active,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+enum NoticeKind {
+    Info,
+    Ok,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct Notice {
+    kind: NoticeKind,
+    text: String,
+}
+
+#[derive(Clone)]
+struct SubscriptionKey {
+    generation: u64,
+    manager: JobManager,
+}
+
+impl Hash for SubscriptionKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.generation.hash(state);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    UrlChanged(String),
+    TitleChanged(String),
+    SubmitDownload,
+    JobSubmitted(Result<Job, String>),
+    JobEventReceived(JobEvent),
+    JobsRefreshed(Result<Vec<Job>, String>),
+    RefreshJobs,
+    FilterSelected(FilterTab),
+    CancelJob(Uuid),
+    RetryJob(Uuid),
+    RemoveJobRecord(Uuid),
+    DeleteJobAndFiles(Uuid),
+    ActionFinished(Result<Option<String>, String>),
+    OpenFile(PathBuf),
+    OpenFolder(PathBuf),
+    OpenDownloadRoot,
+    ToggleSettings,
+    DraftDownloadDirChanged(String),
+    DraftYtdlpChanged(String),
+    DraftGalleryDlChanged(String),
+    DraftFfmpegChanged(String),
+    DraftDenoChanged(String),
+    PickDownloadFolder,
+    FolderPicked(Option<PathBuf>),
+    SaveSettings,
+    BinariesProbed(BinariesStatus),
+    UpdateYtdlp,
+    YtdlpUpdated(Result<String, String>),
+    CloseRequested(window::Id),
+    ReadyToExit,
+}
+
+pub struct DesktopApp {
+    settings: DesktopSettings,
+    draft_download_dir: String,
+    draft_ytdlp: String,
+    draft_gallery_dl: String,
+    draft_ffmpeg: String,
+    draft_deno: String,
+    settings_open: bool,
+    store: SqliteStore,
+    storage: Arc<LocalFileStorage>,
+    manager: JobManager,
+    manager_generation: u64,
+    binaries: Option<BinariesStatus>,
+    url_input: String,
+    title_input: String,
+    jobs: HashMap<Uuid, Job>,
+    active_filter: FilterTab,
+    notice: Option<Notice>,
+    updating_ytdlp: bool,
+    shutting_down: bool,
+    init_error: Option<String>,
+}
+
+pub fn run() -> iced::Result {
+    iced::application(boot, update, view)
+        .title(|_state: &DesktopApp| "social-media-flexible".to_owned())
+        .theme(|_state: &DesktopApp| Theme::TokyoNight)
+        .window_size(Size::new(960.0, 680.0))
+        .centered()
+        .exit_on_close_request(false)
+        .subscription(subscription)
+        .run()
+}
+
+fn build_manager(
+    settings: &DesktopSettings,
+    store: &SqliteStore,
+) -> (Arc<LocalFileStorage>, JobManager) {
+    let storage = Arc::new(LocalFileStorage::new(settings.download_dir.clone()));
+    let _ = std::fs::create_dir_all(&settings.download_dir);
+    let _ = std::fs::create_dir_all(settings.temp_dir());
+    let downloader = SegmentedDownloader::new(DownloadConfig::default())
+        .expect("failed to initialize HTTP downloader");
+    let manager = JobManager::new(
+        settings.to_engine_config(),
+        store.clone(),
+        Arc::clone(&storage) as Arc<dyn FileStorage>,
+        downloader,
+        MAX_CONCURRENT_DOWNLOADS,
+    );
+    (storage, manager)
+}
+
+fn boot() -> (DesktopApp, Task<Message>) {
+    let settings = DesktopSettings::load();
+    let db_path = DesktopSettings::db_path();
+    let (store, init_error) = match SqliteStore::open(&db_path) {
+        Ok(store) => (store, None),
+        Err(err) => (
+            SqliteStore::open_in_memory().expect("in-memory sqlite fallback"),
+            Some(format!("Không mở được cơ sở dữ liệu cục bộ: {err}")),
+        ),
+    };
+
+    let (storage, manager) = build_manager(&settings, &store);
+
+    let startup_store = store.clone();
+    let startup_temp = settings.temp_dir();
+    let startup_storage = Arc::clone(&storage);
+    let probe_settings = settings.clone();
+
+    let init_tasks = Task::batch([
+        Task::perform(
+            async move {
+                let _ = startup_storage.init().await;
+                let _ = startup_store.mark_interrupted_jobs_failed().await;
+                let _ = cleanup_temp_dir(&startup_temp).await;
+                startup_store
+                    .list_jobs(150, 0)
+                    .await
+                    .map_err(|e| format!("Không tải được lịch sử: {e}"))
+            },
+            Message::JobsRefreshed,
+        ),
+        Task::perform(
+            async move {
+                probe_all_binaries(
+                    &probe_settings.resolved_ytdlp(),
+                    &probe_settings.resolved_gallery_dl(),
+                    &probe_settings.resolved_ffmpeg(),
+                    &probe_settings.resolved_deno(),
+                )
+                .await
+            },
+            Message::BinariesProbed,
+        ),
+    ]);
+
+    let state = DesktopApp {
+        draft_download_dir: settings.download_dir.display().to_string(),
+        draft_ytdlp: settings.ytdlp_path.clone(),
+        draft_gallery_dl: settings.gallery_dl_path.clone(),
+        draft_ffmpeg: settings.ffmpeg_path.clone(),
+        draft_deno: settings.deno_path.clone(),
+        settings,
+        settings_open: false,
+        store,
+        storage,
+        manager,
+        manager_generation: 1,
+        binaries: None,
+        url_input: String::new(),
+        title_input: String::new(),
+        jobs: HashMap::new(),
+        active_filter: FilterTab::All,
+        notice: init_error.clone().map(|text| Notice {
+            kind: NoticeKind::Error,
+            text,
+        }),
+        updating_ytdlp: false,
+        shutting_down: false,
+        init_error,
+    };
+
+    (state, init_tasks)
+}
+
+fn subscription(state: &DesktopApp) -> Subscription<Message> {
+    let key = SubscriptionKey {
+        generation: state.manager_generation,
+        manager: state.manager.clone(),
+    };
+    Subscription::batch([
+        Subscription::run_with(key, stream_job_events),
+        window::close_requests().map(Message::CloseRequested),
+    ])
+}
+
+fn stream_job_events(key: &SubscriptionKey) -> iced::futures::stream::BoxStream<'static, Message> {
+    let manager = key.manager.clone();
+    Box::pin(iced::stream::channel(64, async move |mut output| {
+        let mut rx = manager.subscribe();
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    if output.send(Message::JobEventReceived(event)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {
+                    if let Ok(jobs) = manager.list_jobs(150, 0).await
+                        && output
+                            .send(Message::JobEventReceived(JobEvent::Snapshot { jobs }))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    }))
+}
+
+fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
+    match message {
+        Message::UrlChanged(v) => {
+            state.url_input = v;
+            Task::none()
+        }
+        Message::TitleChanged(v) => {
+            state.title_input = v;
+            Task::none()
+        }
+        Message::SubmitDownload => {
+            let url = state.url_input.trim().to_owned();
+            if url.is_empty() {
+                state.notice = Some(Notice {
+                    kind: NoticeKind::Error,
+                    text: "Vui lòng nhập URL video, luồng .m3u8/.mpd hoặc link /capture#payload=..."
+                        .to_owned(),
+                });
+                return Task::none();
+            }
+            let title = {
+                let t = state.title_input.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_owned())
+                }
+            };
+            let input = match build_job_input_from_url(&url, title) {
+                Ok(input) => input,
+                Err(err) => {
+                    state.notice = Some(Notice {
+                        kind: NoticeKind::Error,
+                        text: format!("URL không hợp lệ: {err}"),
+                    });
+                    return Task::none();
+                }
+            };
+            let manager = state.manager.clone();
+            Task::perform(
+                async move {
+                    manager
+                        .submit_job(input)
+                        .await
+                        .map_err(|e| format!("Không thể bắt đầu tải: {e}"))
+                },
+                Message::JobSubmitted,
+            )
+        }
+        Message::JobSubmitted(res) => {
+            match res {
+                Ok(job) => {
+                    state.url_input.clear();
+                    state.title_input.clear();
+                    state.jobs.insert(job.id, job);
+                    state.notice = Some(Notice {
+                        kind: NoticeKind::Ok,
+                        text: "Đã thêm tác vụ và bắt đầu tải trực tiếp về máy.".to_owned(),
+                    });
+                }
+                Err(err) => {
+                    state.notice = Some(Notice {
+                        kind: NoticeKind::Error,
+                        text: err,
+                    });
+                }
+            }
+            Task::none()
+        }
+        Message::JobEventReceived(event) => {
+            match event {
+                JobEvent::Snapshot { jobs } => {
+                    state.jobs.clear();
+                    for job in jobs {
+                        state.jobs.insert(job.id, job);
+                    }
+                }
+                JobEvent::JobCreated { job } | JobEvent::JobUpdated { job } => {
+                    state.jobs.insert(job.id, job);
+                }
+                JobEvent::JobDeleted { id } => {
+                    state.jobs.remove(&id);
+                }
+            }
+            Task::none()
+        }
+        Message::JobsRefreshed(res) => {
+            match res {
+                Ok(jobs) => {
+                    state.jobs.clear();
+                    for job in jobs {
+                        state.jobs.insert(job.id, job);
+                    }
+                }
+                Err(err) => {
+                    state.notice = Some(Notice {
+                        kind: NoticeKind::Error,
+                        text: err,
+                    });
+                }
+            }
+            Task::none()
+        }
+        Message::RefreshJobs => {
+            let manager = state.manager.clone();
+            Task::perform(
+                async move {
+                    manager
+                        .list_jobs(150, 0)
+                        .await
+                        .map_err(|e| format!("Không làm mới được danh sách: {e}"))
+                },
+                Message::JobsRefreshed,
+            )
+        }
+        Message::FilterSelected(tab) => {
+            state.active_filter = tab;
+            Task::none()
+        }
+        Message::CancelJob(id) => {
+            let manager = state.manager.clone();
+            Task::perform(
+                async move {
+                    manager
+                        .cancel_job(id)
+                        .await
+                        .map(|_| Some("Đã hủy tác vụ.".to_owned()))
+                        .map_err(|e| format!("Không hủy được tác vụ: {e}"))
+                },
+                Message::ActionFinished,
+            )
+        }
+        Message::RetryJob(id) => {
+            let manager = state.manager.clone();
+            Task::perform(
+                async move {
+                    manager
+                        .retry_job(id)
+                        .await
+                        .map(|_| Some("Đã đưa tác vụ vào hàng đợi tải lại.".to_owned()))
+                        .map_err(|e| format!("Không thử lại được tác vụ: {e}"))
+                },
+                Message::ActionFinished,
+            )
+        }
+        Message::RemoveJobRecord(id) => {
+            let manager = state.manager.clone();
+            Task::perform(
+                async move {
+                    manager
+                        .remove_job_record(id)
+                        .await
+                        .map(|_| Some("Đã xóa khỏi danh sách (giữ nguyên file trên máy).".to_owned()))
+                        .map_err(|e| format!("Không xóa được bản ghi: {e}"))
+                },
+                Message::ActionFinished,
+            )
+        }
+        Message::DeleteJobAndFiles(id) => {
+            let manager = state.manager.clone();
+            Task::perform(
+                async move {
+                    manager
+                        .delete_job(id)
+                        .await
+                        .map(|_| Some("Đã xóa tác vụ và file trên máy.".to_owned()))
+                        .map_err(|e| format!("Không xóa được tác vụ: {e}"))
+                },
+                Message::ActionFinished,
+            )
+        }
+        Message::ActionFinished(res) => {
+            match res {
+                Ok(Some(msg)) => {
+                    state.notice = Some(Notice {
+                        kind: NoticeKind::Info,
+                        text: msg,
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    state.notice = Some(Notice {
+                        kind: NoticeKind::Error,
+                        text: err,
+                    });
+                }
+            }
+            Task::none()
+        }
+        Message::OpenFile(path) => {
+            if let Err(err) = open_path_in_os(&path) {
+                state.notice = Some(Notice {
+                    kind: NoticeKind::Error,
+                    text: err,
+                });
+            }
+            Task::none()
+        }
+        Message::OpenFolder(path) => {
+            let folder = if path.is_dir() {
+                path
+            } else {
+                path.parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| state.settings.download_dir.clone())
+            };
+            if let Err(err) = open_path_in_os(&folder) {
+                state.notice = Some(Notice {
+                    kind: NoticeKind::Error,
+                    text: err,
+                });
+            }
+            Task::none()
+        }
+        Message::OpenDownloadRoot => {
+            let _ = std::fs::create_dir_all(&state.settings.download_dir);
+            if let Err(err) = open_path_in_os(&state.settings.download_dir) {
+                state.notice = Some(Notice {
+                    kind: NoticeKind::Error,
+                    text: err,
+                });
+            }
+            Task::none()
+        }
+        Message::ToggleSettings => {
+            state.settings_open = !state.settings_open;
+            if state.settings_open {
+                state.draft_download_dir = state.settings.download_dir.display().to_string();
+                state.draft_ytdlp = state.settings.ytdlp_path.clone();
+                state.draft_gallery_dl = state.settings.gallery_dl_path.clone();
+                state.draft_ffmpeg = state.settings.ffmpeg_path.clone();
+                state.draft_deno = state.settings.deno_path.clone();
+            }
+            Task::none()
+        }
+        Message::DraftDownloadDirChanged(v) => {
+            state.draft_download_dir = v;
+            Task::none()
+        }
+        Message::DraftYtdlpChanged(v) => {
+            state.draft_ytdlp = v;
+            Task::none()
+        }
+        Message::DraftGalleryDlChanged(v) => {
+            state.draft_gallery_dl = v;
+            Task::none()
+        }
+        Message::DraftFfmpegChanged(v) => {
+            state.draft_ffmpeg = v;
+            Task::none()
+        }
+        Message::DraftDenoChanged(v) => {
+            state.draft_deno = v;
+            Task::none()
+        }
+        Message::PickDownloadFolder => {
+            let initial = state.settings.download_dir.clone();
+            Task::perform(
+                async move {
+                    let mut dialog = rfd::AsyncFileDialog::new();
+                    if initial.is_dir() {
+                        dialog = dialog.set_directory(initial);
+                    }
+                    dialog.pick_folder().await.map(|h| h.path().to_path_buf())
+                },
+                Message::FolderPicked,
+            )
+        }
+        Message::FolderPicked(Some(path)) => {
+            state.draft_download_dir = path.display().to_string();
+            Task::none()
+        }
+        Message::FolderPicked(None) => Task::none(),
+        Message::SaveSettings => {
+            if state.jobs.values().any(|j| is_active_status(j.status)) {
+                state.notice = Some(Notice {
+                    kind: NoticeKind::Error,
+                    text: "Vui lòng đợi hoặc hủy các tác vụ đang chạy trước khi đổi cài đặt."
+                        .to_owned(),
+                });
+                return Task::none();
+            }
+
+            let trimmed_dir = state.draft_download_dir.trim();
+            if trimmed_dir.is_empty() {
+                state.notice = Some(Notice {
+                    kind: NoticeKind::Error,
+                    text: "Thư mục lưu file không được để trống.".to_owned(),
+                });
+                return Task::none();
+            }
+
+            let new_settings = DesktopSettings {
+                download_dir: PathBuf::from(trimmed_dir),
+                ytdlp_path: state.draft_ytdlp.trim().to_owned(),
+                gallery_dl_path: state.draft_gallery_dl.trim().to_owned(),
+                ffmpeg_path: state.draft_ffmpeg.trim().to_owned(),
+                deno_path: state.draft_deno.trim().to_owned(),
+            };
+
+            if let Err(err) = std::fs::create_dir_all(&new_settings.download_dir) {
+                state.notice = Some(Notice {
+                    kind: NoticeKind::Error,
+                    text: format!("Không tạo được thư mục tải: {err}"),
+                });
+                return Task::none();
+            }
+            if let Err(err) = new_settings.save() {
+                state.notice = Some(Notice {
+                    kind: NoticeKind::Error,
+                    text: err,
+                });
+                return Task::none();
+            }
+
+            let (new_storage, new_manager) = build_manager(&new_settings, &state.store);
+            let old_manager = std::mem::replace(&mut state.manager, new_manager);
+            state.storage = new_storage;
+            state.settings = new_settings.clone();
+            state.manager_generation = state.manager_generation.wrapping_add(1);
+            state.settings_open = false;
+            state.notice = Some(Notice {
+                kind: NoticeKind::Ok,
+                text: format!(
+                    "Đã lưu cài đặt. Thư mục tải: {}",
+                    state.settings.download_dir.display()
+                ),
+            });
+
+            Task::batch([
+                Task::perform(
+                    async move {
+                        old_manager.shutdown().await;
+                        None
+                    },
+                    |_: Option<String>| Message::ActionFinished(Ok(None)),
+                ),
+                Task::perform(
+                    async move {
+                        probe_all_binaries(
+                            &new_settings.resolved_ytdlp(),
+                            &new_settings.resolved_gallery_dl(),
+                            &new_settings.resolved_ffmpeg(),
+                            &new_settings.resolved_deno(),
+                        )
+                        .await
+                    },
+                    Message::BinariesProbed,
+                ),
+            ])
+        }
+        Message::BinariesProbed(status) => {
+            state.binaries = Some(status);
+            Task::none()
+        }
+        Message::UpdateYtdlp => {
+            if state.updating_ytdlp {
+                return Task::none();
+            }
+            state.updating_ytdlp = true;
+            let ytdlp_path = state.settings.resolved_ytdlp();
+            Task::perform(
+                async move {
+                    update_ytdlp(&ytdlp_path)
+                        .await
+                        .map(|r| r.output)
+                        .map_err(|e| format!("Cập nhật yt-dlp thất bại: {e}"))
+                },
+                Message::YtdlpUpdated,
+            )
+        }
+        Message::YtdlpUpdated(res) => {
+            state.updating_ytdlp = false;
+            match res {
+                Ok(out) => {
+                    let msg = if out.trim().is_empty() {
+                        "Đã cập nhật yt-dlp.".to_owned()
+                    } else {
+                        out.lines().next().unwrap_or("Đã cập nhật yt-dlp.").to_owned()
+                    };
+                    state.notice = Some(Notice {
+                        kind: NoticeKind::Ok,
+                        text: msg,
+                    });
+                }
+                Err(err) => {
+                    state.notice = Some(Notice {
+                        kind: NoticeKind::Error,
+                        text: err,
+                    });
+                }
+            }
+            let s = state.settings.clone();
+            Task::perform(
+                async move {
+                    probe_all_binaries(
+                        &s.resolved_ytdlp(),
+                        &s.resolved_gallery_dl(),
+                        &s.resolved_ffmpeg(),
+                        &s.resolved_deno(),
+                    )
+                    .await
+                },
+                Message::BinariesProbed,
+            )
+        }
+        Message::CloseRequested(_id) => {
+            if state.shutting_down {
+                return Task::none();
+            }
+            state.shutting_down = true;
+            let manager = state.manager.clone();
+            Task::perform(
+                async move {
+                    manager.shutdown().await;
+                },
+                |()| Message::ReadyToExit,
+            )
+        }
+        Message::ReadyToExit => iced::exit(),
+    }
+}
+
+fn view(state: &DesktopApp) -> Element<'_, Message> {
+    let header = view_header(state);
+    let mut content = column![header].spacing(12);
+
+    if let Some(err) = &state.init_error {
+        content = content.push(
+            container(text(err).size(13).color(TEXT_ERR))
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(Background::Color(BG_BADGE_ERR)),
+                    border: Border {
+                        color: TEXT_ERR,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        );
+    }
+
+    if state.settings_open {
+        content = content.push(view_settings_panel(state));
+    }
+
+    content = content.push(view_download_card(state));
+    content = content.push(view_jobs_section(state));
+
+    container(content)
+        .padding(16)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+fn view_header(state: &DesktopApp) -> Element<'_, Message> {
+    let tool_badges = match &state.binaries {
+        Some(b) => row![
+            tool_badge("ffmpeg", b.ffmpeg.available),
+            tool_badge("yt-dlp", b.yt_dlp.available),
+            tool_badge("gallery-dl", b.gallery_dl.available),
+            tool_badge("deno", b.deno.available),
+        ]
+        .spacing(6),
+        None => row![
+            badge("Đang kiểm tra công cụ...", BG_BADGE_INFO, TEXT_INFO)
+        ]
+        .spacing(6),
+    };
+
+    let brand = column![
+        text("social-media-flexible").size(22),
+        tool_badges,
+    ]
+    .spacing(6);
+
+    let update_btn_label = if state.updating_ytdlp {
+        "Đang cập nhật..."
+    } else {
+        "Cập nhật yt-dlp"
+    };
+    let mut update_btn = button(text(update_btn_label).size(13)).style(button::secondary);
+    if !state.updating_ytdlp {
+        update_btn = update_btn.on_press(Message::UpdateYtdlp);
+    }
+
+    let open_dir_btn = button(text("Mở thư mục tải").size(13))
+        .style(button::secondary)
+        .on_press(Message::OpenDownloadRoot);
+
+    let settings_label = if state.settings_open {
+        "Đóng cài đặt"
+    } else {
+        "Cài đặt"
+    };
+    let settings_btn = button(text(settings_label).size(13))
+        .style(button::secondary)
+        .on_press(Message::ToggleSettings);
+
+    row![
+        brand,
+        iced::widget::space::horizontal(),
+        update_btn,
+        open_dir_btn,
+        settings_btn,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
+    let folder_row = row![
+        text_input("Đường dẫn thư mục lưu file...", &state.draft_download_dir)
+            .on_input(Message::DraftDownloadDirChanged)
+            .padding(8)
+            .width(Length::Fill),
+        button(text("Chọn thư mục...").size(13))
+            .style(button::secondary)
+            .on_press(Message::PickDownloadFolder),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let tools_grid_1 = row![
+        labeled_input(
+            "yt-dlp (để trống = tự tìm)",
+            "yt-dlp",
+            &state.draft_ytdlp,
+            Message::DraftYtdlpChanged,
+        ),
+        labeled_input(
+            "ffmpeg (để trống = tự tìm)",
+            "ffmpeg",
+            &state.draft_ffmpeg,
+            Message::DraftFfmpegChanged,
+        ),
+    ]
+    .spacing(10);
+
+    let tools_grid_2 = row![
+        labeled_input(
+            "gallery-dl (để trống = tự tìm)",
+            "gallery-dl",
+            &state.draft_gallery_dl,
+            Message::DraftGalleryDlChanged,
+        ),
+        labeled_input(
+            "deno (để trống = tự tìm)",
+            "deno",
+            &state.draft_deno,
+            Message::DraftDenoChanged,
+        ),
+    ]
+    .spacing(10);
+
+    let panel = column![
+        text("Cài đặt ứng dụng cục bộ (không cần API token)").size(15),
+        text("Thư mục lưu file tải về").size(12).color(TEXT_MUTED),
+        folder_row,
+        tools_grid_1,
+        tools_grid_2,
+        row![
+            text("Lưu ý: Đặt công cụ vào thư mục ./bin cạnh file chạy hoặc cài trong PATH.")
+                .size(12)
+                .color(TEXT_MUTED),
+            iced::widget::space::horizontal(),
+            button(text("Lưu & Áp dụng").size(13))
+                .style(button::primary)
+                .on_press(Message::SaveSettings),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(8),
+    ]
+    .spacing(10);
+
+    card(panel.into())
+}
+
+fn view_download_card(state: &DesktopApp) -> Element<'_, Message> {
+    let mode_text = detect_input_badge(&state.url_input);
+    let mode_pill = badge(mode_text, BG_BADGE_INFO, TEXT_INFO);
+
+    let url_row = row![
+        text_input(
+            "Dán URL video, luồng .m3u8/.mpd, hoặc link /capture#payload=...",
+            &state.url_input
+        )
+        .on_input(Message::UrlChanged)
+        .on_submit(Message::SubmitDownload)
+        .padding(9)
+        .width(Length::FillPortion(3)),
+        text_input("Tiêu đề (tuỳ chọn)", &state.title_input)
+            .on_input(Message::TitleChanged)
+            .on_submit(Message::SubmitDownload)
+            .padding(9)
+            .width(Length::FillPortion(1)),
+        button(text("Tải ngay").size(14))
+            .padding([9, 16])
+            .style(button::primary)
+            .on_press(Message::SubmitDownload),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut body = column![
+        row![
+            text("Tải nhanh trực tiếp về máy").size(15),
+            iced::widget::space::horizontal(),
+            mode_pill,
+        ]
+        .align_y(Alignment::Center),
+        url_row,
+        text(format!(
+            "Lưu thẳng tại: {} (không giới hạn thời gian)",
+            state.settings.download_dir.display()
+        ))
+        .size(12)
+        .color(TEXT_MUTED),
+    ]
+    .spacing(8);
+
+    if let Some(notice) = &state.notice {
+        let color = match notice.kind {
+            NoticeKind::Ok => TEXT_OK,
+            NoticeKind::Error => TEXT_ERR,
+            NoticeKind::Info => TEXT_INFO,
+        };
+        body = body.push(text(&notice.text).size(12).color(color));
+    }
+
+    card(body.into())
+}
+
+fn view_jobs_section(state: &DesktopApp) -> Element<'_, Message> {
+    let mut all_jobs: Vec<&Job> = state.jobs.values().collect();
+    all_jobs.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
+
+    let count_all = all_jobs.len();
+    let count_active = all_jobs.iter().filter(|j| is_active_status(j.status)).count();
+    let count_done = all_jobs
+        .iter()
+        .filter(|j| j.status == JobStatus::Completed)
+        .count();
+    let count_failed = all_jobs
+        .iter()
+        .filter(|j| matches!(j.status, JobStatus::Failed | JobStatus::Canceled))
+        .count();
+
+    let tabs = row![
+        filter_tab(FilterTab::All, format!("Tất cả ({count_all})"), state.active_filter),
+        filter_tab(
+            FilterTab::Active,
+            format!("Đang chạy ({count_active})"),
+            state.active_filter
+        ),
+        filter_tab(
+            FilterTab::Completed,
+            format!("Hoàn thành ({count_done})"),
+            state.active_filter
+        ),
+        filter_tab(
+            FilterTab::Failed,
+            format!("Lỗi / Đã hủy ({count_failed})"),
+            state.active_filter
+        ),
+        iced::widget::space::horizontal(),
+        button(text("Làm mới").size(12))
+            .style(button::secondary)
+            .on_press(Message::RefreshJobs),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let visible: Vec<&Job> = all_jobs
+        .into_iter()
+        .filter(|job| match state.active_filter {
+            FilterTab::All => true,
+            FilterTab::Active => is_active_status(job.status),
+            FilterTab::Completed => job.status == JobStatus::Completed,
+            FilterTab::Failed => matches!(job.status, JobStatus::Failed | JobStatus::Canceled),
+        })
+        .collect();
+
+    let list_body: Element<'_, Message> = if visible.is_empty() {
+        container(
+            text("Chưa có tác vụ nào trong mục này. Dán URL ở trên để tải trực tiếp về máy.")
+                .size(13)
+                .color(TEXT_MUTED),
+        )
+        .padding(24)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .into()
+    } else {
+        let mut items = column![].spacing(8);
+        for job in visible {
+            items = items.push(view_job_card(state, job));
+        }
+        scrollable(items)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    };
+
+    card(
+        column![tabs, list_body]
+            .spacing(10)
+            .height(Length::Fill)
+            .into(),
+    )
+}
+
+fn view_job_card<'a>(state: &'a DesktopApp, job: &'a Job) -> Element<'a, Message> {
+    let title = job
+        .title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&job.source_url);
+
+    let (status_bg, status_fg) = match job.status {
+        JobStatus::Completed => (BG_BADGE_OK, TEXT_OK),
+        JobStatus::Failed => (BG_BADGE_ERR, TEXT_ERR),
+        JobStatus::Downloading => (BG_BADGE_INFO, TEXT_INFO),
+        JobStatus::Remuxing => (BG_BADGE_PURPLE, TEXT_PURPLE),
+        JobStatus::Extracting | JobStatus::Queued => (BG_BADGE_WARN, TEXT_WARN),
+        JobStatus::Canceled => (BG_BADGE_ERR, TEXT_MUTED),
+    };
+
+    let top_row = row![
+        text(title).size(14).width(Length::Fill),
+        badge(job.platform.as_str(), BG_BADGE_INFO, TEXT_INFO),
+        badge(status_label(job.status), status_bg, status_fg),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    let pct = if job.status == JobStatus::Completed {
+        100.0
+    } else {
+        job.progress_percent.clamp(0.0, 100.0)
+    };
+    let bar = progress_bar(0.0..=100.0, pct).girth(8);
+
+    let stats_text = match job.total_bytes {
+        Some(total) if total > 0 => format!(
+            "{} / {} ({pct:.1}%) · Tốc độ: {}",
+            format_bytes(job.downloaded_bytes),
+            format_bytes(total),
+            format_speed(job.speed_bps)
+        ),
+        _ if job.status == JobStatus::Completed => {
+            format!("{} (100%)", format_bytes(job.downloaded_bytes))
+        }
+        _ => format!(
+            "{} · Tốc độ: {}",
+            format_bytes(job.downloaded_bytes),
+            format_speed(job.speed_bps)
+        ),
+    };
+
+    let mut body = column![top_row, bar, text(stats_text).size(12).color(TEXT_MUTED)].spacing(6);
+
+    if let Some(err) = &job.error_message {
+        body = body.push(text(err).size(12).color(TEXT_ERR));
+    }
+
+    if !job.output_files.is_empty() {
+        let mut files_col = column![].spacing(4);
+        for file in &job.output_files {
+            let full_path = state
+                .storage
+                .resolve_key(&file.storage_key)
+                .unwrap_or_else(|_| state.settings.download_dir.join(&file.storage_key));
+            let file_row = row![
+                text(format!(
+                    "{} ({})",
+                    file.filename,
+                    format_bytes(file.size_bytes)
+                ))
+                .size(12)
+                .width(Length::Fill),
+                button(text("Mở file").size(12))
+                    .padding([4, 8])
+                    .style(button::primary)
+                    .on_press(Message::OpenFile(full_path.clone())),
+                button(text("Mở thư mục").size(12))
+                    .padding([4, 8])
+                    .style(button::secondary)
+                    .on_press(Message::OpenFolder(full_path)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            files_col = files_col.push(file_row);
+        }
+        body = body.push(files_col);
+    }
+
+    let mut actions = row![].spacing(6).align_y(Alignment::Center);
+    if is_active_status(job.status) {
+        actions = actions.push(
+            button(text("Hủy").size(12))
+                .padding([4, 10])
+                .style(button::danger)
+                .on_press(Message::CancelJob(job.id)),
+        );
+    }
+    if matches!(job.status, JobStatus::Failed | JobStatus::Canceled) && job.lane == JobLane::Server
+    {
+        actions = actions.push(
+            button(text("Thử lại").size(12))
+                .padding([4, 10])
+                .style(button::secondary)
+                .on_press(Message::RetryJob(job.id)),
+        );
+    }
+    actions = actions.push(
+        button(text("Xóa khỏi DS").size(12))
+            .padding([4, 10])
+            .style(button::secondary)
+            .on_press(Message::RemoveJobRecord(job.id)),
+    );
+    if !job.output_files.is_empty() {
+        actions = actions.push(
+            button(text("Xóa kèm file").size(12))
+                .padding([4, 10])
+                .style(button::danger)
+                .on_press(Message::DeleteJobAndFiles(job.id)),
+        );
+    }
+
+    body = body.push(actions);
+
+    container(body)
+        .padding(10)
+        .width(Length::Fill)
+        .style(|_theme: &Theme| container::Style {
+            background: Some(Background::Color(BG_JOB)),
+            border: Border {
+                color: BORDER_SUBTLE,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn card(content: Element<'_, Message>) -> Element<'_, Message> {
+    container(content)
+        .padding(14)
+        .width(Length::Fill)
+        .style(|_theme: &Theme| container::Style {
+            background: Some(Background::Color(BG_CARD)),
+            border: Border {
+                color: BORDER_SUBTLE,
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn labeled_input<'a>(
+    label: &'a str,
+    placeholder: &'a str,
+    value: &'a str,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    column![
+        text(label).size(12).color(TEXT_MUTED),
+        text_input(placeholder, value)
+            .on_input(on_input)
+            .padding(7)
+            .width(Length::Fill),
+    ]
+    .spacing(4)
+    .width(Length::Fill)
+    .into()
+}
+
+fn filter_tab<'a>(
+    tab: FilterTab,
+    label: String,
+    active: FilterTab,
+) -> Element<'a, Message> {
+    let style = if tab == active {
+        button::primary
+    } else {
+        button::secondary
+    };
+    button(text(label).size(12))
+        .padding([6, 12])
+        .style(style)
+        .on_press(Message::FilterSelected(tab))
+        .into()
+}
+
+fn tool_badge(name: &str, ok: bool) -> Element<'static, Message> {
+    if ok {
+        badge(format!("{name}: OK"), BG_BADGE_OK, TEXT_OK)
+    } else {
+        badge(format!("{name}: thiếu"), BG_BADGE_ERR, TEXT_ERR)
+    }
+}
+
+fn badge<'a>(label: impl text::IntoFragment<'a>, bg: Color, fg: Color) -> Element<'a, Message> {
+    container(text(label).size(11).color(fg))
+        .padding([3, 8])
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: fg.scale_alpha(0.45),
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}

@@ -1,51 +1,47 @@
 # social-media-flexible
 
-Công cụ tải video và ảnh tốc độ cao từ Facebook, Instagram, TikTok và các luồng HLS/DASH để bạn tự chạy trên VPS Linux — **gói gọn trong duy nhất 1 container Docker**.
+Công cụ tải video và ảnh tốc độ cao từ Facebook, Instagram, TikTok và các luồng HLS/DASH. Mã nguồn được tổ chức thành **Cargo workspace 3 crate dùng chung 100% engine tải lõi**:
 
-Toàn bộ máy chủ API được biên dịch thành **1 file chạy Rust duy nhất** (`axum`, `tokio`, `reqwest`, `rusqlite`, `crc32fast`, `rust-embed`), đi kèm `yt-dlp`, `deno`, `gallery-dl`, `ffmpeg`, giao diện web nhúng sẵn và tiện ích mở rộng (extension) cho trình duyệt nhân Chromium & Firefox.
+- **`crates/core` (`smf-core`)**: Toàn bộ engine dùng chung — HLS 12-luồng pipe trực tiếp vào `ffmpeg` (không `.segments.ts`, không pass 2 `+faststart`), bộ tải đa luồng 8 kết nối, trình trích xuất `yt-dlp` / `gallery-dl` / `deno`, giải mã `/capture#payload=...`, SQLite, và `LocalFileStorage` atomic `rename()`. Không chứa mã xác thực, HTTP server hay GUI.
+- **`crates/server` (`smf-server`, bin `social-media-flexible`)**: Bản triển khai Docker Compose / VPS (1 container duy nhất), có xác thực `API_TOKEN`, CORS, link tải ký số HMAC hết hạn 1 giờ, Web UI nhúng sẵn (`web/`).
+- **`crates/desktop` (`smf-desktop`, bin `social-media-flexible`)**: Ứng dụng cửa sổ native siêu nhẹ cho **Linux (Wayland & X11)** và **Windows**, dựng bằng `iced 0.14` (`tiny-skia` software renderer, không cần GPU driver / WebView nặng). **Không có logic API key hay bảo mật** — mở file là dùng ngay, tải trực tiếp từ CDN về thư mục `Downloads/social-media-flexible` (0 độ trễ chặng VPS).
 
-## Kiến trúc tốc độ cao (1 container Docker duy nhất)
+## Ứng dụng Desktop native (`social-media-flexible` — Wayland / X11 / Windows)
+
+- **Không cần API token, không cần cấu hình:** Tải thẳng vào `Downloads/social-media-flexible` (Linux tuân thủ `XDG_DOWNLOAD_DIR` / `user-dirs.dirs`, Windows dùng `%USERPROFILE%\Downloads\social-media-flexible`), file được giữ vĩnh viễn (không hết hạn) và tự động đổi tên `video (2).mp4` nếu trùng tên.
+- **Nhận mọi dạng link:** Dán URL Facebook / Instagram / TikTok / web (qua `yt-dlp`/`gallery-dl`), link `.m3u8`/`.mpd` (pipe thẳng vào `ffmpeg` đa luồng), link file trực tiếp `.mp4`/`.jpg`/... (8 kết nối), hoặc nguyên link `/capture#payload=...` từ extension.
+- **Tự tìm công cụ sidecar:** Tự động tìm `ffmpeg`, `yt-dlp`, `gallery-dl`, `deno` theo thứ tự: đường dẫn tùy chỉnh trong Cài đặt → `./bin/` cạnh file chạy → cùng thư mục với file chạy → `PATH` hệ thống. Trên Windows không hiện cửa sổ console đen (`CREATE_NO_WINDOW`).
+
+### Build binary Desktop
+
+```bash
+# Linux (Wayland + X11 native)
+cargo build --release --offline --locked -p smf-desktop
+./target/release/social-media-flexible
+
+# Cross-compile Windows (.exe) từ Linux bằng cargo-xwin
+cargo xwin build --release --offline --locked -p smf-desktop --target x86_64-pc-windows-msvc
+# Output: target/x86_64-pc-windows-msvc/release/social-media-flexible.exe
+```
+
+> Lưu ý: Cả `smf-server` và `smf-desktop` đều xuất file binary tên `social-media-flexible` (hoặc `social-media-flexible.exe` trên Windows). Khi build trực tiếp cùng lúc cả hai trên cùng 1 máy, hãy tách lệnh `-p smf-server` / `-p smf-desktop` hoặc đặt `CARGO_TARGET_DIR` riêng để tránh ghi đè lẫn nhau trong `target/release/`.
+
+## Kiến trúc Server (1 container Docker duy nhất)
 
 1. **HLS Pipe-to-FFmpeg (giảm mạnh Disk I/O & xóa độ trễ ở 100%):**
    - Tải song song **12 luồng** với cửa sổ trượt **48 phân đoạn** và giới hạn bộ đệm RAM backpressure (`96 MiB`), tái sử dụng HTTP connection pool dùng chung.
    - Hỗ trợ cả HLS VOD thường lẫn HLS tách riêng hình & tiếng (`#EXT-X-MEDIA:TYPE=AUDIO`, tải song song 8 luồng video + 4 luồng audio).
    - Các phân đoạn MPEG-TS (bao gồm cả segment ngụy trang PNG/JPEG/GIF) được tự động gỡ header giả và **pipe thẳng vào `ffmpeg -f mpegts -fflags +genpts -i pipe:0 -c copy`** song song ngay lúc đang tải — không tạo file `.segments.ts` trung gian.
-   - **Không dùng `-movflags +faststart`** cho file tải về (`Content-Disposition: attachment`), loại bỏ hoàn toàn pass đọc/ghi lại toàn bộ file MP4 lần 2 của FFmpeg. Khi segment cuối cùng xong, hệ thống chuyển trạng thái ngay sang **Đang ghép** và hoàn tất trong ~0.1–0.5 giây.
+   - **Không dùng `-movflags +faststart`** cho file tải về, loại bỏ hoàn toàn pass đọc/ghi lại toàn bộ file MP4 lần 2 của FFmpeg.
 2. **Lưu trữ nội bộ zero-copy ngay trong container (`/data`):**
-   - Không còn SeaweedFS/S3, không còn bước `"Đang tải lên kho"`, không còn copy qua mạng nội bộ Docker hay băm SHA-256 SigV4.
-   - `TEMP_DIR` (`/data/work`), `STORAGE_DIR` (`/data/files`) và `DB_PATH` (`/data/social_media_flexible.db`) dùng chung **1 filesystem / 1 volume duy nhất (`app_data:/data`)**.
-   - Khi tải/ghép xong, file được chuyển sang kho lưu trữ tạm bằng syscall **`rename()` nguyên tử (< 1 ms, 0 byte đọc/ghi)** (tự động fallback copy + atomic rename nếu chạy cross-device).
-   - **Lazy SIMD CRC32:** Tác vụ 1 file không đọc lại file từ đĩa để tính CRC32; chỉ album nhiều file (hoặc khi người dùng chủ động tải `.zip`) mới tính CRC32 bằng `crc32fast` (SIMD phần cứng, buffer 256 KiB trong `spawn_blocking`).
-   - Phục vụ file trực tiếp bằng buffer stream **256 KiB**, hỗ trợ tua/tải tiếp (`HTTP Range 206 Partial Content`) và nén `.zip` stream trực tiếp.
+   - `TEMP_DIR` (`/data/work`), `STORAGE_DIR` (`/data/files`) và `DB_PATH` (`/data/social_media_flexible.db`) dùng chung **1 volume duy nhất (`app_data:/data`)** để chuyển file bằng syscall `rename()` nguyên tử (`< 1 ms`).
+   - **Lazy SIMD CRC32 (`crc32fast`)**: Tác vụ 1 file và chế độ Desktop không đọc lại file từ đĩa để tính CRC32.
+   - Phục vụ file bằng stream `256 KiB`, hỗ trợ HTTP Range `206` và nén `.zip` stream trực tiếp.
 3. **Tự động hết hạn 1 tiếng & dọn sạch 100% khi xóa container:**
-   - Mọi link tải ký số HMAC-SHA256 (`/dl/file/...`, `/dl/archive/...`) tự động hết hạn tại `expires_at_ms` (mặc định `3600s` = 1 tiếng) và trả HTTP `410 Gone`.
-   - Retention Sweeper chạy khi khởi động và định kỳ mỗi `CLEANUP_INTERVAL_SECONDS` (mặc định `60s`) để xóa file hết hạn, file mồ côi quá hạn, dọn thư mục rỗng và ép giới hạn dung lượng `MAX_STORAGE_MB`.
-   - **Cách ly hoàn toàn:** Chạy qua `docker compose down -v` (hoặc `docker rm -f <container>` khi không gắn bind mount ngoài) sẽ xóa sạch toàn bộ dữ liệu, file tạm và SQLite.
+   - Mọi link tải ký số HMAC-SHA256 (`/dl/file/...`, `/dl/archive/...`) hết hạn sau `FILE_TTL_SECONDS` (mặc định `3600s`) và trả HTTP `410 Gone`.
+   - `docker compose down -v` xóa sạch toàn bộ container và dữ liệu.
 
-## Biến môi trường
-
-Xem file mẫu [`.env.example`](.env.example):
-
-| Biến | Bắt buộc | Mặc định | Ý nghĩa |
-| --- | --- | --- | --- |
-| `API_TOKEN` | **Có** | *(trống)* | Mã bí mật bảo vệ API `/api/*` và làm gốc dẫn xuất khóa ký link tải tạm `/dl/*`. Tạo bằng `openssl rand -hex 32`. |
-| `DATA_DIR` | Không | `/data` | Thư mục gốc chứa toàn bộ dữ liệu trong container. |
-| `TEMP_DIR` | Không | `/data/work` | Thư mục đệm tải tạm (cùng filesystem với `STORAGE_DIR` để `rename()` tức thì). |
-| `STORAGE_DIR` | Không | `/data/files` | Thư mục lưu file hoàn chỉnh chờ tải trong 1 tiếng. |
-| `DB_PATH` | Không | `/data/social_media_flexible.db` | Đường dẫn SQLite. |
-| `FILE_TTL_SECONDS` | Không | `3600` | Thời hạn giữ file và link tải (giây, `60..=604800`). Mặc định `3600` = 1 tiếng. |
-| `CLEANUP_INTERVAL_SECONDS` | Không | `60` | Chu kỳ quét dọn file hết hạn (giây, tối thiểu `10`). |
-| `MAX_STORAGE_MB` | Không | `20480` | Giới hạn dung lượng tối đa (MB); khi vượt sẽ xóa tác vụ cũ nhất trước. |
-| `ALLOWED_ORIGINS` | Nên đặt | *(trống)* | Danh sách origin HTTPS được phép CORS (cách nhau dấu phẩy). |
-| `PUBLIC_BASE_URL` | Không | *(trống)* | URL công khai của app để gắn vào link `/dl/*` (để trống = trả URL tương đối). |
-| `HOST` / `PORT` | Không | `0.0.0.0` / `8787` | Địa chỉ và cổng lắng nghe trong container. |
-| `RUST_LOG` | Không | `info` | Mức log (`info`, `debug`, `warn`...). |
-
-> Hệ thống kiểm tra tự động khi khởi động: `TEMP_DIR` và `STORAGE_DIR` không được trùng hoặc lồng nhau, và `DB_PATH` không được nằm trong `TEMP_DIR` hay `STORAGE_DIR`.
-
-## Triển khai bằng Docker Compose (hoặc Coolify)
-
-Stack tại [`docker-compose.yml`](docker-compose.yml) chỉ gồm **1 service `app`** duy nhất gắn **1 volume `app_data:/data`**:
+## Triển khai Server bằng Docker Compose (hoặc Coolify)
 
 ```bash
 cp .env.example .env
@@ -59,28 +55,36 @@ Xóa sạch toàn bộ container và dữ liệu:
 docker compose down -v
 ```
 
-- **Coolify:** Tạo resource loại **Docker Compose** (hoặc **Dockerfile**), trỏ vào repo GitHub này, điền `API_TOKEN`, `ALLOWED_ORIGINS`, và trỏ domain HTTPS / Cloudflare Tunnel vào cổng `8787`.
-- **Kiểm tra trạng thái:** Gọi `GET /api/system/status` (kèm `Authorization: Bearer <API_TOKEN>`) để kiểm tra 4 công cụ `yt_dlp`, `gallery_dl`, `ffmpeg`, `deno` và `storage.healthy: true` (`provider: "local"`).
-- **Kiểm tra sức khỏe:** `GET /api/health` công khai trả `{"status":"ok"}`.
+Biến môi trường chính (xem [`.env.example`](.env.example)):
+
+| Biến | Bắt buộc | Mặc định | Ý nghĩa |
+| --- | --- | --- | --- |
+| `API_TOKEN` | **Có** | *(trống)* | Mã bí mật bảo vệ API `/api/*` và ký link tải `/dl/*`. |
+| `DATA_DIR` | Không | `/data` | Thư mục gốc chứa toàn bộ dữ liệu trong container. |
+| `TEMP_DIR` | Không | `/data/work` | Thư mục đệm tải tạm. |
+| `STORAGE_DIR` | Không | `/data/files` | Thư mục lưu file hoàn chỉnh chờ tải trong 1 tiếng. |
+| `DB_PATH` | Không | `/data/social_media_flexible.db` | Đường dẫn SQLite. |
+| `FILE_TTL_SECONDS` | Không | `3600` | Thời hạn giữ file và link tải (giây). |
+| `CLEANUP_INTERVAL_SECONDS` | Không | `60` | Chu kỳ quét dọn file hết hạn (giây). |
+| `MAX_STORAGE_MB` | Không | `20480` | Giới hạn dung lượng tối đa (MB). |
+| `ALLOWED_ORIGINS` | Nên đặt | *(trống)* | Danh sách origin HTTPS được phép CORS. |
+| `PUBLIC_BASE_URL` | Không | *(trống)* | URL công khai của app cho link `/dl/*`. |
 
 ## Cài đặt tiện ích mở rộng (Extension)
 
-- Tạo 2 bản build sạch cho từng trình duyệt (không lỗi/cảnh báo manifest, tự loại file `*.test.mjs`):
-  ```bash
-  node scripts/build-extension.mjs
-  ```
-- **Chrome / Edge / Brave / Chromium (MV3):** `chrome://extensions` → bật **Developer mode** → **Load unpacked** → chọn thư mục `dist/chromium/` (hoặc chọn trực tiếp `extension/` khi dev nhanh).
-- **Firefox (128+):** `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** → chọn `dist/firefox/manifest.json` (sau khi cài, vào `about:addons` → chọn tiện ích → tab **Permissions** → bật **Access your data for all websites**).
-- Extension hoạt động **không cần cấu hình** theo cơ chế **IDM Media Sniffer 3 lớp trên mọi trang web (`http://*/*`, `https://*/*`)**:
-  1. Bắt thụ động stream HLS (`.m3u8`), DASH (`.mpd`), video/audio trực tiếp (đọc dung lượng thật qua `Content-Range`) bằng `webRequest` mà không đọc `Cookie`/`Authorization`.
-  2. Phân tích sâu JSON/GraphQL trên Facebook, Instagram, TikTok (ghép sẵn cặp DASH HD+AUDIO, album ảnh gốc).
-  3. Hiển thị thanh nổi kiểu IDM trên `<video>` và danh sách gọn ở góc dưới phải (tự ẩn khi chưa bắt được media).
-- Khi bấm tải từ thanh nổi, drawer, popup hoặc menu chuột phải, extension sẽ chuyển hướng sang `https://social-media-flexible.hieunhangia.dpdns.org/capture#payload=...` để xem trước đầy đủ thông tin media và bấm **Tải ngay** (dùng chung `API_TOKEN` lưu trên trình duyệt của trang web).
+```bash
+node scripts/build-extension.mjs
+```
+
+- **Chrome / Edge / Brave / Chromium (MV3):** `chrome://extensions` → **Developer mode** → **Load unpacked** → `dist/chromium/`.
+- **Firefox (128+):** `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** → `dist/firefox/manifest.json`.
 
 ## Chạy kiểm thử
 
 ```bash
-cargo test --offline --locked
-cargo clippy --all-targets --offline --locked -- -D warnings
+cargo test --offline --locked -p smf-core -p smf-server
+cargo test --offline --locked -p smf-desktop
+cargo clippy --all-targets --offline --locked -p smf-core -p smf-server -- -D warnings
+cargo clippy --all-targets --offline --locked -p smf-desktop -- -D warnings
 node --test extension/*.test.mjs
 ```
