@@ -15,7 +15,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::core::cancel::CancelToken;
 use crate::core::error::AppError;
-use crate::downloaders::aes128::{decrypt_aes128_cbc, iv_from_media_sequence};
+use crate::downloaders::aes128::{decrypt_aes128_cbc_in_place, iv_from_media_sequence};
 use crate::downloaders::disk::{CoalescedDiskWriter, DiskWriteHandle, WRITE_COALESCE_SIZE};
 use crate::downloaders::remux::{RemuxRequest, remux_lossless};
 use crate::downloaders::speed::SpeedEstimator;
@@ -1161,7 +1161,7 @@ async fn fetch_and_decrypt_segment(
     cancel: &CancelToken,
     live_bytes: Option<&AtomicU64>,
 ) -> Result<Vec<u8>, AppError> {
-    let raw = fetch_raw_segment(
+    let mut raw = fetch_raw_segment(
         transport,
         shard_hint,
         headers,
@@ -1181,7 +1181,8 @@ async fn fetch_and_decrypt_segment(
             let iv = enc
                 .iv
                 .unwrap_or_else(|| iv_from_media_sequence(spec.sequence));
-            decrypt_aes128_cbc(&key, &iv, &raw)
+            decrypt_aes128_cbc_in_place(&key, &iv, &mut raw)?;
+            Ok(raw)
         }
         None => Ok(raw),
     }

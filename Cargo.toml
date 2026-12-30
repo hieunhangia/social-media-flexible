@@ -8,9 +8,11 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
+aes = "0.8"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 bytes = "1"
+cbc = "0.1"
 crc32fast = "1"
 futures-core = "0.3"
 hmac = "0.12"

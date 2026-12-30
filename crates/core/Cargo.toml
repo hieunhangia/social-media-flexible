@@ -4,8 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+aes = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
+cbc = { workspace = true }
 crc32fast = { workspace = true }
 futures-core = { workspace = true }
 httpdate = { workspace = true }
