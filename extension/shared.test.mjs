@@ -172,4 +172,41 @@ test("manifest.json satisfies cross-browser MV3 schema", () => {
   ]) {
     assert.ok(manifest.host_permissions.includes(host), `missing host_permission: ${host}`);
   }
+
+  const expectedMatches = [
+    "https://*.facebook.com/*",
+    "https://*.instagram.com/*",
+    "https://*.tiktok.com/*",
+  ];
+  assert.ok(Array.isArray(manifest.content_scripts), "missing content_scripts");
+  const mainScript = manifest.content_scripts.find(
+    (entry) => entry.world === "MAIN" && entry.js?.includes("page-hook.js"),
+  );
+  assert.ok(mainScript, "missing MAIN world page-hook.js content_script");
+  assert.equal(mainScript.run_at, "document_start");
+  assert.deepEqual(mainScript.matches, expectedMatches);
+
+  const isolatedScript = manifest.content_scripts.find(
+    (entry) =>
+      entry.world === "ISOLATED" &&
+      entry.js?.includes("content.js") &&
+      entry.css?.includes("content.css"),
+  );
+  assert.ok(isolatedScript, "missing ISOLATED world content.js/content.css content_script");
+  assert.equal(isolatedScript.run_at, "document_idle");
+  assert.deepEqual(isolatedScript.matches, expectedMatches);
+
+  assert.ok(
+    Array.isArray(manifest.web_accessible_resources),
+    "missing web_accessible_resources",
+  );
+  const war = manifest.web_accessible_resources.find(
+    (entry) =>
+      Array.isArray(entry.resources) &&
+      ["browser-api.js", "shared.js", "capture-parser.js"].every((r) =>
+        entry.resources.includes(r),
+      ),
+  );
+  assert.ok(war, "missing web_accessible_resources entry for shared modules");
+  assert.deepEqual(war.matches, expectedMatches);
 });

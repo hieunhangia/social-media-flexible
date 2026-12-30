@@ -203,10 +203,21 @@ async function submitDirectJob(config, { sourceUrl, title, items, includeCookies
   if (!Array.isArray(items) || items.length === 0) {
     return { ok: false, status: 0, error: "Danh sách direct_items không được rỗng." };
   }
+  const normalizedItems = items.map((item) => {
+    if (!item || typeof item !== "object") {
+      return item;
+    }
+    const headers =
+      item.headers && typeof item.headers === "object" ? { ...item.headers } : {};
+    if (!headers.Referer && !headers.referer) {
+      headers.Referer = sourceUrl;
+    }
+    return { ...item, headers };
+  });
   const body = {
     source_url: sourceUrl,
     title: typeof title === "string" && title.trim() ? title.trim() : null,
-    direct_items: items,
+    direct_items: normalizedItems,
   };
   if (includeCookies === true) {
     const cookies = await collectCookiesForUrl(sourceUrl, cookieStoreId);
@@ -278,7 +289,7 @@ if (ext.contextMenus?.onClicked) {
   });
 }
 
-async function handleMessage(msg) {
+async function handleMessage(msg, sender) {
   if (!msg || typeof msg !== "object") {
     return { ok: false, error: "invalid message" };
   }
@@ -311,21 +322,31 @@ async function handleMessage(msg) {
     }
     case "SUBMIT_TAB_URL": {
       const config = await loadConfig();
+      const cookieStoreId = msg.cookieStoreId || sender?.tab?.cookieStoreId;
+      const includeCookies =
+        msg.includeCookies === undefined
+          ? config.includeCookiesForPrivate
+          : msg.includeCookies === true;
       return submitUrlJob(config, {
         url: msg.url,
         title: msg.title,
-        includeCookies: msg.includeCookies === true,
-        cookieStoreId: msg.cookieStoreId,
+        includeCookies,
+        cookieStoreId,
       });
     }
     case "SUBMIT_DIRECT_MEDIA": {
       const config = await loadConfig();
+      const cookieStoreId = msg.cookieStoreId || sender?.tab?.cookieStoreId;
+      const includeCookies =
+        msg.includeCookies === undefined
+          ? config.includeCookiesForPrivate
+          : msg.includeCookies === true;
       return submitDirectJob(config, {
         sourceUrl: msg.sourceUrl,
         title: msg.title,
         items: msg.items,
-        includeCookies: msg.includeCookies === true,
-        cookieStoreId: msg.cookieStoreId,
+        includeCookies,
+        cookieStoreId,
       });
     }
     case "OPEN_WEB_UI": {
@@ -338,10 +359,10 @@ async function handleMessage(msg) {
   }
 }
 
-ext.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
-      const response = await handleMessage(msg);
+      const response = await handleMessage(msg, sender);
       sendResponse(response);
     } catch (err) {
       sendResponse({

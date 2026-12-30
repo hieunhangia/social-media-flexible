@@ -1,0 +1,42 @@
+button.fsdl-media-btn {
+  all: initial;
+  position: fixed;
+  z-index: 2147483645;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.92);
+  color: #f8fafc;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  user-select: none;
+  pointer-events: auto;
+  transition: background-color 0.15s ease, transform 0.1s ease;
+}
+
+button.fsdl-media-btn:hover {
+  background: rgba(37, 99, 235, 0.95);
+}
+
+button.fsdl-media-btn:active {
+  transform: scale(0.96);
+}
+
+button.fsdl-media-btn[data-fsdl-hidden="true"] {
+  display: none;
+}
+
+button.fsdl-media-btn[data-fsdl-state="ok"] {
+  background: rgba(22, 163, 74, 0.95);
+}
+
+button.fsdl-media-btn[data-fsdl-state="err"] {
+  background: rgba(220, 38, 38, 0.95);
+}
