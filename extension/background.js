@@ -2,6 +2,7 @@ import { ext, getCookiesForDomain } from "./browser-api.js";
 import {
   DEFAULT_CONFIG,
   buildDirectImagePayload,
+  buildServerDownloadTarget,
   cookieDomainsForUrl,
   isHttpUrl,
   normalizeServerUrl,
@@ -16,8 +17,15 @@ const CONTEXT_MENU_PATTERNS = [
   "https://*.instagram.com/*",
   "https://*.tiktok.com/*",
 ];
+const AUTO_DOWNLOAD_POLL_MS = 1500;
+const AUTO_DOWNLOAD_MAX_ATTEMPTS = 120;
 
 let badgeTimer = null;
+const watchedJobs = new Set();
+
+function isConfigReady(config) {
+  return Boolean(config && config.serverUrl && config.apiToken);
+}
 
 async function loadConfig() {
   const stored = await ext.storage.local.get(CONFIG_STORAGE_KEY);
@@ -26,7 +34,7 @@ async function loadConfig() {
     return { ...DEFAULT_CONFIG };
   }
   let serverUrl = DEFAULT_CONFIG.serverUrl;
-  if (typeof raw.serverUrl === "string") {
+  if (typeof raw.serverUrl === "string" && raw.serverUrl.trim().length > 0) {
     try {
       serverUrl = normalizeServerUrl(raw.serverUrl);
     } catch {
@@ -34,15 +42,17 @@ async function loadConfig() {
     }
   }
   const apiToken =
-    typeof raw.apiToken === "string" && raw.apiToken.trim().length > 0
-      ? raw.apiToken.trim()
-      : DEFAULT_CONFIG.apiToken;
+    typeof raw.apiToken === "string" ? raw.apiToken.trim() : DEFAULT_CONFIG.apiToken;
   const includeCookiesForPrivate =
     typeof raw.includeCookiesForPrivate === "boolean"
       ? raw.includeCookiesForPrivate
       : DEFAULT_CONFIG.includeCookiesForPrivate;
+  const autoDownloadToDevice =
+    typeof raw.autoDownloadToDevice === "boolean"
+      ? raw.autoDownloadToDevice
+      : DEFAULT_CONFIG.autoDownloadToDevice;
 
-  return { serverUrl, apiToken, includeCookiesForPrivate };
+  return { serverUrl, apiToken, includeCookiesForPrivate, autoDownloadToDevice };
 }
 
 async function saveConfig(partial) {
@@ -51,13 +61,17 @@ async function saveConfig(partial) {
 
   if (partial && typeof partial === "object") {
     if (partial.serverUrl !== undefined) {
-      next.serverUrl = normalizeServerUrl(String(partial.serverUrl));
+      const rawUrl = String(partial.serverUrl).trim();
+      next.serverUrl = rawUrl ? normalizeServerUrl(rawUrl) : "";
     }
     if (partial.apiToken !== undefined) {
       next.apiToken = String(partial.apiToken).trim();
     }
     if (partial.includeCookiesForPrivate !== undefined) {
       next.includeCookiesForPrivate = Boolean(partial.includeCookiesForPrivate);
+    }
+    if (partial.autoDownloadToDevice !== undefined) {
+      next.autoDownloadToDevice = Boolean(partial.autoDownloadToDevice);
     }
   }
 
@@ -66,6 +80,14 @@ async function saveConfig(partial) {
 }
 
 async function callServer(config, path, { method = "GET", body } = {}) {
+  if (!isConfigReady(config)) {
+    return {
+      ok: false,
+      status: 0,
+      code: "unconfigured",
+      error: "Chưa cấu hình VPS Server URL hoặc API Token.",
+    };
+  }
   const url = `${config.serverUrl}${path}`;
   const headers = {
     Authorization: `Bearer ${config.apiToken}`,
@@ -173,6 +195,61 @@ async function registerContextMenu() {
   }
 }
 
+async function watchJobForAutoDownload(config, jobId) {
+  const id = jobId !== undefined && jobId !== null ? String(jobId).trim() : "";
+  if (!id || watchedJobs.has(id) || !isConfigReady(config)) {
+    return;
+  }
+  watchedJobs.add(id);
+  let consecutiveErrors = 0;
+
+  try {
+    for (let attempt = 0; attempt < AUTO_DOWNLOAD_MAX_ATTEMPTS; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, AUTO_DOWNLOAD_POLL_MS));
+      const result = await callServer(config, `/api/jobs/${encodeURIComponent(id)}`);
+      if (!result.ok) {
+        if (
+          result.status === 401 ||
+          result.status === 404 ||
+          result.code === "unconfigured"
+        ) {
+          return;
+        }
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 3) {
+          return;
+        }
+        continue;
+      }
+
+      consecutiveErrors = 0;
+      const job = result.data;
+      const status = job?.status;
+      if (status === "completed") {
+        const target = buildServerDownloadTarget(config.serverUrl, config.apiToken, job);
+        if (target && ext.downloads?.download) {
+          try {
+            await ext.downloads.download({
+              url: target.url,
+              filename: target.filename,
+              saveAs: false,
+            });
+            flashBadge("DL", "#38bdf8");
+          } catch {
+            // Ignore browser download initiation failures cleanly.
+          }
+        }
+        return;
+      }
+      if (status === "failed" || status === "canceled") {
+        return;
+      }
+    }
+  } finally {
+    watchedJobs.delete(id);
+  }
+}
+
 async function submitUrlJob(config, { url, title, includeCookies, cookieStoreId }) {
   if (!isHttpUrl(url)) {
     return { ok: false, status: 0, error: "URL không hợp lệ (chỉ hỗ trợ http/https)." };
@@ -190,6 +267,9 @@ async function submitUrlJob(config, { url, title, includeCookies, cookieStoreId 
   const result = await callServer(config, "/api/jobs", { method: "POST", body });
   if (result.ok) {
     flashBadge("OK", "#22c55e");
+    if (config.autoDownloadToDevice === true && result.data?.id) {
+      void watchJobForAutoDownload(config, result.data.id);
+    }
     return { ok: true, job: result.data };
   }
   flashBadge("ERR", "#ef4444");
@@ -228,6 +308,9 @@ async function submitDirectJob(config, { sourceUrl, title, items, includeCookies
   const result = await callServer(config, "/api/jobs", { method: "POST", body });
   if (result.ok) {
     flashBadge("OK", "#22c55e");
+    if (config.autoDownloadToDevice === true && result.data?.id) {
+      void watchJobForAutoDownload(config, result.data.id);
+    }
     return { ok: true, job: result.data };
   }
   flashBadge("ERR", "#ef4444");
@@ -351,6 +434,9 @@ async function handleMessage(msg, sender) {
     }
     case "OPEN_WEB_UI": {
       const config = await loadConfig();
+      if (!config.serverUrl) {
+        return { ok: false, error: "Chưa cấu hình VPS Server URL." };
+      }
       await ext.tabs.create({ url: config.serverUrl });
       return { ok: true };
     }

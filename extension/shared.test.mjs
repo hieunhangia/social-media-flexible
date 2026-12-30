@@ -5,34 +5,31 @@ import test from "node:test";
 import {
   DEFAULT_CONFIG,
   buildDirectImagePayload,
+  buildServerDownloadTarget,
   cookieDomainsForUrl,
   detectPlatform,
-  isRemoteHttpsServer,
   normalizeServerUrl,
+  sanitizeDownloadFilename,
   statusLabel,
   toBackendCookieItems,
 } from "./shared.js";
 
-test("DEFAULT_CONFIG matches local server defaults", () => {
-  assert.equal(DEFAULT_CONFIG.serverUrl, "http://127.0.0.1:8787");
-  assert.equal(DEFAULT_CONFIG.apiToken, "change-me-local-token");
+test("DEFAULT_CONFIG is unconfigured VPS-only with autoDownloadToDevice disabled", () => {
+  assert.equal(DEFAULT_CONFIG.serverUrl, "");
+  assert.equal(DEFAULT_CONFIG.apiToken, "");
   assert.equal(DEFAULT_CONFIG.includeCookiesForPrivate, true);
+  assert.equal(DEFAULT_CONFIG.autoDownloadToDevice, false);
 });
 
-test("normalizeServerUrl accepts loopback http and remote https URLs", () => {
-  assert.equal(normalizeServerUrl("http://127.0.0.1:8787/"), "http://127.0.0.1:8787");
-  assert.equal(
-    normalizeServerUrl("http://localhost:8787/foo?bar=1#baz"),
-    "http://localhost:8787",
-  );
-  assert.equal(normalizeServerUrl("http://127.0.0.1"), "http://127.0.0.1");
-  assert.equal(normalizeServerUrl("https://dl.example.com/foo"), "https://dl.example.com");
+test("normalizeServerUrl accepts HTTPS VPS URLs only", () => {
+  assert.equal(normalizeServerUrl("https://dl.example.com"), "https://dl.example.com");
+  assert.equal(normalizeServerUrl("https://dl.example.com/path/"), "https://dl.example.com");
   assert.equal(normalizeServerUrl("https://dl.example.com:8443/"), "https://dl.example.com:8443");
-  assert.equal(isRemoteHttpsServer("https://dl.example.com"), true);
-  assert.equal(isRemoteHttpsServer("http://127.0.0.1:8787"), false);
 });
 
-test("normalizeServerUrl rejects non-loopback http, credentials, and invalid schemes", () => {
+test("normalizeServerUrl rejects http, loopback, credentials, and invalid schemes", () => {
+  assert.throws(() => normalizeServerUrl("http://127.0.0.1:8787"));
+  assert.throws(() => normalizeServerUrl("http://localhost:8787"));
   assert.throws(() => normalizeServerUrl("http://dl.example.com"));
   assert.throws(() => normalizeServerUrl("http://192.168.1.1:8787"));
   assert.throws(() => normalizeServerUrl("http://localhost.evil.com"));
@@ -57,7 +54,10 @@ test("detectPlatform and cookieDomainsForUrl respect domain boundaries", () => {
 
   assert.deepEqual(cookieDomainsForUrl("https://fb.watch/abc/"), ["facebook.com"]);
   assert.deepEqual(cookieDomainsForUrl("https://www.instagram.com/p/1"), ["instagram.com"]);
-  assert.deepEqual(cookieDomainsForUrl("https://www.tiktok.com/@u/video/1"), ["tiktok.com"]);
+  assert.deepEqual(cookieDomainsForUrl("https://www.tiktok.com/@u/video/1"), [
+    "tiktok.com",
+    "tiktokcdn.com",
+  ]);
   assert.deepEqual(cookieDomainsForUrl("https://evilfacebook.com/"), []);
 });
 
@@ -144,6 +144,57 @@ test("buildDirectImagePayload validates URLs and attaches Referer", () => {
   );
 });
 
+test("sanitizeDownloadFilename strips traversal, forbidden chars, leading dots, and caps length", () => {
+  assert.equal(sanitizeDownloadFilename("../../evil/video.mp4"), "video.mp4");
+  assert.equal(sanitizeDownloadFilename("C:\\tmp\\my  clip:1?.mp4"), "my_clip1.mp4");
+  assert.equal(sanitizeDownloadFilename("...hidden\x00file.mp4"), "hiddenfile.mp4");
+  assert.equal(sanitizeDownloadFilename(".."), "media");
+  assert.equal(sanitizeDownloadFilename("///", "album"), "album");
+  assert.equal(sanitizeDownloadFilename("", "fallback"), "fallback");
+  assert.equal(sanitizeDownloadFilename("a".repeat(200)).length, 120);
+});
+
+test("buildServerDownloadTarget builds single-file and multi-file archive targets safely", () => {
+  const single = buildServerDownloadTarget("https://dl.example.com/", "tok+1/2=", {
+    id: "job/1",
+    title: "My Video",
+    output_paths: ["../../evil/video.mp4"],
+  });
+  assert.deepEqual(single, {
+    url: "https://dl.example.com/api/jobs/job%2F1/files/0?token=tok%2B1%2F2%3D",
+    filename: "video.mp4",
+  });
+
+  const album = buildServerDownloadTarget("https://dl.example.com", "secret", {
+    id: "abc-123",
+    title: "Summer Trip: 2026?",
+    output_paths: ["/data/1.jpg", "/data/2.jpg"],
+  });
+  assert.deepEqual(album, {
+    url: "https://dl.example.com/api/jobs/abc-123/archive?token=secret",
+    filename: "Summer_Trip_2026.zip",
+  });
+
+  const albumAlreadyZip = buildServerDownloadTarget("https://dl.example.com", "secret", {
+    id: "abc-124",
+    title: "bundle.ZIP",
+    output_paths: ["1.jpg", "2.jpg"],
+  });
+  assert.equal(albumAlreadyZip?.filename, "bundle.ZIP");
+
+  const albumNoTitle = buildServerDownloadTarget("https://dl.example.com", "secret", {
+    id: "abc-125",
+    output_paths: ["1.jpg", "2.jpg"],
+  });
+  assert.equal(albumNoTitle?.filename, "album.zip");
+
+  assert.equal(buildServerDownloadTarget("http://127.0.0.1:8787", "tok", { id: "1", output_paths: ["a.mp4"] }), null);
+  assert.equal(buildServerDownloadTarget("https://dl.example.com", "", { id: "1", output_paths: ["a.mp4"] }), null);
+  assert.equal(buildServerDownloadTarget("https://dl.example.com", "tok", { id: "", output_paths: ["a.mp4"] }), null);
+  assert.equal(buildServerDownloadTarget("https://dl.example.com", "tok", { id: "1", output_paths: [] }), null);
+  assert.equal(buildServerDownloadTarget("https://dl.example.com", "tok", null), null);
+});
+
 test("statusLabel returns Vietnamese labels matching Web UI", () => {
   assert.equal(statusLabel("queued"), "Đang chờ");
   assert.equal(statusLabel("extracting"), "Đang phân tích");
@@ -165,24 +216,19 @@ test("manifest.json satisfies cross-browser MV3 schema", () => {
   assert.equal(manifest.browser_specific_settings?.gecko?.id, "flexible-social-dl@local.dev");
   assert.equal(manifest.browser_specific_settings?.gecko?.strict_min_version, "128.0");
 
-  for (const perm of ["activeTab", "cookies", "storage", "contextMenus"]) {
+  for (const perm of ["activeTab", "cookies", "storage", "contextMenus", "downloads"]) {
     assert.ok(manifest.permissions.includes(perm), `missing permission: ${perm}`);
   }
-  for (const host of [
-    "http://127.0.0.1/*",
-    "http://localhost/*",
+  assert.deepEqual(manifest.host_permissions, [
     "https://*.facebook.com/*",
     "https://fb.watch/*",
     "https://*.instagram.com/*",
     "https://*.tiktok.com/*",
-  ]) {
-    assert.ok(manifest.host_permissions.includes(host), `missing host_permission: ${host}`);
-  }
-  assert.ok(
-    Array.isArray(manifest.optional_host_permissions) &&
-      manifest.optional_host_permissions.includes("https://*/*"),
-    "missing optional_host_permissions entry: https://*/*",
-  );
+  ]);
+  const manifestRaw = JSON.stringify(manifest);
+  assert.equal(manifestRaw.includes("127.0.0.1"), false, "manifest must not reference 127.0.0.1");
+  assert.equal(manifestRaw.includes("localhost"), false, "manifest must not reference localhost");
+  assert.deepEqual(manifest.optional_host_permissions, ["https://*/*"]);
 
   const expectedMatches = [
     "https://*.facebook.com/*",

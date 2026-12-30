@@ -197,6 +197,110 @@ test("extractMediaFromJsonText(instagram) parses DASH, video_versions, image_ver
   assert.equal(items.some((c) => c.url.includes("s2_low.mp4")), false);
 });
 
+test("extractMediaFromJsonText(facebook) parses 2025-2026 videoDeliveryResponseFragment dash_manifests and progressive_urls", () => {
+  const dashXml = `<MPD><AdaptationSet mimeType="video/mp4"><Representation bandwidth="3200000" width="1080" height="1920"><BaseURL>https://video.fbcdn.net/vdr_1080.mp4?e=1&amp;s=2</BaseURL></Representation></AdaptationSet><AdaptationSet mimeType="audio/mp4"><Representation bandwidth="128000"><BaseURL>https://video.fbcdn.net/vdr_audio.m4a?e=1&amp;s=2</BaseURL></Representation></AdaptationSet></MPD>`;
+  const payload = JSON.stringify({
+    data: {
+      video: {
+        videoDeliveryResponseFragment: {
+          videoDeliveryResponseResult: {
+            dash_manifests: [{ manifest_xml: dashXml }, { manifest_xml: null }],
+            progressive_urls: [
+              {
+                progressive_url: "https://video.fbcdn.net/vdr_hd.mp4?sig=hd",
+                metadata: { quality: "hd" },
+              },
+              {
+                progressive_url: "https://video.fbcdn.net/vdr_sd.mp4?sig=sd",
+                metadata: { quality: "SD" },
+              },
+              {
+                progressive_url: "blob:https://www.facebook.com/skip",
+                metadata: { quality: "HD" },
+              },
+            ],
+          },
+        },
+      },
+    },
+  });
+
+  const pageUrl = "https://www.facebook.com/reel/2026";
+  const items = extractMediaFromJsonText("facebook", payload, pageUrl);
+  const dash = items.find((c) => c.url === "https://video.fbcdn.net/vdr_1080.mp4?e=1&s=2");
+  const hd = items.find((c) => c.url === "https://video.fbcdn.net/vdr_hd.mp4?sig=hd");
+  const sd = items.find((c) => c.url === "https://video.fbcdn.net/vdr_sd.mp4?sig=sd");
+
+  assert.ok(dash, "missing dash_manifests candidate");
+  assert.equal(dash.audio_url, "https://video.fbcdn.net/vdr_audio.m4a?e=1&s=2");
+  assert.equal(dash.qualityScore, 1920 * 1000 + 500000);
+  assert.ok(hd, "missing progressive HD candidate");
+  assert.equal(hd.label, "HD Video");
+  assert.equal(hd.qualityScore, 720 * 1000 + 150000);
+  assert.ok(sd, "missing progressive SD candidate");
+  assert.equal(sd.label, "SD Video");
+  assert.equal(sd.qualityScore, 480 * 1000);
+  assert.ok(dash.qualityScore > hd.qualityScore);
+  assert.ok(hd.qualityScore > sd.qualityScore);
+  assert.equal(items.some((c) => c.url.startsWith("blob:")), false);
+});
+
+test("extractMediaFromJsonText(instagram) parses display_resources, display_url, and video_url fallbacks", () => {
+  const payload = JSON.stringify({
+    data: {
+      xdt_shortcode_media: {
+        dimensions: { width: 1080, height: 1350 },
+        display_resources: [
+          { src: "https://scontent.cdninstagram.com/dr_small.jpg", config_width: 150, config_height: 150 },
+          { src: "https://scontent.cdninstagram.com/dr_mid.jpg", config_width: 640, config_height: 800 },
+          { src: "https://scontent.cdninstagram.com/dr_hi.jpg", config_width: 1080, config_height: 1350 },
+        ],
+        display_url: "https://scontent.cdninstagram.com/should_not_emit.jpg",
+        video_url: "https://scontent.cdninstagram.com/reel_fallback.mp4",
+      },
+      photo_only_display_url: {
+        dimensions: { width: 1080, height: 1080 },
+        display_url: "https://scontent.cdninstagram.com/single_display.jpg",
+      },
+      tiny_display_url: {
+        dimensions: { width: 150, height: 150 },
+        display_url: "https://scontent.cdninstagram.com/tiny_display.jpg",
+      },
+      with_versions_skip_fallback: {
+        dimensions: { width: 1080, height: 1080 },
+        image_versions2: {
+          candidates: [
+            { url: "https://scontent.cdninstagram.com/v2_img.jpg", width: 1080, height: 1080 },
+          ],
+        },
+        display_resources: [
+          { src: "https://scontent.cdninstagram.com/dr_ignored.jpg", config_width: 1080, config_height: 1080 },
+        ],
+        display_url: "https://scontent.cdninstagram.com/du_ignored.jpg",
+        video_versions: [
+          { url: "https://scontent.cdninstagram.com/vv_vid.mp4", width: 720, height: 1280, bandwidth: 1000000 },
+        ],
+        video_url: "https://scontent.cdninstagram.com/vu_ignored.mp4",
+      },
+    },
+  });
+
+  const items = extractMediaFromJsonText("instagram", payload, "https://www.instagram.com/p/2026/");
+  assert.ok(items.some((c) => c.url === "https://scontent.cdninstagram.com/dr_hi.jpg" && c.media_kind === "image"));
+  assert.equal(items.some((c) => c.url.includes("dr_small.jpg")), false);
+  assert.equal(items.some((c) => c.url.includes("dr_mid.jpg")), false);
+  assert.equal(items.some((c) => c.url.includes("should_not_emit.jpg")), false);
+  assert.ok(items.some((c) => c.url === "https://scontent.cdninstagram.com/reel_fallback.mp4" && c.media_kind === "video"));
+  assert.ok(items.some((c) => c.url === "https://scontent.cdninstagram.com/single_display.jpg" && c.media_kind === "image"));
+  assert.equal(items.some((c) => c.url.includes("tiny_display.jpg")), false);
+
+  assert.ok(items.some((c) => c.url === "https://scontent.cdninstagram.com/v2_img.jpg"));
+  assert.equal(items.some((c) => c.url.includes("dr_ignored.jpg")), false);
+  assert.equal(items.some((c) => c.url.includes("du_ignored.jpg")), false);
+  assert.ok(items.some((c) => c.url === "https://scontent.cdninstagram.com/vv_vid.mp4"));
+  assert.equal(items.some((c) => c.url.includes("vu_ignored.mp4")), false);
+});
+
 test("extractMediaFromJsonText(tiktok) picks highest bitrateInfo, prefers playAddr, and extracts imagePost", () => {
   const payload = JSON.stringify({
     itemStruct: {

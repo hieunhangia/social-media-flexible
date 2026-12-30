@@ -2,7 +2,6 @@ import { ext, getActiveTab } from "./browser-api.js";
 import {
   detectPlatform,
   isHttpUrl,
-  isRemoteHttpsServer,
   normalizeServerUrl,
   statusLabel,
 } from "./shared.js";
@@ -16,6 +15,7 @@ const els = {
   tabPlatform: document.getElementById("tab-platform"),
   tabUrl: document.getElementById("tab-url"),
   chkCookies: document.getElementById("chk-cookies"),
+  chkAutoDownload: document.getElementById("chk-auto-download"),
   btnDownloadTab: document.getElementById("btn-download-tab"),
   actionFeedback: document.getElementById("action-feedback"),
   btnRefreshJobs: document.getElementById("btn-refresh-jobs"),
@@ -148,7 +148,15 @@ async function loadConfigIntoUi() {
     els.inputServerUrl.value = res.config.serverUrl || "";
     els.inputApiToken.value = res.config.apiToken || "";
     els.chkCookies.checked = res.config.includeCookiesForPrivate !== false;
+    els.chkAutoDownload.checked = res.config.autoDownloadToDevice === true;
+    return res.config;
   }
+  return {
+    serverUrl: "",
+    apiToken: "",
+    includeCookiesForPrivate: true,
+    autoDownloadToDevice: false,
+  };
 }
 
 async function checkServer() {
@@ -221,7 +229,13 @@ async function onSaveSettings() {
     return;
   }
 
-  if (isRemoteHttpsServer(normalized) && ext.permissions?.request) {
+  const token = els.inputApiToken.value.trim();
+  if (!token) {
+    showFeedback(els.settingsFeedback, "API Token không được để trống.", "err");
+    return;
+  }
+
+  if (ext.permissions?.request) {
     let granted = false;
     try {
       granted = await ext.permissions.request({ origins: [`${normalized}/*`] });
@@ -251,8 +265,9 @@ async function onSaveSettings() {
       action: "SAVE_CONFIG",
       config: {
         serverUrl: normalized,
-        apiToken: els.inputApiToken.value,
+        apiToken: token,
         includeCookiesForPrivate: els.chkCookies.checked,
+        autoDownloadToDevice: els.chkAutoDownload.checked,
       },
     });
     if (!saveRes?.ok) {
@@ -262,6 +277,8 @@ async function onSaveSettings() {
 
     els.inputServerUrl.value = saveRes.config.serverUrl;
     els.inputApiToken.value = saveRes.config.apiToken;
+    els.btnOpenUi.disabled = false;
+    els.btnDownloadTab.disabled = !isHttpUrl(activeTab?.url);
 
     const online = await checkServer();
     if (online) {
@@ -290,6 +307,12 @@ async function init() {
   els.btnSaveSettings.addEventListener("click", () => {
     void onSaveSettings();
   });
+  els.chkAutoDownload.addEventListener("change", () => {
+    void sendBg({
+      action: "SAVE_CONFIG",
+      config: { autoDownloadToDevice: els.chkAutoDownload.checked },
+    });
+  });
   window.addEventListener("unload", stopPolling);
 
   try {
@@ -299,7 +322,21 @@ async function init() {
   }
   renderActiveTab(activeTab);
 
-  await loadConfigIntoUi();
+  const config = await loadConfigIntoUi();
+  if (!config.serverUrl || !config.apiToken) {
+    setConnBadge("Chưa cấu hình", "warn");
+    els.settingsDetails.open = true;
+    els.btnOpenUi.disabled = true;
+    els.btnDownloadTab.disabled = true;
+    showFeedback(
+      els.settingsFeedback,
+      "Nhập VPS Server URL (https://...) và API Token rồi nhấn Lưu & Kiểm tra.",
+      "info",
+    );
+    return;
+  }
+
+  els.btnOpenUi.disabled = false;
   const online = await checkServer();
   if (online) {
     await loadRecentJobs();

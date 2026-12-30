@@ -1,10 +1,9 @@
 export const DEFAULT_CONFIG = Object.freeze({
-  serverUrl: "http://127.0.0.1:8787",
-  apiToken: "change-me-local-token",
+  serverUrl: "",
+  apiToken: "",
   includeCookiesForPrivate: true,
+  autoDownloadToDevice: false,
 });
-
-const ALLOWED_LOCAL_HOSTS = new Set(["127.0.0.1", "localhost"]);
 
 const STATUS_LABELS = Object.freeze({
   queued: "Đang chờ",
@@ -45,24 +44,10 @@ export function normalizeServerUrl(raw) {
   if (parsed.username || parsed.password) {
     throw new Error("Server URL không được chứa thông tin đăng nhập.");
   }
-  if (parsed.protocol === "http:") {
-    if (!ALLOWED_LOCAL_HOSTS.has(parsed.hostname.toLowerCase())) {
-      throw new Error(
-        "Chỉ chấp nhận http:// cho địa chỉ loopback 127.0.0.1/localhost; domain từ xa phải dùng https://.",
-      );
-    }
-  } else if (parsed.protocol === "https:") {
-    if (!parsed.hostname) {
-      throw new Error("Server URL không hợp lệ.");
-    }
-  } else {
-    throw new Error("Chỉ chấp nhận giao thức http:// (local) hoặc https://.");
+  if (parsed.protocol !== "https:" || !parsed.hostname) {
+    throw new Error("Chỉ chấp nhận VPS Server URL dùng giao thức https://.");
   }
   return parsed.origin.replace(/\/+$/, "");
-}
-
-export function isRemoteHttpsServer(normalizedUrl) {
-  return typeof normalizedUrl === "string" && normalizedUrl.startsWith("https://");
 }
 
 function matchesDomain(host, domain) {
@@ -113,7 +98,7 @@ export function cookieDomainsForUrl(url) {
     case "instagram":
       return ["instagram.com"];
     case "tiktok":
-      return ["tiktok.com"];
+      return ["tiktok.com", "tiktokcdn.com"];
     default:
       return [];
   }
@@ -182,6 +167,52 @@ export function buildDirectImagePayload(sourceUrl, mediaUrl, mediaKind, title) {
         },
       },
     ],
+  };
+}
+
+export function sanitizeDownloadFilename(raw, fallback = "media") {
+  if (typeof raw !== "string") {
+    return fallback;
+  }
+  const parts = raw.split(/[\\/]/);
+  let name = parts[parts.length - 1] || "";
+  // eslint-disable-next-line no-control-regex
+  name = name.replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, "");
+  name = name.trim().replace(/^\.+/, "").trim();
+  name = name.replace(/\s+/g, "_").replace(/^\.+/, "").slice(0, 120);
+  return name || fallback;
+}
+
+export function buildServerDownloadTarget(serverUrl, apiToken, job) {
+  let normalizedServerUrl;
+  try {
+    normalizedServerUrl = normalizeServerUrl(serverUrl);
+  } catch {
+    return null;
+  }
+  const token = typeof apiToken === "string" ? apiToken.trim() : "";
+  const jobId =
+    job && job.id !== undefined && job.id !== null ? String(job.id).trim() : "";
+  const outputPaths = Array.isArray(job?.output_paths) ? job.output_paths : [];
+  if (!token || !jobId || outputPaths.length === 0) {
+    return null;
+  }
+
+  const encodedId = encodeURIComponent(jobId);
+  const encodedToken = encodeURIComponent(token);
+
+  if (outputPaths.length === 1) {
+    return {
+      url: `${normalizedServerUrl}/api/jobs/${encodedId}/files/0?token=${encodedToken}`,
+      filename: sanitizeDownloadFilename(outputPaths[0], "media"),
+    };
+  }
+
+  const stem = sanitizeDownloadFilename(job.title || "album", "album");
+  const filename = stem.toLowerCase().endsWith(".zip") ? stem : `${stem}.zip`;
+  return {
+    url: `${normalizedServerUrl}/api/jobs/${encodedId}/archive?token=${encodedToken}`,
+    filename,
   };
 }
 

@@ -24,6 +24,10 @@
           <input id="chk-cookies" type="checkbox" checked />
           <span>Gửi kèm cookie (nội dung riêng tư)</span>
         </label>
+        <label class="checkbox-row">
+          <input id="chk-auto-download" type="checkbox" />
+          <span>Tự lưu file về máy sau khi VPS tải xong</span>
+        </label>
         <button id="btn-download-tab" type="button" class="btn btn-primary btn-block" disabled>
           Tải trang hiện tại
         </button>
@@ -47,7 +51,7 @@
             <input
               id="input-server-url"
               type="url"
-              placeholder="http://127.0.0.1:8787 hoặc https://dl.example.com"
+              placeholder="https://dl.example.com"
               spellcheck="false"
               autocomplete="off"
             />

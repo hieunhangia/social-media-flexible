@@ -291,6 +291,55 @@ function extractFacebookNode(node, referer, out) {
     }
   }
 
+  if (Array.isArray(node.dash_manifests)) {
+    for (const item of node.dash_manifests) {
+      if (!item || typeof item.manifest_xml !== "string" || !item.manifest_xml.includes("<")) {
+        continue;
+      }
+      const parsed = parseDashManifest(item.manifest_xml);
+      if (parsed) {
+        const qualityScore = (parsed.height || 720) * 1000 + (parsed.audioUrl ? 500000 : 0);
+        const label = `${parsed.height > 0 ? `${parsed.height}p` : "DASH"}${parsed.audioUrl ? " HD+AUDIO" : ""}`;
+        pushCandidate(
+          out,
+          buildCandidate({
+            mediaKind: "video",
+            url: parsed.videoUrl,
+            audioUrl: parsed.audioUrl,
+            width: parsed.width,
+            height: parsed.height,
+            qualityScore,
+            label,
+            referer,
+          }),
+        );
+      }
+    }
+  }
+
+  if (Array.isArray(node.progressive_urls)) {
+    for (const item of node.progressive_urls) {
+      if (!item || typeof item !== "object" || !isHttpUrl(item.progressive_url)) {
+        continue;
+      }
+      const quality =
+        typeof item.metadata?.quality === "string"
+          ? item.metadata.quality.trim().toUpperCase()
+          : "";
+      const isHd = quality === "HD";
+      pushCandidate(
+        out,
+        buildCandidate({
+          mediaKind: "video",
+          url: item.progressive_url,
+          qualityScore: isHd ? 720 * 1000 + 150000 : 480 * 1000,
+          label: isHd ? "HD Video" : "SD Video",
+          referer,
+        }),
+      );
+    }
+  }
+
   for (const hdField of ["browser_native_hd_url", "playable_url_quality_hd"]) {
     if (isHttpUrl(node[hdField])) {
       pushCandidate(
@@ -437,6 +486,76 @@ function extractInstagramNode(node, referer, out) {
         }),
       );
     }
+  }
+
+  if (Array.isArray(node.display_resources) && !node.image_versions2?.candidates) {
+    let best = null;
+    for (const item of node.display_resources) {
+      if (!item || typeof item !== "object" || !isHttpUrl(item.src)) {
+        continue;
+      }
+      const width = toPositiveInt(item.config_width);
+      const height = toPositiveInt(item.config_height);
+      if (isSmallKnownImage(width, height)) {
+        continue;
+      }
+      const area = width * height;
+      if (!best || area > best.area) {
+        best = { url: item.src, width, height, area };
+      }
+    }
+    if (best) {
+      pushCandidate(
+        out,
+        buildCandidate({
+          mediaKind: "image",
+          url: best.url,
+          width: best.width,
+          height: best.height,
+          qualityScore: best.area > 0 ? best.area : 1000,
+          referer,
+        }),
+      );
+    }
+  }
+
+  if (
+    isHttpUrl(node.display_url) &&
+    !node.image_versions2?.candidates &&
+    !Array.isArray(node.display_resources)
+  ) {
+    const width = toPositiveInt(node.dimensions?.width);
+    const height = toPositiveInt(node.dimensions?.height);
+    if (!isSmallKnownImage(width, height)) {
+      pushCandidate(
+        out,
+        buildCandidate({
+          mediaKind: "image",
+          url: node.display_url,
+          width,
+          height,
+          qualityScore: width > 0 && height > 0 ? width * height : 1000,
+          referer,
+        }),
+      );
+    }
+  }
+
+  if (isHttpUrl(node.video_url) && !Array.isArray(node.video_versions)) {
+    const width = toPositiveInt(node.dimensions?.width);
+    const height = toPositiveInt(node.dimensions?.height);
+    pushCandidate(
+      out,
+      buildCandidate({
+        mediaKind: "video",
+        url: node.video_url,
+        width,
+        height,
+        qualityScore: (height || 720) * 1000 + 100000,
+        label: height > 0 ? `${height}p Video` : "Video",
+        referer,
+      }),
+    );
   }
 }
 
