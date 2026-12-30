@@ -64,8 +64,12 @@ docker compose up -d --build
 
 ## Cài đặt tiện ích mở rộng (Extension)
 
-- **Chrome / Edge / Brave:** `chrome://extensions` → bật **Developer mode** → **Load unpacked** → chọn thư mục `extension/`.
-- **Firefox (128+):** `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** → chọn `extension/manifest.json`.
+- Tạo 2 bản build sạch cho từng trình duyệt (không lỗi/cảnh báo manifest, tự loại file `*.test.mjs`):
+  ```bash
+  node scripts/build-extension.mjs
+  ```
+- **Chrome / Edge / Brave / Chromium (MV3):** `chrome://extensions` → bật **Developer mode** → **Load unpacked** → chọn thư mục `dist/chromium/` (hoặc chọn trực tiếp `extension/` khi dev nhanh).
+- **Firefox (128+):** `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** → chọn `dist/firefox/manifest.json` (sau khi cài, vào `about:addons` → chọn tiện ích → tab **Permissions** → bật **Access your data for all websites**).
 - Extension hoạt động **không cần cấu hình** theo cơ chế **IDM Media Sniffer 3 lớp trên mọi trang web (`http://*/*`, `https://*/*`)**:
   1. Bắt thụ động stream HLS (`.m3u8`), DASH (`.mpd`), video/audio trực tiếp (đọc dung lượng thật qua `Content-Range`) bằng `webRequest` mà không đọc `Cookie`/`Authorization`.
   2. Phân tích sâu JSON/GraphQL trên Facebook, Instagram, TikTok (ghép sẵn cặp DASH HD+AUDIO, album ảnh gốc).

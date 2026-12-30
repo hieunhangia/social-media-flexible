@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 
+import { buildExtension, buildManifestForTarget } from "../scripts/build-extension.mjs";
 import {
   buildCreateJobBody,
   decodeCaptureHash,
@@ -190,10 +193,9 @@ test("manifest.json satisfies MV3 IDM sniffer schema with zero legacy permission
 
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.background?.service_worker, "background.js");
-  assert.deepEqual(manifest.background?.scripts, ["background.js"]);
   assert.equal(manifest.background?.type, "module");
-  assert.equal(manifest.browser_specific_settings?.gecko?.id, "social-media-flexible@local.dev");
-  assert.equal(manifest.browser_specific_settings?.gecko?.strict_min_version, "128.0");
+  assert.equal(manifest.background?.scripts, undefined);
+  assert.equal(manifest.browser_specific_settings, undefined);
 
   assert.deepEqual(manifest.permissions, ["webRequest", "storage", "activeTab", "contextMenus"]);
   assert.deepEqual(manifest.host_permissions, ["http://*/*", "https://*/*"]);
@@ -236,4 +238,42 @@ test("manifest.json satisfies MV3 IDM sniffer schema with zero legacy permission
   );
   assert.ok(war);
   assert.deepEqual(war.matches, ["http://*/*", "https://*/*"]);
+});
+
+test("build-extension.mjs outputs clean Chromium and Firefox MV3 packages without test files", () => {
+  const outDir = mkdtempSync(path.join(tmpdir(), "smf-ext-build-"));
+  try {
+    const result = buildExtension({ outDir });
+    const chromiumFiles = readdirSync(result.chromiumDir);
+    const firefoxFiles = readdirSync(result.firefoxDir);
+
+    assert.deepEqual(chromiumFiles.sort(), firefoxFiles.sort());
+    assert.equal(chromiumFiles.some((name) => name.endsWith(".test.mjs")), false);
+    assert.ok(chromiumFiles.includes("manifest.json"));
+    assert.ok(chromiumFiles.includes("background.js"));
+    assert.ok(chromiumFiles.includes("media-sniffer.js"));
+
+    const chromiumManifest = JSON.parse(
+      readFileSync(path.join(result.chromiumDir, "manifest.json"), "utf8"),
+    );
+    assert.equal(chromiumManifest.background?.service_worker, "background.js");
+    assert.equal(chromiumManifest.background?.type, "module");
+    assert.equal(chromiumManifest.background?.scripts, undefined);
+    assert.equal(chromiumManifest.browser_specific_settings, undefined);
+
+    const firefoxManifest = JSON.parse(
+      readFileSync(path.join(result.firefoxDir, "manifest.json"), "utf8"),
+    );
+    assert.deepEqual(firefoxManifest.background?.scripts, ["background.js"]);
+    assert.equal(firefoxManifest.background?.type, "module");
+    assert.equal(firefoxManifest.background?.service_worker, undefined);
+    assert.deepEqual(firefoxManifest.browser_specific_settings?.gecko, {
+      id: "social-media-flexible@local.dev",
+      strict_min_version: "128.0",
+    });
+
+    assert.throws(() => buildManifestForTarget(chromiumManifest, "safari"));
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
 });

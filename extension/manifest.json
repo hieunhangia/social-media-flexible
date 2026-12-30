@@ -10,7 +10,6 @@
   ],
   "background": {
     "service_worker": "background.js",
-    "scripts": ["background.js"],
     "type": "module"
   },
   "content_scripts": [
@@ -54,11 +53,5 @@
   ],
   "action": {
     "default_popup": "popup.html"
-  },
-  "browser_specific_settings": {
-    "gecko": {
-      "id": "social-media-flexible@local.dev",
-      "strict_min_version": "128.0"
-    }
   }
 }
