@@ -3099,7 +3099,6 @@ dependencies = [
  "serde_json",
  "smf-core",
  "tokio",
- "tracing",
  "tracing-subscriber",
  "uuid",
 ]

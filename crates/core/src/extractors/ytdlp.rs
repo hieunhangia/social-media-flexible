@@ -147,16 +147,6 @@ pub async fn extract_with_ytdlp(
     deno_path: &str,
     source_url: &str,
     cookies: Option<&[CookieItem]>,
-    cancel: CancelToken,
-) -> Result<ExtractionResult, AppError> {
-    extract_with_ytdlp_with_hints(ytdlp_path, deno_path, source_url, cookies, None, cancel).await
-}
-
-pub async fn extract_with_ytdlp_with_hints(
-    ytdlp_path: &str,
-    deno_path: &str,
-    source_url: &str,
-    cookies: Option<&[CookieItem]>,
     transport: Option<&TransportPool>,
     cancel: CancelToken,
 ) -> Result<ExtractionResult, AppError> {

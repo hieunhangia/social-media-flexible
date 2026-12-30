@@ -22,6 +22,7 @@ const H2_DEMOTION_THRESHOLD: u32 = 2;
 const H2_DEMOTION_TTL: Duration = Duration::from_secs(600);
 const H3_FAILURE_THRESHOLD: u32 = 2;
 const H3_BLOCK_TTL: Duration = Duration::from_secs(600);
+const MAX_HOST_TELEMETRY_ENTRIES: usize = 512;
 const MAX_BACKOFF: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone)]
@@ -53,7 +54,6 @@ struct HostStats {
 }
 
 struct TransportPoolInner {
-    dns_resolver: Arc<CachedMultiIpResolver>,
     http3: Option<Arc<Http3Pool>>,
     bulk_http1: reqwest::Client,
     h2_shards: Vec<reqwest::Client>,
@@ -120,7 +120,6 @@ impl TransportPool {
 
         Ok(Self {
             inner: Arc::new(TransportPoolInner {
-                dns_resolver,
                 http3,
                 bulk_http1,
                 h2_shards,
@@ -128,10 +127,6 @@ impl TransportPool {
                 host_telemetry: RwLock::new(HashMap::new()),
             }),
         })
-    }
-
-    pub fn dns_resolver(&self) -> &Arc<CachedMultiIpResolver> {
-        &self.inner.dns_resolver
     }
 
     pub fn http3_pool(&self) -> Option<&Arc<Http3Pool>> {
@@ -180,6 +175,7 @@ impl TransportPool {
             .host_telemetry
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        prune_telemetry_if_needed(&mut guard, &key);
         let stats = guard.entry(key).or_default();
         stats.h2_failures = stats.h2_failures.saturating_add(1);
         if stats.h2_failures >= H2_DEMOTION_THRESHOLD {
@@ -210,6 +206,7 @@ impl TransportPool {
             .host_telemetry
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        prune_telemetry_if_needed(&mut guard, &key);
         let stats = guard.entry(key).or_default();
         match directive {
             AltSvcDirective::Advertise { port, max_age } => {
@@ -250,6 +247,7 @@ impl TransportPool {
             .host_telemetry
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        prune_telemetry_if_needed(&mut guard, &key);
         let stats = guard.entry(key).or_default();
         stats.h3_failures = stats.h3_failures.saturating_add(1);
         if stats.h3_failures >= H3_FAILURE_THRESHOLD {
@@ -287,7 +285,26 @@ impl TransportPool {
             .host_telemetry
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        prune_telemetry_if_needed(&mut guard, &key);
         guard.entry(key).or_default().needs_impersonate = true;
+    }
+}
+
+fn prune_telemetry_if_needed(map: &mut HashMap<String, HostStats>, keep_key: &str) {
+    if map.len() < MAX_HOST_TELEMETRY_ENTRIES || map.contains_key(keep_key) {
+        return;
+    }
+    let now = Instant::now();
+    map.retain(|_, s| {
+        s.needs_impersonate
+            || s.h2_demoted_until.is_some_and(|u| now < u)
+            || s.h3_blocked_until.is_some_and(|u| now < u)
+            || s.h3_expires_at.is_some_and(|u| now < u)
+    });
+    if map.len() >= MAX_HOST_TELEMETRY_ENTRIES
+        && let Some(evict_key) = map.keys().find(|k| k.as_str() != keep_key).cloned()
+    {
+        map.remove(&evict_key);
     }
 }
 

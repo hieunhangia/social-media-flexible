@@ -236,16 +236,6 @@ impl DiskWriteHandle {
         &self.pool
     }
 
-    pub fn computes_crc32(&self) -> bool {
-        self.crc.is_some()
-    }
-
-    pub fn record_crc(&self, offset: u64, len: u64, crc: u32) {
-        if let Some(ref tracker) = self.crc {
-            tracker.record(offset, len, crc);
-        }
-    }
-
     pub async fn write_at(&self, offset: u64, buf: Vec<u8>) -> Result<(), AppError> {
         if buf.is_empty() {
             self.pool.release(buf);

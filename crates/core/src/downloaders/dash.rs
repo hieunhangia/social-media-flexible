@@ -125,20 +125,29 @@ pub fn parse_dash_mpd(base_url: &str, xml_text: &str) -> Option<ResolvedDash> {
 
     match resolve_representation(best_video) {
         Some(RepPlan::Segments(video_plan)) => {
-            let audio_plan = best_audio.and_then(|a| match resolve_representation(a) {
-                Some(RepPlan::Segments(p)) => Some(p),
-                _ => None,
-            });
+            let audio_plan = if let Some(a) = best_audio {
+                // Never silently drop an advertised audio track (would produce a mute video).
+                match resolve_representation(a) {
+                    Some(RepPlan::Segments(p)) => Some(p),
+                    _ => return None,
+                }
+            } else {
+                None
+            };
             Some(ResolvedDash::SplitTracks {
                 video: Box::new(video_plan),
                 audio: audio_plan.map(Box::new),
             })
         }
         Some(RepPlan::DirectUrl(video_url)) => {
-            let audio_url = best_audio.and_then(|a| match resolve_representation(a) {
-                Some(RepPlan::DirectUrl(u)) => Some(u),
-                _ => None,
-            });
+            let audio_url = if let Some(a) = best_audio {
+                match resolve_representation(a) {
+                    Some(RepPlan::DirectUrl(u)) => Some(u),
+                    _ => return None,
+                }
+            } else {
+                None
+            };
             Some(ResolvedDash::DirectSplit {
                 video_url,
                 audio_url,
@@ -252,6 +261,9 @@ fn resolve_segment_template(cand: &RepCandidate<'_>) -> Option<TrackPlan> {
             let repeat_count: u64 = if r_raw < 0 {
                 let total_ticks = period_ticks?;
                 let remaining = total_ticks.saturating_sub(current_time);
+                if remaining == 0 {
+                    continue;
+                }
                 let total_segs = remaining.div_ceil(d);
                 total_segs.saturating_sub(1)
             } else {
@@ -334,9 +346,12 @@ fn resolve_segment_list(cand: &RepCandidate<'_>) -> Option<TrackPlan> {
         .or_else(|| aset_list.and_then(|n| n.children().find(|c| c.has_tag_name("Initialization"))));
 
     let init_segment = init_node.and_then(|n| {
-        let source = n.attribute("sourceURL")?;
-        let url = resolve_http_url(&cand.base_url, source)?;
         let byte_range = n.attribute("range").and_then(parse_dash_range);
+        let url = match n.attribute("sourceURL") {
+            Some(source) => resolve_http_url(&cand.base_url, source)?,
+            None if byte_range.is_some() => cand.base_url.to_string(),
+            None => return None,
+        };
         Some(SegmentSpec {
             url,
             byte_range,
@@ -434,32 +449,63 @@ fn format_dash_numeric_token(token: &str, name: &str, value: Option<u64>) -> Opt
     }
 }
 
-/// Parses ISO 8601 duration strings like `PT1H2M3.5S` into seconds.
+/// Parses ISO 8601 duration strings (`P[nY][nM][nD][T[nH][nM][nS]]`) into seconds.
 pub fn parse_iso8601_duration(raw: &str) -> Option<f64> {
     let s = raw.trim();
-    let time_part = s.strip_prefix("PT")?;
-    if time_part.is_empty() {
-        return Some(0.0);
+    let rest = s.strip_prefix('P')?;
+    if rest.is_empty() {
+        return None;
+    }
+
+    let (date_part, time_part) = match rest.split_once('T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (rest, None),
+    };
+    if date_part.is_empty() && time_part.is_some_and(str::is_empty) {
+        return None;
     }
 
     let mut total = 0.0;
-    let mut num = String::new();
-    for ch in time_part.chars() {
-        if ch.is_ascii_digit() || ch == '.' {
-            num.push(ch);
-        } else {
-            let v: f64 = num.parse().ok()?;
-            num.clear();
-            match ch {
-                'H' | 'h' => total += v * 3600.0,
-                'M' | 'm' => total += v * 60.0,
-                'S' | 's' => total += v,
-                _ => return None,
+    if !date_part.is_empty() {
+        let mut num = String::new();
+        for ch in date_part.chars() {
+            if ch.is_ascii_digit() || ch == '.' {
+                num.push(ch);
+            } else {
+                let v: f64 = num.parse().ok()?;
+                num.clear();
+                match ch {
+                    'Y' | 'y' => total += v * 365.0 * 86_400.0,
+                    'M' | 'm' => total += v * 30.0 * 86_400.0,
+                    'D' | 'd' => total += v * 86_400.0,
+                    _ => return None,
+                }
             }
         }
+        if !num.is_empty() {
+            return None;
+        }
     }
-    if !num.is_empty() {
-        return None;
+
+    if let Some(tp) = time_part {
+        let mut num = String::new();
+        for ch in tp.chars() {
+            if ch.is_ascii_digit() || ch == '.' {
+                num.push(ch);
+            } else {
+                let v: f64 = num.parse().ok()?;
+                num.clear();
+                match ch {
+                    'H' | 'h' => total += v * 3600.0,
+                    'M' | 'm' => total += v * 60.0,
+                    'S' | 's' => total += v,
+                    _ => return None,
+                }
+            }
+        }
+        if !num.is_empty() {
+            return None;
+        }
     }
     Some(total)
 }
@@ -543,5 +589,98 @@ fn resolve_http_url(base: &Url, raw: &str) -> Option<String> {
         Some(joined.to_string())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_iso8601_duration_supports_full_date_and_time() {
+        assert_eq!(parse_iso8601_duration("PT45.2S"), Some(45.2));
+        assert_eq!(parse_iso8601_duration("P0DT15S"), Some(15.0));
+        assert_eq!(parse_iso8601_duration("P0Y0M0DT0H1M30.5S"), Some(90.5));
+        assert_eq!(parse_iso8601_duration("P1DT2H"), Some(86_400.0 + 7200.0));
+        assert!(parse_iso8601_duration("P").is_none());
+        assert!(parse_iso8601_duration("PT").is_none());
+        assert!(parse_iso8601_duration("PT10").is_none());
+        assert!(parse_iso8601_duration("10S").is_none());
+    }
+
+    #[test]
+    fn segment_list_init_inherits_base_url_when_source_url_omitted() {
+        let mpd = r#"<MPD type="static" mediaPresentationDuration="PT4S">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="v1" bandwidth="1000000" height="720">
+                <BaseURL>https://cdn.example/video.mp4</BaseURL>
+                <SegmentList>
+                  <Initialization range="0-100"/>
+                  <SegmentURL mediaRange="101-500"/>
+                </SegmentList>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let ResolvedDash::SplitTracks { video, audio } =
+            parse_dash_mpd("https://cdn.example/m.mpd", mpd).expect("resolved")
+        else {
+            panic!("expected SplitTracks");
+        };
+        assert!(audio.is_none());
+        let init = video.init_segment.expect("init segment");
+        assert_eq!(init.url, "https://cdn.example/video.mp4");
+        assert_eq!(
+            init.byte_range,
+            Some(ByteRangeSpec {
+                offset: 0,
+                length: 101
+            })
+        );
+    }
+
+    #[test]
+    fn segment_timeline_r_minus_one_at_period_end_does_not_add_extra_segment() {
+        let mpd = r#"<MPD type="static" mediaPresentationDuration="PT4S">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="v1" bandwidth="1000000">
+                <SegmentTemplate timescale="1000" media="seg_$Number$.m4s" startNumber="1">
+                  <SegmentTimeline>
+                    <S t="0" d="4000"/>
+                    <S t="4000" d="2000" r="-1"/>
+                  </SegmentTimeline>
+                </SegmentTemplate>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let ResolvedDash::SplitTracks { video, .. } =
+            parse_dash_mpd("https://cdn.example/m.mpd", mpd).expect("resolved")
+        else {
+            panic!("expected SplitTracks");
+        };
+        assert_eq!(video.segments.len(), 1);
+    }
+
+    #[test]
+    fn dash_returns_none_instead_of_silently_dropping_audio() {
+        // Video uses SegmentTemplate, audio uses BaseURL (mismatched plan types -> fallback to ffmpeg).
+        let mpd = r#"<MPD type="static" mediaPresentationDuration="PT4S">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="v1" bandwidth="1000000" height="720">
+                <SegmentTemplate timescale="1" duration="2" media="v_$Number$.m4s"/>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="audio" mimeType="audio/mp4">
+              <Representation id="a1" bandwidth="128000">
+                <BaseURL>https://cdn.example/audio.m4a</BaseURL>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        assert!(parse_dash_mpd("https://cdn.example/m.mpd", mpd).is_none());
     }
 }

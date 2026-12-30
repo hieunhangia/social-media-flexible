@@ -18,8 +18,8 @@ use uuid::Uuid;
 use smf_core::core::cancel::cancel_pair;
 use smf_core::core::error::AppError;
 use smf_core::downloaders::hls::{
-    ManifestFormat, build_manifest_ffmpeg_args, build_pipe_ffmpeg_args,
-    download_manifest_with_transport, strip_disguised_ts_prefix,
+    ManifestFormat, build_manifest_ffmpeg_args, build_pipe_ffmpeg_args, download_manifest,
+    strip_disguised_ts_prefix,
 };
 use smf_core::downloaders::remux::build_ffmpeg_args;
 use smf_core::downloaders::{
@@ -832,8 +832,9 @@ fi\n";
 
     let transport = TransportPool::new(TransportConfig::default()).expect("transport pool");
     let (_handle, token) = cancel_pair();
-    let res = download_manifest_with_transport(
+    let res = download_manifest(
         &transport,
+        &smf_core::downloaders::ManifestRunnerConfig::default(),
         mock_ffmpeg.to_str().expect("utf8 path"),
         ManifestDownloadRequest {
             url: format!("{base_url}/manifest-s1/01003.vl"),
@@ -951,8 +952,9 @@ cat \"${inputs[0]}\" \"${inputs[1]}\" > \"$out\"\n";
     let transport = TransportPool::new(TransportConfig::default()).expect("transport pool");
     let (_handle, token) = cancel_pair();
 
-    download_manifest_with_transport(
+    download_manifest(
         &transport,
+        &smf_core::downloaders::ManifestRunnerConfig::default(),
         mock_ffmpeg.to_str().expect("utf8"),
         ManifestDownloadRequest {
             url: format!("{base_url}/master.m3u8"),
@@ -1044,8 +1046,9 @@ async fn real_ffmpeg_pipes_hls_mpegts_segments_into_valid_mp4() {
 
     let transport = TransportPool::new(TransportConfig::default()).expect("transport pool");
 
-    download_manifest_with_transport(
+    download_manifest(
         &transport,
+        &smf_core::downloaders::ManifestRunnerConfig::default(),
         "ffmpeg",
         ManifestDownloadRequest {
             url: format!("{base_url}/index.m3u8"),
@@ -1150,8 +1153,9 @@ async fn hls_streams_live_progress_before_first_segment_completes() {
 
     // Non-TS payload is fine: we only verify live progress arrives during seg0 download
     // before ffmpeg remux even runs (missing binary fails cleanly after seg0 completes).
-    let err = download_manifest_with_transport(
+    let err = download_manifest(
         &transport,
+        &smf_core::downloaders::ManifestRunnerConfig::default(),
         "definitely-not-a-real-ffmpeg-binary-xyz",
         ManifestDownloadRequest {
             url: format!("{base_url}/index.m3u8"),
@@ -1229,8 +1233,9 @@ async fn hls_retries_truncated_segment_and_succeeds() {
     let (_handle, token) = cancel_pair();
     let transport = TransportPool::new(TransportConfig::default()).expect("transport pool");
 
-    let err = download_manifest_with_transport(
+    let err = download_manifest(
         &transport,
+        &smf_core::downloaders::ManifestRunnerConfig::default(),
         "definitely-not-a-real-ffmpeg-binary-xyz",
         ManifestDownloadRequest {
             url: format!("{base_url}/index.m3u8"),
@@ -1260,8 +1265,9 @@ async fn download_manifest_missing_binary_returns_external_tool() {
 
     let transport = TransportPool::new(TransportConfig::default()).expect("transport pool");
 
-    let err = download_manifest_with_transport(
+    let err = download_manifest(
         &transport,
+        &smf_core::downloaders::ManifestRunnerConfig::default(),
         "definitely-not-a-real-ffmpeg-binary-xyz",
         ManifestDownloadRequest {
             url: "https://cdn.example.com/master.m3u8".to_owned(),
@@ -1969,8 +1975,9 @@ cp \"$in\" \"$out\"\n";
 
     let transport = TransportPool::new(TransportConfig::default()).expect("transport");
     let (_h, token) = cancel_pair();
-    download_manifest_with_transport(
+    download_manifest(
         &transport,
+        &smf_core::downloaders::ManifestRunnerConfig::default(),
         mock_ffmpeg.to_str().expect("utf8"),
         ManifestDownloadRequest {
             url: format!("{base_url}/fmp4.m3u8"),
@@ -2068,8 +2075,9 @@ async fn native_hls_aes128_decrypts_in_memory() {
 
     let transport = TransportPool::new(TransportConfig::default()).expect("transport");
     let (_h, token) = cancel_pair();
-    download_manifest_with_transport(
+    download_manifest(
         &transport,
+        &smf_core::downloaders::ManifestRunnerConfig::default(),
         mock_ffmpeg.to_str().expect("utf8"),
         ManifestDownloadRequest {
             url: format!("{base_url}/enc.m3u8"),
@@ -2098,7 +2106,7 @@ async fn native_hls_aes128_decrypts_in_memory() {
 #[cfg(unix)]
 #[tokio::test]
 async fn manifest_runner_hedged_retry_escapes_stalled_head_segment() {
-    use smf_core::downloaders::{ManifestRunnerConfig, download_manifest_with_config};
+    use smf_core::downloaders::ManifestRunnerConfig;
     use std::os::unix::fs::PermissionsExt;
 
     let seg0 = Arc::new(make_ts_packet(0x41));
@@ -2154,7 +2162,7 @@ async fn manifest_runner_hedged_retry_escapes_stalled_head_segment() {
     let (_h, token) = cancel_pair();
 
     let started = std::time::Instant::now();
-    download_manifest_with_config(
+    download_manifest(
         &transport,
         &cfg,
         mock_ffmpeg.to_str().expect("utf8"),
@@ -2454,8 +2462,9 @@ cat \"${inputs[0]}\" \"${inputs[1]}\" > \"$out\"\n";
 
     let transport = TransportPool::new(TransportConfig::default()).expect("transport");
     let (_h, token) = cancel_pair();
-    download_manifest_with_transport(
+    download_manifest(
         &transport,
+        &smf_core::downloaders::ManifestRunnerConfig::default(),
         mock_ffmpeg.to_str().expect("utf8"),
         ManifestDownloadRequest {
             url: format!("{base_url}/manifest.mpd"),
@@ -2473,4 +2482,114 @@ cat \"${inputs[0]}\" \"${inputs[1]}\" > \"$out\"\n";
         std::fs::read(&output).expect("read"),
         b"VINITVSEG1VSEG2AINITASEG1"
     );
+}
+
+#[tokio::test]
+async fn single_shot_two_part_succeeds_with_zero_retries() {
+    let payload = Arc::new(deterministic_payload(400 * 1024));
+    let srv_payload = Arc::clone(&payload);
+    let router = Router::new().route(
+        "/small",
+        axum::routing::get(move |headers: HeaderMap| {
+            let p = Arc::clone(&srv_payload);
+            async move {
+                if let Some((start, end)) = parse_range_header(&headers, p.len()) {
+                    let slice = p[start..=end].to_vec();
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{}", p.len()))
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .body(Body::from(slice))
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, p.len().to_string())
+                    .body(Body::from((*p).clone()))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let base_url = spawn_server(router).await;
+    let dir = TempDirGuard::new("dl-two-part-zero-retry");
+    let dest = dir.path().join("small.bin");
+    let cfg = DownloadConfig {
+        min_segment_size: 256 * 1024,
+        max_retries: 0,
+        ..fast_config()
+    };
+    let downloader = SegmentedDownloader::new(cfg).expect("downloader");
+    let (_h, token) = cancel_pair();
+
+    let res = downloader
+        .download(
+            DownloadRequest {
+                url: format!("{base_url}/small"),
+                dest_path: dest.clone(),
+                headers: HashMap::new(),
+                compute_crc32: true,
+                resume: false,
+            },
+            token,
+            None,
+        )
+        .await
+        .expect("two-part small file must not consume retry budget");
+
+    assert_eq!(res.bytes_written, payload.len() as u64);
+    assert_eq!(std::fs::read(&dest).expect("read"), *payload);
+}
+
+#[tokio::test]
+async fn buggy_206_without_content_range_falls_back_to_full_get() {
+    let payload = Arc::new(deterministic_payload(300 * 1024));
+    let srv_payload = Arc::clone(&payload);
+    let router = Router::new().route(
+        "/buggy206",
+        axum::routing::get(move |headers: HeaderMap| {
+            let p = Arc::clone(&srv_payload);
+            async move {
+                if headers.contains_key(header::RANGE) {
+                    // Simulate broken origin returning 206 with block length but NO Content-Range.
+                    let slice = p[..64 * 1024].to_vec();
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .body(Body::from(slice))
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, p.len().to_string())
+                    .body(Body::from((*p).clone()))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let base_url = spawn_server(router).await;
+    let dir = TempDirGuard::new("dl-buggy-206");
+    let dest = dir.path().join("full.bin");
+    let downloader = SegmentedDownloader::new(fast_config()).expect("downloader");
+    let (_h, token) = cancel_pair();
+
+    let res = downloader
+        .download(
+            DownloadRequest {
+                url: format!("{base_url}/buggy206"),
+                dest_path: dest.clone(),
+                headers: HashMap::new(),
+                compute_crc32: true,
+                resume: false,
+            },
+            token,
+            None,
+        )
+        .await
+        .expect("must fall back to full GET and avoid truncation");
+
+    assert_eq!(res.bytes_written, payload.len() as u64);
+    assert_eq!(std::fs::read(&dest).expect("read"), *payload);
 }

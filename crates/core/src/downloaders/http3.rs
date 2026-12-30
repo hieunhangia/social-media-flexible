@@ -28,6 +28,9 @@ pub const H3_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_ALT_SVC_MAX_AGE: Duration = Duration::from_secs(3600);
 const MAX_ALT_SVC_MAX_AGE: Duration = Duration::from_secs(86_400);
 const MAX_PREALLOC_BODY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_H3_CONNECT_ADDRS: usize = 2;
+const H3_PER_ADDR_TIMEOUT: Duration = Duration::from_millis(1500);
+const MAX_H3_POOL_SLOTS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AltSvcDirective {
@@ -418,8 +421,16 @@ impl Http3Pool {
             Err(err) => return Ok(Err(format!("DNS resolution failed for '{host}': {err}"))),
         };
 
+        // Bound total connect budget across candidate IPs so a UDP-firewalled host fails over fast.
+        let connect_deadline = Instant::now() + H3_CONNECT_TIMEOUT;
         let mut last_err = String::from("no matching UDP endpoint for resolved address");
-        for addr in addrs {
+        for addr in addrs.into_iter().take(MAX_H3_CONNECT_ADDRS) {
+            let remaining = connect_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                last_err = format!("QUIC connect budget exhausted ({H3_CONNECT_TIMEOUT:?})");
+                break;
+            }
+            let per_addr_timeout = remaining.min(H3_PER_ADDR_TIMEOUT);
             let Some(endpoint) = self.endpoint_for(addr) else {
                 continue;
             };
@@ -432,7 +443,7 @@ impl Http3Pool {
             };
             let quic_conn = match tokio::select! {
                 _ = cancel.cancelled() => return Err(AppError::Canceled("manifest download canceled".into())),
-                res = tokio::time::timeout(H3_CONNECT_TIMEOUT, connecting) => res,
+                res = tokio::time::timeout(per_addr_timeout, connecting) => res,
             } {
                 Ok(Ok(c)) => c,
                 Ok(Err(err)) => {
@@ -445,9 +456,12 @@ impl Http3Pool {
                 }
             };
 
+            let init_remaining = connect_deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(500));
             let (mut driver, send_req) = match tokio::select! {
                 _ = cancel.cancelled() => return Err(AppError::Canceled("manifest download canceled".into())),
-                res = tokio::time::timeout(H3_CONNECT_TIMEOUT, h3::client::new(h3_quinn::Connection::new(quic_conn))) => res,
+                res = tokio::time::timeout(init_remaining, h3::client::new(h3_quinn::Connection::new(quic_conn))) => res,
             } {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
@@ -495,6 +509,22 @@ impl Http3Pool {
 
     fn get_or_insert_slot(&self, key: &PoolKey) -> PoolSlot {
         let mut guard = self.inner.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_H3_POOL_SLOTS && !guard.contains_key(key) {
+            guard.retain(|_, slot| {
+                Arc::strong_count(slot) > 1
+                    || slot
+                        .try_lock()
+                        .is_ok_and(|g| g.as_ref().is_some_and(PooledH3Conn::is_alive))
+            });
+            if guard.len() >= MAX_H3_POOL_SLOTS
+                && let Some(evict_key) = guard
+                    .iter()
+                    .find(|(_, slot)| Arc::strong_count(slot) == 1)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&evict_key);
+            }
+        }
         Arc::clone(
             guard
                 .entry(key.clone())

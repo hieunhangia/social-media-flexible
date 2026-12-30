@@ -787,6 +787,7 @@ async fn extract_with_ytdlp_retries_impersonate_and_tiktok_cookieless() {
         "deno",
         "https://www.tiktok.com/@creator/video/123",
         Some(&cookies),
+        None,
         token,
     )
     .await
@@ -814,6 +815,7 @@ async fn extract_with_ytdlp_precanceled_and_missing_binary() {
         "deno",
         "https://www.facebook.com/reel/1",
         None,
+        None,
         token,
     )
     .await
@@ -836,6 +838,7 @@ async fn extract_with_ytdlp_precanceled_and_missing_binary() {
         "deno",
         "https://www.facebook.com/reel/1",
         Some(&cookies),
+        None,
         token2,
     )
     .await
@@ -847,7 +850,6 @@ async fn extract_with_ytdlp_precanceled_and_missing_binary() {
 #[tokio::test]
 async fn extract_with_ytdlp_caches_impersonate_hint_across_calls() {
     use smf_core::downloaders::{TransportConfig, TransportPool};
-    use smf_core::extractors::extract_with_ytdlp_with_hints;
     use std::os::unix::fs::PermissionsExt;
 
     let dir = std::env::temp_dir().join(format!("smf-ytdlp-hint-{}", uuid::Uuid::new_v4()));
@@ -875,7 +877,7 @@ async fn extract_with_ytdlp_caches_impersonate_hint_across_calls() {
 
     // Call 1: fails Attempt 1 without impersonate, succeeds Attempt 2, caches hint.
     let (_h1, t1) = cancel_pair();
-    extract_with_ytdlp_with_hints(
+    extract_with_ytdlp(
         script_path.to_str().expect("utf8"),
         "deno",
         "https://www.tiktok.com/@a/video/1",
@@ -889,7 +891,7 @@ async fn extract_with_ytdlp_caches_impersonate_hint_across_calls() {
 
     // Call 2: jumps straight to --impersonate chrome on Attempt 1 (only 1 call added).
     let (_h2, t2) = cancel_pair();
-    extract_with_ytdlp_with_hints(
+    extract_with_ytdlp(
         script_path.to_str().expect("utf8"),
         "deno",
         "https://www.tiktok.com/@a/video/2",

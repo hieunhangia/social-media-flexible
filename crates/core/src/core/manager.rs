@@ -36,7 +36,7 @@ use crate::downloaders::ManifestRunnerConfig;
 use crate::downloaders::ProgressCallback;
 use crate::downloaders::RemuxRequest;
 use crate::downloaders::SegmentedDownloader;
-use crate::downloaders::download_manifest_with_config;
+use crate::downloaders::download_manifest;
 use crate::downloaders::remux_lossless;
 use crate::extractors::CookieItem;
 use crate::extractors::ExtractedMedia;
@@ -46,7 +46,7 @@ use crate::extractors::TrackDelivery;
 use crate::extractors::build_cookie_header_for_url;
 use crate::extractors::extract_direct;
 use crate::extractors::extract_with_gallery_dl;
-use crate::extractors::extract_with_ytdlp_with_hints;
+use crate::extractors::extract_with_ytdlp;
 use crate::storage::FileStorage;
 use crate::storage::SqliteStore;
 
@@ -536,13 +536,50 @@ impl Drop for ActiveCancelGuard {
     }
 }
 
-fn job_work_lock(inner: &JobManagerInner, job_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
-    let mut guard = inner.job_work_locks.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(
-        guard
-            .entry(job_id)
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-    )
+struct OwnedJobWorkGuard {
+    permit: Option<tokio::sync::OwnedMutexGuard<()>>,
+    job_id: Uuid,
+    locks: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+impl Drop for OwnedJobWorkGuard {
+    fn drop(&mut self) {
+        // Release the OwnedMutexGuard's Arc before checking strong_count == 1.
+        drop(self.permit.take());
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.job_id)
+            .is_some_and(|arc| Arc::strong_count(arc) == 1)
+        {
+            map.remove(&self.job_id);
+        }
+    }
+}
+
+async fn acquire_job_work_guard(
+    inner: &JobManagerInner,
+    job_id: Uuid,
+    cancel: &CancelToken,
+) -> Option<OwnedJobWorkGuard> {
+    let lock = {
+        let mut map = inner
+            .job_work_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(job_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    let permit = tokio::select! {
+        _ = cancel.cancelled() => return None,
+        g = lock.lock_owned() => g,
+    };
+    Some(OwnedJobWorkGuard {
+        permit: Some(permit),
+        job_id,
+        locks: Arc::clone(&inner.job_work_locks),
+    })
 }
 
 async fn run_job(
@@ -605,7 +642,7 @@ async fn run_job(
             Ok(res)
         }
         None => {
-            let res = match extract_with_ytdlp_with_hints(
+            let res = match extract_with_ytdlp(
                 &inner.config.ytdlp_path,
                 &inner.config.deno_path,
                 &job.source_url,
@@ -691,22 +728,16 @@ async fn run_job(
             .temp_dir
             .join(format!("run_{short_id}_{short_run}"))
     };
-    let dir_lock = if resumable {
-        Some(job_work_lock(&inner, job.id))
+    let _dir_guard = if resumable {
+        match acquire_job_work_guard(&inner, job.id, &cancel).await {
+            Some(g) => Some(g),
+            None => {
+                mark_canceled(&inner, job.id, run_id).await;
+                return;
+            }
+        }
     } else {
         None
-    };
-    let _dir_guard = match dir_lock {
-        Some(ref lock) => Some(
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    mark_canceled(&inner, job.id, run_id).await;
-                    return;
-                }
-                g = lock.lock() => g,
-            },
-        ),
-        None => None,
     };
 
     if let Err(err) = tokio::fs::create_dir_all(&work_dir).await {
@@ -740,7 +771,7 @@ async fn run_job(
         job.clone(),
         run_id,
         Arc::clone(&progress_slots),
-        Some(Arc::clone(&remux_notify)),
+        (total_items == 1).then(|| Arc::clone(&remux_notify)),
     );
 
     let mut finished_files: Vec<(usize, StoredFile)> = Vec::with_capacity(items.len());
@@ -1195,7 +1226,7 @@ async fn download_single_item(
             ..Default::default()
         };
         let notify = Arc::clone(&remux_notify);
-        download_manifest_with_config(
+        download_manifest(
             inner.downloader.transport(),
             &runner_cfg,
             &inner.config.ffmpeg_path,
@@ -1266,14 +1297,12 @@ fn spawn_job_progress_emitter(
         let mut ticker = tokio::time::interval(BROADCAST_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_persist = Instant::now();
-        let mut remux_announced = false;
 
         loop {
             match &remux_notify {
-                Some(notify) if !remux_announced => {
+                Some(notify) => {
                     tokio::select! {
                         _ = notify.notified() => {
-                            remux_announced = true;
                             let _ = update_and_broadcast(
                                 &inner,
                                 base_job.id,
@@ -1286,12 +1315,13 @@ fn spawn_job_progress_emitter(
                                 },
                             )
                             .await;
-                            continue;
+                            // Stop emitting Downloading snapshots once remuxing begins.
+                            break;
                         }
                         _ = ticker.tick() => {}
                     }
                 }
-                _ => {
+                None => {
                     ticker.tick().await;
                 }
             }

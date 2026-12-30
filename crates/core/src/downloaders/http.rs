@@ -479,10 +479,13 @@ impl SegmentedDownloader {
                     .and_then(parse_content_range);
                 let (range_start, range_end, total_bytes) = match parsed_cr {
                     Some((rs, re, tot)) => (rs, Some(re), tot),
-                    None => {
-                        let cl = parse_content_length(resp.headers());
-                        (start, cl.map(|l| start + l.saturating_sub(1)), cl)
+                    None if send_range && start == 0 => {
+                        // Buggy origin returned 206 without Content-Range; re-fetch as plain GET
+                        // so we never mistake a single block's Content-Length for total file size.
+                        send_range = false;
+                        continue;
                     }
+                    None => (start, None, None),
                 };
                 return Ok(InitialProbeOutcome {
                     resp,
@@ -538,6 +541,7 @@ impl SegmentedDownloader {
         let writer = CoalescedDiskWriter::create(part_path, total_bytes, compute_crc32).await?;
         let handle = writer.handle();
         let mut downloaded = 0u64;
+        let mut max_written = 0u64;
         let mut current_resp = Some(probe.resp);
         let mut expected_seg_end = if probe.status == StatusCode::PARTIAL_CONTENT {
             probe.range_end
@@ -549,8 +553,9 @@ impl SegmentedDownloader {
         let interval = self.config.progress_interval.max(Duration::from_millis(10));
         let mut last_err = String::new();
         let mut pending_retry_after: Option<Duration> = None;
+        let mut retries = 0usize;
 
-        for attempt in 0..=self.config.max_retries {
+        loop {
             if cancel.is_canceled() {
                 drop(handle);
                 writer.abort().await;
@@ -560,7 +565,11 @@ impl SegmentedDownloader {
             let resp = match current_resp.take() {
                 Some(r) => r,
                 None => {
-                    sleep_retry_backoff(attempt, pending_retry_after.take(), &cancel).await?;
+                    if retries >= self.config.max_retries {
+                        break;
+                    }
+                    retries += 1;
+                    sleep_retry_backoff(retries, pending_retry_after.take(), &cancel).await?;
                     let mut req_headers = headers.clone();
                     if downloaded > 0 && can_range_resume {
                         let rv = match total_bytes {
@@ -675,6 +684,7 @@ impl SegmentedDownloader {
                             return Err(err);
                         }
                         buf_offset = buf_offset.saturating_add(flush_len);
+                        max_written = max_written.max(buf_offset);
                         buf = handle.pool().acquire(WRITE_COALESCE_SIZE).await;
                     }
                 }
@@ -694,11 +704,13 @@ impl SegmentedDownloader {
             }
 
             if !buf.is_empty() {
+                let flush_end = buf_offset.saturating_add(buf.len() as u64);
                 if let Err(err) = handle.write_at(buf_offset, buf).await {
                     drop(handle);
                     writer.abort().await;
                     return Err(err);
                 }
+                max_written = max_written.max(flush_end);
             } else {
                 handle.pool().release(buf);
             }
@@ -713,6 +725,7 @@ impl SegmentedDownloader {
                 if downloaded == expected_total {
                     drop(handle);
                     let crc32 = writer.finish(downloaded).await?;
+                    truncate_if_shrunk(part_path, max_written, downloaded).await?;
                     return Ok((downloaded, 1, crc32));
                 }
                 if downloaded < expected_total {
@@ -720,7 +733,7 @@ impl SegmentedDownloader {
                         && seg_end.saturating_add(1) < expected_total
                         && downloaded == seg_end.saturating_add(1)
                     {
-                        // Cleanly finished initial block; immediately fetch remaining without backoff.
+                        // Cleanly finished initial block; fetch remaining without consuming retry budget.
                         let mut req_headers = headers.clone();
                         let rv = format!("bytes={downloaded}-{}", expected_total - 1);
                         if let Ok(val) = HeaderValue::from_str(&rv) {
@@ -756,6 +769,7 @@ impl SegmentedDownloader {
             // Unknown Content-Length completed cleanly at EOF.
             drop(handle);
             let crc32 = writer.finish(downloaded).await?;
+            truncate_if_shrunk(part_path, max_written, downloaded).await?;
             return Ok((downloaded, 1, crc32));
         }
 
@@ -763,7 +777,7 @@ impl SegmentedDownloader {
         writer.abort().await;
         Err(AppError::Download(format!(
             "download failed after {} attempts: {last_err}",
-            self.config.max_retries + 1
+            retries + 1
         )))
     }
 
@@ -895,10 +909,9 @@ impl SegmentedDownloader {
         // Pre-spawn initial workers up to init_conns.
         let mut spawn_needed = init_conns.saturating_sub(active_workers);
         for _ in 0..spawn_needed {
-            let permit = match self.acquire_extra_permit() {
+            let permit = match self.acquire_extra_permit(active_workers) {
                 Some(p) => p,
-                None if self.global_permits.is_some() => break,
-                None => None,
+                None => break,
             };
             let Some(slot_spec) = claim_next_task(
                 &scheduler,
@@ -1038,10 +1051,9 @@ impl SegmentedDownloader {
                 let desired = target_conns.load(Ordering::Relaxed);
                 spawn_needed = desired.saturating_sub(active_workers);
                 for _ in 0..spawn_needed {
-                    let permit = match self.acquire_extra_permit() {
+                    let permit = match self.acquire_extra_permit(active_workers) {
                         Some(p) => p,
-                        None if self.global_permits.is_some() => break,
-                        None => None,
+                        None => break,
                     };
                     let Some(slot_spec) = claim_next_task(
                         &scheduler,
@@ -1134,7 +1146,11 @@ impl SegmentedDownloader {
         Ok((total_bytes, used, final_crc))
     }
 
-    fn acquire_extra_permit(&self) -> Option<Option<OwnedSemaphorePermit>> {
+    fn acquire_extra_permit(&self, active_workers: usize) -> Option<Option<OwnedSemaphorePermit>> {
+        if active_workers == 0 {
+            // Never starve a download's first active worker under global connection pressure.
+            return Some(None);
+        }
         let Some(ref sem) = self.global_permits else {
             return Some(None);
         };
@@ -1460,7 +1476,14 @@ async fn run_worker_loop(
             if let Some(end) = completed_end
                 && end >= slot.start
             {
+                let before = st.completed.completed_bytes();
                 st.completed.add_completed_range(slot.start, end);
+                if slot.is_hedge {
+                    let newly_completed = st.completed.completed_bytes().saturating_sub(before);
+                    if newly_completed > 0 {
+                        ctx.downloaded.fetch_add(newly_completed, Ordering::Relaxed);
+                    }
+                }
             }
             if slot.is_hedge {
                 // Cancel any sibling slot overlapping the completed hedged range.
@@ -1484,8 +1507,13 @@ async fn run_worker_loop(
                 st.completed.add_completed_range(slot.start, cur - 1);
             }
             if !slot.is_hedge && cur <= end {
-                st.has_overlap_or_hedge = true;
-                st.pending.push_front((cur, end));
+                let remaining = st.completed.subtract_completed(cur, end);
+                if !remaining.is_empty() {
+                    st.has_overlap_or_hedge = true;
+                    for range in remaining.into_iter().rev() {
+                        st.pending.push_front(range);
+                    }
+                }
             }
             WorkerOutcome::Done
         }
@@ -1500,7 +1528,10 @@ async fn run_worker_loop(
                 st.completed.add_completed_range(slot.start, cur - 1);
             }
             if !slot.is_hedge && cur <= end {
-                st.pending.push_front((cur, end));
+                let remaining = st.completed.subtract_completed(cur, end);
+                for range in remaining.into_iter().rev() {
+                    st.pending.push_front(range);
+                }
             }
             WorkerOutcome::RetryableThrottle { retry_after }
         }
@@ -1793,6 +1824,20 @@ async fn remove_file_if_exists(path: &Path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => {}
     }
+}
+
+async fn truncate_if_shrunk(part_path: &Path, max_written: u64, final_len: u64) -> Result<(), AppError> {
+    if max_written <= final_len {
+        return Ok(());
+    }
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(part_path)
+        .await
+        .map_err(|err| AppError::Download(format!("failed to open part file for truncate: {err}")))?;
+    file.set_len(final_len)
+        .await
+        .map_err(|err| AppError::Download(format!("failed to truncate part file: {err}")))
 }
 
 async fn finalize_part_file(part_path: &Path, dest_path: &Path) -> Result<(), AppError> {

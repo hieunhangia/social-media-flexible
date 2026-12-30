@@ -72,18 +72,36 @@ impl DownloadCheckpoint {
         if self.total_bytes == 0 {
             return Vec::new();
         }
-        let mut missing = Vec::new();
-        let mut cursor = 0u64;
-        for &(s, e) in &self.completed_ranges {
-            if s > cursor {
-                missing.push((cursor, s - 1));
+        self.subtract_completed(0, self.total_bytes - 1)
+    }
+
+    /// Returns the sorted inclusive sub-ranges of `[start, end]` that are NOT yet completed.
+    pub fn subtract_completed(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        if start > end {
+            return Vec::new();
+        }
+        let mut remaining = Vec::new();
+        let mut cursor = start;
+        for &(cs, ce) in &self.completed_ranges {
+            if ce < cursor {
+                continue;
             }
-            cursor = cursor.max(e.saturating_add(1));
+            if cs > end {
+                break;
+            }
+            if cs > cursor {
+                remaining.push((cursor, cs - 1));
+            }
+            let next = ce.saturating_add(1);
+            if next > end {
+                return remaining;
+            }
+            cursor = next;
         }
-        if cursor < self.total_bytes {
-            missing.push((cursor, self.total_bytes - 1));
+        if cursor <= end {
+            remaining.push((cursor, end));
         }
-        missing
+        remaining
     }
 
     pub fn matches_remote(
@@ -192,4 +210,32 @@ pub fn hash_url_128(url: &str) -> String {
         h2 ^= u64::from(b);
     }
     format!("{h1:016x}{h2:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtract_completed_handles_all_overlap_shapes() {
+        let mut cp = DownloadCheckpoint::new("https://example.com/a.mp4", 100, None, None);
+        cp.add_completed_range(10, 29);
+        cp.add_completed_range(50, 59);
+        cp.add_completed_range(80, 99);
+
+        // Full overlap
+        assert!(cp.subtract_completed(10, 29).is_empty());
+        assert!(cp.subtract_completed(15, 25).is_empty());
+        // Partial left & right overlap
+        assert_eq!(cp.subtract_completed(0, 15), vec![(0, 9)]);
+        assert_eq!(cp.subtract_completed(20, 40), vec![(30, 40)]);
+        // Multiple middle gaps
+        assert_eq!(
+            cp.subtract_completed(0, 99),
+            vec![(0, 9), (30, 49), (60, 79)]
+        );
+        // Disjoint
+        assert_eq!(cp.subtract_completed(35, 45), vec![(35, 45)]);
+        assert!(cp.subtract_completed(50, 40).is_empty());
+    }
 }

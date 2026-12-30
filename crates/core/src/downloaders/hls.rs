@@ -137,27 +137,7 @@ pub fn build_manifest_ffmpeg_args(
     args
 }
 
-pub async fn download_manifest_with_transport(
-    transport: &TransportPool,
-    ffmpeg_path: &str,
-    req: ManifestDownloadRequest,
-    cancel: CancelToken,
-    on_progress: Option<ProgressCallback>,
-    on_remux_start: Option<PhaseCallback>,
-) -> Result<PathBuf, AppError> {
-    download_manifest_with_config(
-        transport,
-        &ManifestRunnerConfig::default(),
-        ffmpeg_path,
-        req,
-        cancel,
-        on_progress,
-        on_remux_start,
-    )
-    .await
-}
-
-pub async fn download_manifest_with_config(
+pub async fn download_manifest(
     transport: &TransportPool,
     runner_cfg: &ManifestRunnerConfig,
     ffmpeg_path: &str,

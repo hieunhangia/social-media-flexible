@@ -18,17 +18,21 @@ pub(crate) fn safe_url_host(url: &str) -> &str {
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(url);
-    without_scheme
+    let authority = without_scheme
         .split(['/', '?', '#'])
         .next()
-        .unwrap_or("unknown")
+        .unwrap_or("unknown");
+    // Strip optional userinfo (`user:pass@`) so credentials never reach logs or telemetry keys.
+    authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority)
 }
 
 pub use dns::{CachedMultiIpResolver, DEFAULT_DNS_CACHE_TTL};
 pub use hls::{
     ManifestDownloadRequest, ManifestFormat, build_manifest_ffmpeg_args, build_pipe_ffmpeg_args,
-    download_manifest_with_config, download_manifest_with_transport, parse_media_playlist,
-    strip_disguised_ts_prefix,
+    download_manifest, parse_media_playlist, strip_disguised_ts_prefix,
 };
 pub use http::{
     DownloadConfig, DownloadProgress, DownloadRequest, DownloadResult, ProgressCallback,
@@ -41,3 +45,17 @@ pub use manifest_runner::{
 pub use remux::{RemuxRequest, remux_lossless};
 pub use speed::SpeedEstimator;
 pub use transport::{TransportConfig, TransportPool, parse_retry_after};
+
+#[cfg(test)]
+mod tests {
+    use super::safe_url_host;
+
+    #[test]
+    fn safe_url_host_strips_userinfo_and_path() {
+        assert_eq!(
+            safe_url_host("https://user:secret@cdn.example.com:8443/path?tok=1"),
+            "cdn.example.com:8443"
+        );
+        assert_eq!(safe_url_host("https://cdn.example.com/a"), "cdn.example.com");
+    }
+}

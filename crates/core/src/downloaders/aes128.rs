@@ -28,17 +28,6 @@ pub fn decrypt_aes128_cbc_in_place(
     Ok(())
 }
 
-/// Decrypts HLS AES-128-CBC ciphertext into a new buffer with strict PKCS#7 unpadding.
-pub fn decrypt_aes128_cbc(
-    key: &[u8; 16],
-    iv: &[u8; 16],
-    ciphertext: &[u8],
-) -> Result<Vec<u8>, AppError> {
-    let mut buf = ciphertext.to_vec();
-    decrypt_aes128_cbc_in_place(key, iv, &mut buf)?;
-    Ok(buf)
-}
-
 /// Encrypts plaintext with AES-128-CBC and PKCS#7 padding.
 pub fn encrypt_aes128_cbc(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
     let out_len = plaintext.len() + (16 - (plaintext.len() % 16));
@@ -136,7 +125,6 @@ mod tests {
             b"Hello HLS AES-128!".as_slice(),
         ] {
             let mut ct = encrypt_aes128_cbc(&key, &iv, msg);
-            assert_eq!(decrypt_aes128_cbc(&key, &iv, &ct).expect("decrypt"), msg);
             decrypt_aes128_cbc_in_place(&key, &iv, &mut ct).expect("in-place");
             assert_eq!(ct, msg);
         }
@@ -145,9 +133,11 @@ mod tests {
         let mut ct = encrypt_aes128_cbc(&key, &iv, b"Hello HLS AES-128!");
         let last = ct.len() - 1;
         ct[last] ^= 0xff;
-        assert!(decrypt_aes128_cbc(&key, &iv, &ct).is_err());
-        assert!(decrypt_aes128_cbc(&key, &iv, &[0u8; 15]).is_err());
-        assert!(decrypt_aes128_cbc(&key, &iv, &[]).is_err());
+        assert!(decrypt_aes128_cbc_in_place(&key, &iv, &mut ct).is_err());
+        let mut unaligned = vec![0u8; 15];
+        assert!(decrypt_aes128_cbc_in_place(&key, &iv, &mut unaligned).is_err());
+        let mut empty = Vec::new();
+        assert!(decrypt_aes128_cbc_in_place(&key, &iv, &mut empty).is_err());
     }
 
     #[test]

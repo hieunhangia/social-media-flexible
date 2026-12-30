@@ -29,6 +29,10 @@ impl Stream for ChannelStream {
     }
 }
 
+async fn send_err(tx: &mpsc::Sender<Result<Bytes, std::io::Error>>, msg: impl Into<String>) {
+    let _ = tx.send(Err(std::io::Error::other(msg.into()))).await;
+}
+
 /// Streams an uncompressed ZIP archive directly from storage `Bytes` chunks without
 /// `tokio::io::duplex` or intermediate 256 KiB copy buffers.
 pub fn stream_zip_archive_from_storage(
@@ -43,10 +47,12 @@ pub fn stream_zip_archive_from_storage(
 
         for entry in entries {
             let Ok(local_offset) = u32::try_from(offset) else {
+                send_err(&tx, "ZIP archive exceeds 4 GiB offset limit").await;
                 return;
             };
             let name_bytes = entry.archive_name.as_bytes();
             let Ok(name_len) = u16::try_from(name_bytes.len()) else {
+                send_err(&tx, "ZIP entry name exceeds 65535 bytes").await;
                 return;
             };
 
@@ -57,6 +63,7 @@ pub fn stream_zip_archive_from_storage(
                         "Failed to open stored file '{}' while streaming ZIP: {err}",
                         entry.storage_key
                     );
+                    send_err(&tx, format!("failed to open '{}': {err}", entry.storage_key)).await;
                     return;
                 }
             };
@@ -83,9 +90,20 @@ pub fn stream_zip_archive_from_storage(
 
             let mut remaining = u64::from(entry.size);
             while remaining > 0 {
-                let next_chunk = std::future::poll_fn(|cx| opened.stream.as_mut().poll_next(cx)).await;
-                let Some(Ok(chunk)) = next_chunk else {
-                    return;
+                let next_chunk =
+                    std::future::poll_fn(|cx| opened.stream.as_mut().poll_next(cx)).await;
+                let chunk = match next_chunk {
+                    Some(Ok(c)) => c,
+                    Some(Err(err)) => {
+                        send_err(&tx, format!("error reading '{}': {err}", entry.storage_key))
+                            .await;
+                        return;
+                    }
+                    None => {
+                        send_err(&tx, format!("unexpected EOF reading '{}'", entry.storage_key))
+                            .await;
+                        return;
+                    }
                 };
                 if chunk.is_empty() {
                     continue;
@@ -107,6 +125,7 @@ pub fn stream_zip_archive_from_storage(
         }
 
         let Ok(central_dir_offset) = u32::try_from(offset) else {
+            send_err(&tx, "ZIP central directory offset exceeds 4 GiB").await;
             return;
         };
         let mut central_dir_size: u64 = 0;
@@ -114,6 +133,7 @@ pub fn stream_zip_archive_from_storage(
         for (entry, local_offset) in &central_records {
             let name_bytes = entry.archive_name.as_bytes();
             let Ok(name_len) = u16::try_from(name_bytes.len()) else {
+                send_err(&tx, "ZIP central directory entry name exceeds 65535 bytes").await;
                 return;
             };
 
@@ -145,9 +165,11 @@ pub fn stream_zip_archive_from_storage(
         }
 
         let Ok(entry_count) = u16::try_from(central_records.len()) else {
+            send_err(&tx, "ZIP entry count exceeds 65535").await;
             return;
         };
         let Ok(cd_size_u32) = u32::try_from(central_dir_size) else {
+            send_err(&tx, "ZIP central directory size exceeds 4 GiB").await;
             return;
         };
 
@@ -165,4 +187,38 @@ pub fn stream_zip_archive_from_storage(
     });
 
     Body::from_stream(ChannelStream { rx })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use smf_core::storage::LocalFileStorage;
+
+    #[tokio::test]
+    async fn zip_stream_emits_error_on_missing_storage_file() {
+        let dir = std::env::temp_dir().join(format!("smf-zip-err-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let storage: Arc<dyn FileStorage> = Arc::new(LocalFileStorage::new(dir.clone()));
+
+        let mut body = stream_zip_archive_from_storage(
+            storage,
+            vec![ZipEntrySpec {
+                storage_key: "missing.bin".to_owned(),
+                archive_name: "missing.bin".to_owned(),
+                size: 16,
+                crc32: 0,
+            }],
+        );
+
+        let mut saw_err = false;
+        while let Some(frame) = body.frame().await {
+            if frame.is_err() {
+                saw_err = true;
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saw_err, "ZIP stream must yield Err on missing file, not clean EOF");
+    }
 }
