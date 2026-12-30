@@ -1,4 +1,6 @@
-FROM rust:1-bookworm AS builder
+FROM denoland/deno:bin AS deno-bin
+
+FROM rust:1-trixie AS builder
 
 WORKDIR /build
 ENV CARGO_BUILD_JOBS=2
@@ -14,7 +16,9 @@ COPY web ./web
 RUN touch src/main.rs src/lib.rs \
     && cargo build --release --locked
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
+
+ARG TARGETARCH
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -22,28 +26,50 @@ RUN apt-get update \
         curl \
         ffmpeg \
         python3 \
+        python3-venv \
         tini \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=deno-bin /deno /usr/local/bin/deno
+RUN chmod 755 /usr/local/bin/deno
 
 RUN groupadd --gid 10001 appuser \
     && useradd --uid 10001 --gid 10001 --home-dir /app --no-create-home --shell /usr/sbin/nologin appuser
 
-RUN mkdir -p /app/bin /data/downloads \
-    && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /app/bin/yt-dlp \
-    && chmod 755 /app/bin/yt-dlp \
-    && /app/bin/yt-dlp --version \
-    && ffmpeg -version
+RUN set -eu; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "${arch}" in \
+        arm64) ytdlp_url="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64" ;; \
+        amd64) ytdlp_url="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" ;; \
+        *) echo "Unsupported TARGETARCH: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /app/bin /data/downloads; \
+    curl -fsSL "${ytdlp_url}" -o /app/bin/yt-dlp; \
+    chmod 755 /app/bin/yt-dlp
+
+RUN python3 -m venv /app/venv \
+    && /app/venv/bin/pip install --no-cache-dir --upgrade gallery-dl \
+    && ln -sf /app/venv/bin/gallery-dl /app/bin/gallery-dl
+
+RUN /app/bin/yt-dlp --version \
+    && /app/bin/gallery-dl --version \
+    && ffmpeg -version \
+    && deno --version
 
 COPY --from=builder /build/target/release/flexible-social-dl /app/flexible-social-dl
 RUN chmod 755 /app/flexible-social-dl \
-    && chown -R appuser:appuser /app/bin /data
+    && chown -R appuser:appuser /app/bin /app/venv /data
 
 ENV HOST=0.0.0.0 \
     PORT=8787 \
     DOWNLOAD_DIR=/data/downloads \
     DB_PATH=/data/flexible_social_dl.db \
     YTDLP_PATH=/app/bin/yt-dlp \
+    GALLERY_DL_PATH=/app/bin/gallery-dl \
     FFMPEG_PATH=ffmpeg \
+    DENO_PATH=deno \
+    FILE_TTL_HOURS=24 \
+    MAX_STORAGE_MB=20480 \
     RUST_LOG=info
 
 WORKDIR /app
