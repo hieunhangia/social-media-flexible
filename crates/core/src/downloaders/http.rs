@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,12 +10,11 @@ use reqwest::header::{
     ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, HeaderName, HeaderValue, RANGE,
     USER_AGENT,
 };
-use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::task::JoinSet;
 
 use crate::core::cancel::CancelToken;
 use crate::core::error::AppError;
+use crate::downloaders::disk::{CoalescedDiskWriter, DiskWriteHandle, WRITE_COALESCE_SIZE};
 use crate::downloaders::speed::SpeedEstimator;
 use crate::downloaders::transport::{
     TransportConfig, TransportPool, parse_retry_after, sleep_retry_backoff,
@@ -60,6 +58,7 @@ pub struct DownloadRequest {
     pub url: String,
     pub dest_path: PathBuf,
     pub headers: HashMap<String, String>,
+    pub compute_crc32: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +66,7 @@ pub struct DownloadResult {
     pub path: PathBuf,
     pub bytes_written: u64,
     pub segments_used: usize,
+    pub crc32: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -137,12 +137,13 @@ impl SegmentedDownloader {
                 &req.url,
                 &part_path,
                 headers,
+                req.compute_crc32,
                 cancel.clone(),
                 on_progress.clone(),
             )
             .await;
 
-        let (bytes_written, segments_used) = match result {
+        let (bytes_written, segments_used, crc32) = match result {
             Ok(vals) => vals,
             Err(err) => {
                 remove_file_if_exists(&part_path).await;
@@ -174,6 +175,7 @@ impl SegmentedDownloader {
             path: req.dest_path,
             bytes_written,
             segments_used,
+            crc32,
         })
     }
 
@@ -182,9 +184,10 @@ impl SegmentedDownloader {
         url: &str,
         part_path: &Path,
         headers: HeaderMap,
+        compute_crc32: bool,
         cancel: CancelToken,
         on_progress: Option<ProgressCallback>,
-    ) -> Result<(u64, usize), AppError> {
+    ) -> Result<(u64, usize, Option<u32>), AppError> {
         let probe = self.probe_remote(url, &headers, &cancel).await?;
 
         if probe.accept_ranges
@@ -194,31 +197,33 @@ impl SegmentedDownloader {
         {
             let segments =
                 ((total / self.config.min_segment_size) as usize).clamp(1, self.config.connections);
-            let bytes = self
+            let (bytes, crc32) = self
                 .download_segmented(
                     url,
                     part_path,
                     &headers,
                     total,
                     segments,
+                    compute_crc32,
                     cancel,
                     on_progress,
                 )
                 .await?;
-            return Ok((bytes, segments));
+            return Ok((bytes, segments, crc32));
         }
 
-        let bytes = self
+        let (bytes, crc32) = self
             .download_single_stream(
                 url,
                 part_path,
                 &headers,
                 probe.total_bytes,
+                compute_crc32,
                 cancel,
                 on_progress,
             )
             .await?;
-        Ok((bytes, 1))
+        Ok((bytes, 1, crc32))
     }
 
     async fn probe_remote(
@@ -302,16 +307,12 @@ impl SegmentedDownloader {
         headers: &HeaderMap,
         total_bytes: u64,
         segments: usize,
+        compute_crc32: bool,
         cancel: CancelToken,
         on_progress: Option<ProgressCallback>,
-    ) -> Result<u64, AppError> {
-        let file = File::create(part_path)
-            .await
-            .map_err(|err| AppError::Download(format!("failed to create part file: {err}")))?;
-        file.set_len(total_bytes).await.map_err(|err| {
-            AppError::Download(format!("failed to pre-allocate part file: {err}"))
-        })?;
-        drop(file);
+    ) -> Result<(u64, Option<u32>), AppError> {
+        let writer = CoalescedDiskWriter::create(part_path, Some(total_bytes), compute_crc32).await?;
+        let writer_handle = writer.handle();
 
         let ranges = partition_ranges(total_bytes, segments);
         let downloaded = Arc::new(AtomicU64::new(0));
@@ -339,7 +340,7 @@ impl SegmentedDownloader {
         for (start, end) in ranges {
             let transport = self.transport.clone();
             let url = url.to_owned();
-            let part_path = part_path.to_path_buf();
+            let handle = writer_handle.clone();
             let headers = headers.clone();
             let cancel = cancel.clone();
             let counter = Arc::clone(&downloaded);
@@ -350,7 +351,7 @@ impl SegmentedDownloader {
                 download_segment(
                     transport,
                     url,
-                    part_path,
+                    handle,
                     headers,
                     start,
                     end,
@@ -380,6 +381,7 @@ impl SegmentedDownloader {
             }
         }
 
+        drop(writer_handle);
         if let Some(err) = first_err {
             join_set.abort_all();
             while join_set.join_next().await.is_some() {}
@@ -387,6 +389,7 @@ impl SegmentedDownloader {
                 task.abort();
                 let _ = task.await;
             }
+            writer.abort().await;
             return Err(err);
         }
 
@@ -397,23 +400,27 @@ impl SegmentedDownloader {
 
         let final_bytes = downloaded.load(Ordering::Relaxed);
         if final_bytes != total_bytes {
+            writer.abort().await;
             return Err(AppError::Download(format!(
                 "segmented download byte mismatch: expected {total_bytes}, got {final_bytes}"
             )));
         }
 
-        Ok(final_bytes)
+        let crc32 = writer.finish(final_bytes).await?;
+        Ok((final_bytes, crc32))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn download_single_stream(
         &self,
         url: &str,
         part_path: &Path,
         headers: &HeaderMap,
         expected_total: Option<u64>,
+        compute_crc32: bool,
         cancel: CancelToken,
         on_progress: Option<ProgressCallback>,
-    ) -> Result<u64, AppError> {
+    ) -> Result<(u64, Option<u32>), AppError> {
         let mut last_err = String::new();
         let mut use_retry_client = false;
         let mut pending_retry_after: Option<Duration> = None;
@@ -441,13 +448,14 @@ impl SegmentedDownloader {
                     part_path,
                     headers,
                     expected_total,
+                    compute_crc32,
                     &cancel,
                     &on_progress,
                     interval,
                 )
                 .await
             {
-                Ok(bytes) => return Ok(bytes),
+                Ok(pair) => return Ok(pair),
                 Err(AttemptError::Fatal(err)) => return Err(err),
                 Err(AttemptError::Retryable {
                     msg,
@@ -483,16 +491,11 @@ impl SegmentedDownloader {
         part_path: &Path,
         headers: &HeaderMap,
         expected_total: Option<u64>,
+        compute_crc32: bool,
         cancel: &CancelToken,
         on_progress: &Option<ProgressCallback>,
         interval: Duration,
-    ) -> Result<u64, AttemptError> {
-        let mut file = File::create(part_path).await.map_err(|err| {
-            AttemptError::Fatal(AppError::Download(format!(
-                "failed to create part file: {err}"
-            )))
-        })?;
-
+    ) -> Result<(u64, Option<u32>), AttemptError> {
         let send_fut = client.get(url).headers(headers.clone()).send();
         let resp = match tokio::select! {
             _ = cancel.cancelled() => return Err(AttemptError::Fatal(AppError::Canceled("download canceled".into()))),
@@ -531,6 +534,13 @@ impl SegmentedDownloader {
         }
 
         let total_bytes = parse_content_length(resp.headers()).or(expected_total);
+        let writer = CoalescedDiskWriter::create(part_path, total_bytes, compute_crc32)
+            .await
+            .map_err(AttemptError::Fatal)?;
+        let handle = writer.handle();
+        let mut buf = handle.pool().acquire(WRITE_COALESCE_SIZE).await;
+        let mut buf_offset = 0u64;
+
         let mut resp = resp;
         let mut downloaded = 0u64;
         let mut estimator = SpeedEstimator::new();
@@ -538,13 +548,21 @@ impl SegmentedDownloader {
 
         loop {
             let chunk_res = tokio::select! {
-                _ = cancel.cancelled() => return Err(AttemptError::Fatal(AppError::Canceled("download canceled".into()))),
+                _ = cancel.cancelled() => {
+                    handle.pool().release(buf);
+                    drop(handle);
+                    writer.abort().await;
+                    return Err(AttemptError::Fatal(AppError::Canceled("download canceled".into())));
+                }
                 res = tokio::time::timeout(self.config.read_timeout, resp.chunk()) => res,
             };
 
             let maybe_chunk = match chunk_res {
                 Ok(Ok(chunk)) => chunk,
                 Ok(Err(err)) => {
+                    handle.pool().release(buf);
+                    drop(handle);
+                    writer.abort().await;
                     return Err(AttemptError::Retryable {
                         msg: format!("stream read error: {err}"),
                         use_retry_client: true,
@@ -552,6 +570,9 @@ impl SegmentedDownloader {
                     });
                 }
                 Err(_) => {
+                    handle.pool().release(buf);
+                    drop(handle);
+                    writer.abort().await;
                     return Err(AttemptError::Retryable {
                         msg: "stream read timed out".into(),
                         use_retry_client: true,
@@ -564,11 +585,23 @@ impl SegmentedDownloader {
                 break;
             };
 
-            file.write_all(&chunk).await.map_err(|err| {
-                AttemptError::Fatal(AppError::Download(format!(
-                    "failed to write part file: {err}"
-                )))
-            })?;
+            let mut slice = &chunk[..];
+            while !slice.is_empty() {
+                let space = WRITE_COALESCE_SIZE.saturating_sub(buf.len());
+                let take = space.min(slice.len());
+                buf.extend_from_slice(&slice[..take]);
+                slice = &slice[take..];
+                if buf.len() >= WRITE_COALESCE_SIZE {
+                    let flush_len = buf.len() as u64;
+                    if let Err(err) = handle.write_at(buf_offset, buf).await {
+                        drop(handle);
+                        writer.abort().await;
+                        return Err(AttemptError::Fatal(err));
+                    }
+                    buf_offset = buf_offset.saturating_add(flush_len);
+                    buf = handle.pool().acquire(WRITE_COALESCE_SIZE).await;
+                }
+            }
             downloaded = downloaded.saturating_add(chunk.len() as u64);
 
             if let Some(cb) = on_progress
@@ -584,12 +617,18 @@ impl SegmentedDownloader {
             }
         }
 
-        file.flush().await.map_err(|err| {
-            AttemptError::Fatal(AppError::Download(format!(
-                "failed to flush part file: {err}"
-            )))
-        })?;
-        drop(file);
+        if !buf.is_empty() {
+            if let Err(err) = handle.write_at(buf_offset, buf).await {
+                drop(handle);
+                writer.abort().await;
+                return Err(AttemptError::Fatal(err));
+            }
+        } else {
+            handle.pool().release(buf);
+        }
+        drop(handle);
+
+        let crc32 = writer.finish(downloaded).await.map_err(AttemptError::Fatal)?;
 
         if let Some(expected) = total_bytes
             && downloaded != expected
@@ -601,7 +640,7 @@ impl SegmentedDownloader {
             });
         }
 
-        Ok(downloaded)
+        Ok((downloaded, crc32))
     }
 }
 
@@ -609,7 +648,7 @@ impl SegmentedDownloader {
 async fn download_segment(
     transport: TransportPool,
     url: String,
-    part_path: PathBuf,
+    writer: DiskWriteHandle,
     headers: HeaderMap,
     start: u64,
     end: u64,
@@ -622,14 +661,6 @@ async fn download_segment(
         .checked_sub(start)
         .and_then(|d| d.checked_add(1))
         .ok_or_else(|| AppError::Download("invalid segment byte range".into()))?;
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .open(&part_path)
-        .await
-        .map_err(|err| {
-            AppError::Download(format!("failed to open part file for segment: {err}"))
-        })?;
 
     let mut written_in_seg = 0u64;
     let mut last_err = String::new();
@@ -716,10 +747,15 @@ async fn download_segment(
 
         let mut resp = resp;
         let mut should_retry = false;
+        let mut buf = writer.pool().acquire(WRITE_COALESCE_SIZE).await;
+        let mut buf_offset = start + written_in_seg;
 
         loop {
             let chunk_res = tokio::select! {
-                _ = cancel.cancelled() => return Err(AppError::Canceled("download canceled".into())),
+                _ = cancel.cancelled() => {
+                    writer.pool().release(buf);
+                    return Err(AppError::Canceled("download canceled".into()));
+                }
                 res = tokio::time::timeout(read_timeout, resp.chunk()) => res,
             };
 
@@ -744,26 +780,37 @@ async fn download_segment(
             let chunk_len = chunk.len() as u64;
             let new_written = written_in_seg.saturating_add(chunk_len);
             if new_written > expected_len {
+                writer.pool().release(buf);
                 return Err(AppError::Download(format!(
                     "segment overflow: expected {expected_len} bytes, received at least {new_written}"
                 )));
             }
 
-            file.seek(SeekFrom::Start(start + written_in_seg))
-                .await
-                .map_err(|err| AppError::Download(format!("failed to seek part file: {err}")))?;
-            file.write_all(&chunk)
-                .await
-                .map_err(|err| AppError::Download(format!("failed to write segment: {err}")))?;
+            let mut slice = &chunk[..];
+            while !slice.is_empty() {
+                let space = WRITE_COALESCE_SIZE.saturating_sub(buf.len());
+                let take = space.min(slice.len());
+                buf.extend_from_slice(&slice[..take]);
+                slice = &slice[take..];
+                if buf.len() >= WRITE_COALESCE_SIZE {
+                    let flush_len = buf.len() as u64;
+                    writer.write_at(buf_offset, buf).await?;
+                    buf_offset = buf_offset.saturating_add(flush_len);
+                    buf = writer.pool().acquire(WRITE_COALESCE_SIZE).await;
+                }
+            }
 
             written_in_seg = new_written;
             counter.fetch_add(chunk_len, Ordering::Relaxed);
         }
 
+        if !buf.is_empty() {
+            writer.write_at(buf_offset, buf).await?;
+        } else {
+            writer.pool().release(buf);
+        }
+
         if written_in_seg == expected_len {
-            file.flush()
-                .await
-                .map_err(|err| AppError::Download(format!("failed to flush segment: {err}")))?;
             return Ok(());
         }
 

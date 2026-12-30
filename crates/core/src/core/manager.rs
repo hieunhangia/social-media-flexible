@@ -893,11 +893,13 @@ async fn download_and_remux_item(
         url: item.primary.url,
         dest_path: video_temp.clone(),
         headers: item.primary.headers,
+        compute_crc32: false,
     };
     let a_req = DownloadRequest {
         url: audio_track.url,
         dest_path: audio_temp.clone(),
         headers: audio_track.headers,
+        compute_crc32: false,
     };
 
     let dl_res = tokio::try_join!(
@@ -1011,6 +1013,7 @@ async fn download_single_item(
             url: item.primary.url,
             dest_path: final_path.to_path_buf(),
             headers: item.primary.headers,
+            compute_crc32: false,
         };
 
         inner

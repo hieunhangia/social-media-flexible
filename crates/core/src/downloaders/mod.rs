@@ -1,3 +1,4 @@
+pub mod disk;
 pub mod hls;
 pub mod http;
 pub mod remux;

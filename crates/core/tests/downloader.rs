@@ -169,6 +169,7 @@ async fn segmented_download_exact_match_and_progress() {
                 url: format!("{base_url}/file"),
                 dest_path: dest.clone(),
                 headers: HashMap::new(),
+                compute_crc32: true,
             },
             token,
             Some(cb),
@@ -178,6 +179,7 @@ async fn segmented_download_exact_match_and_progress() {
 
     assert_eq!(res.segments_used, 4);
     assert_eq!(res.bytes_written, state.payload.len() as u64);
+    assert_eq!(res.crc32, Some(crc32fast::hash(&state.payload)));
     assert_eq!(std::fs::read(&dest).expect("read dest"), *state.payload);
     assert!(!part_path_for(&dest).exists());
 
@@ -229,6 +231,7 @@ async fn single_stream_fallback_when_range_ignored() {
                 url: format!("{base_url}/single"),
                 dest_path: dest.clone(),
                 headers: HashMap::new(),
+                compute_crc32: true,
             },
             token,
             None,
@@ -238,6 +241,7 @@ async fn single_stream_fallback_when_range_ignored() {
 
     assert_eq!(res.segments_used, 1);
     assert_eq!(res.bytes_written, expected.len() as u64);
+    assert_eq!(res.crc32, Some(crc32fast::hash(&expected)));
     assert_eq!(std::fs::read(&dest).expect("read dest"), expected);
     assert!(!part_path_for(&dest).exists());
 }
@@ -336,6 +340,7 @@ async fn flaky_range_server_retries_503_and_resumes_truncated_segment() {
                 url: format!("{base_url}/flaky"),
                 dest_path: dest.clone(),
                 headers: HashMap::new(),
+                compute_crc32: false,
             },
             token,
             None,
@@ -408,6 +413,7 @@ async fn custom_headers_forwarded_and_403_fails_fast_cleaning_part() {
                 url: format!("{base_url}/forbidden"),
                 dest_path: dest.clone(),
                 headers,
+                compute_crc32: false,
             },
             token,
             None,
@@ -483,6 +489,7 @@ async fn cancel_mid_stream_returns_canceled_and_removes_part() {
                 url: format!("{base_url}/slow"),
                 dest_path: dest.clone(),
                 headers: HashMap::new(),
+                compute_crc32: false,
             },
             token,
             None,
@@ -1344,4 +1351,57 @@ fn speed_estimator_smooths_samples_and_computes_eta() {
 
     let eta = est.eta_secs(s2).expect("eta");
     assert!((eta - 1.0).abs() < 0.05);
+}
+
+#[tokio::test]
+async fn coalesced_disk_writer_out_of_order_and_parallel_crc32() {
+    use smf_core::downloaders::disk::{CoalescedDiskWriter, ParallelCrc32};
+
+    let dir = TempDirGuard::new("disk-writer-ooo");
+    let path = dir.path().join("assembled.bin");
+    let total = 256 * 1024usize;
+    let payload = Arc::new(deterministic_payload(total));
+    let expected_crc = crc32fast::hash(&payload);
+
+    let writer = CoalescedDiskWriter::create(&path, Some(total as u64), true)
+        .await
+        .expect("create writer");
+    let handle = writer.handle();
+
+    let mut tasks = tokio::task::JoinSet::new();
+    let chunk_size = total / 8;
+    // Write out-of-order (reverse order) from 8 concurrent tasks.
+    for i in (0..8).rev() {
+        let start = i * chunk_size;
+        let end = if i == 7 { total } else { start + chunk_size };
+        let data = payload[start..end].to_vec();
+        let h = handle.clone();
+        tasks.spawn(async move {
+            let mut buf = h.pool().acquire(data.len()).await;
+            buf.extend_from_slice(&data);
+            h.write_at(start as u64, buf).await.expect("write_at");
+        });
+    }
+    while let Some(res) = tasks.join_next().await {
+        res.expect("join");
+    }
+    drop(handle);
+
+    let crc = writer.finish(total as u64).await.expect("finish");
+    assert_eq!(crc, Some(expected_crc));
+    assert_eq!(std::fs::read(&path).expect("read"), *payload);
+
+    // Overlap safety: ParallelCrc32 must return None when chunks overlap.
+    let tracker = ParallelCrc32::new();
+    tracker.record(0, 10, 123);
+    tracker.record(5, 10, 456);
+    assert_eq!(tracker.finalize(15), None);
+
+    // Abort cleanly closes file handle.
+    let abort_path = dir.path().join("aborted.bin");
+    let w2 = CoalescedDiskWriter::create(&abort_path, Some(4096), false)
+        .await
+        .expect("create w2");
+    w2.abort().await;
+    std::fs::remove_file(&abort_path).expect("remove aborted file");
 }
