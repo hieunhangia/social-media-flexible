@@ -10,6 +10,7 @@ pub struct AppConfig {
     pub db_path: PathBuf,
     pub ytdlp_path: String,
     pub ffmpeg_path: String,
+    pub allowed_origins: Vec<String>,
 }
 
 pub fn resolve_sidecar_path_in(
@@ -73,6 +74,12 @@ impl AppConfig {
         let raw_ffmpeg = env::var("FFMPEG_PATH").unwrap_or_else(|_| "ffmpeg".to_string());
         let ytdlp_path = resolve_sidecar_path(&raw_ytdlp, "yt-dlp");
         let ffmpeg_path = resolve_sidecar_path(&raw_ffmpeg, "ffmpeg");
+        let allowed_origins = env::var("ALLOWED_ORIGINS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
 
         Self {
             host,
@@ -82,6 +89,7 @@ impl AppConfig {
             db_path,
             ytdlp_path,
             ffmpeg_path,
+            allowed_origins,
         }
     }
 }

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::extract::Request;
 use axum::extract::State;
 use axum::http::Method;
@@ -43,7 +45,21 @@ pub async fn require_api_token(
     Ok(next.run(req).await)
 }
 
-pub fn build_cors_layer() -> CorsLayer {
+pub fn build_cors_layer(allowed_origins: Vec<String>) -> CorsLayer {
+    let normalized_origins: Arc<Vec<String>> = Arc::new(
+        allowed_origins
+            .into_iter()
+            .filter_map(|raw| {
+                let trimmed = raw.trim().trim_end_matches('/');
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_ascii_lowercase())
+                }
+            })
+            .collect(),
+    );
+
     CorsLayer::new()
         .allow_methods([
             Method::GET,
@@ -52,13 +68,18 @@ pub fn build_cors_layer() -> CorsLayer {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
-        .allow_origin(AllowOrigin::predicate(|origin, _| {
-            is_allowed_origin(origin.as_bytes())
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
+        .expose_headers([
+            header::CONTENT_DISPOSITION,
+            header::CONTENT_LENGTH,
+            header::ACCEPT_RANGES,
+        ])
+        .allow_origin(AllowOrigin::predicate(move |origin, _| {
+            is_allowed_origin(origin.as_bytes(), &normalized_origins)
         }))
 }
 
-fn is_allowed_origin(origin: &[u8]) -> bool {
+fn is_allowed_origin(origin: &[u8], configured_origins: &[String]) -> bool {
     let Ok(origin) = std::str::from_utf8(origin) else {
         return false;
     };
@@ -67,6 +88,9 @@ fn is_allowed_origin(origin: &[u8]) -> bool {
         || is_loopback_origin(origin, "http://localhost")
         || is_extension_origin(origin, "chrome-extension://")
         || is_extension_origin(origin, "moz-extension://")
+        || configured_origins
+            .iter()
+            .any(|allowed| origin.eq_ignore_ascii_case(allowed))
 }
 
 fn is_loopback_origin(origin: &str, prefix: &str) -> bool {

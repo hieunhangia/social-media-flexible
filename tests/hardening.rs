@@ -52,6 +52,7 @@ fn make_state(download_dir: PathBuf, ytdlp_path: String) -> AppState {
         db_path: PathBuf::from(":memory:"),
         ytdlp_path,
         ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
+        allowed_origins: Vec::new(),
     };
     let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
     AppState::new(config, store).expect("app state")

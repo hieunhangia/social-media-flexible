@@ -20,6 +20,7 @@ fn test_state() -> AppState {
             db_path: PathBuf::from(":memory:"),
             ytdlp_path: "nonexistent-yt-dlp".to_string(),
             ffmpeg_path: "nonexistent-ffmpeg".to_string(),
+            allowed_origins: Vec::new(),
         },
         SqliteStore::open_in_memory().expect("in-memory sqlite"),
     )

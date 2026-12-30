@@ -7,6 +7,7 @@ import {
   buildDirectImagePayload,
   cookieDomainsForUrl,
   detectPlatform,
+  isRemoteHttpsServer,
   normalizeServerUrl,
   statusLabel,
   toBackendCookieItems,
@@ -18,20 +19,25 @@ test("DEFAULT_CONFIG matches local server defaults", () => {
   assert.equal(DEFAULT_CONFIG.includeCookiesForPrivate, true);
 });
 
-test("normalizeServerUrl accepts loopback http URLs and strips path/slash", () => {
+test("normalizeServerUrl accepts loopback http and remote https URLs", () => {
   assert.equal(normalizeServerUrl("http://127.0.0.1:8787/"), "http://127.0.0.1:8787");
   assert.equal(
     normalizeServerUrl("http://localhost:8787/foo?bar=1#baz"),
     "http://localhost:8787",
   );
   assert.equal(normalizeServerUrl("http://127.0.0.1"), "http://127.0.0.1");
+  assert.equal(normalizeServerUrl("https://dl.example.com/foo"), "https://dl.example.com");
+  assert.equal(normalizeServerUrl("https://dl.example.com:8443/"), "https://dl.example.com:8443");
+  assert.equal(isRemoteHttpsServer("https://dl.example.com"), true);
+  assert.equal(isRemoteHttpsServer("http://127.0.0.1:8787"), false);
 });
 
-test("normalizeServerUrl rejects non-http or non-loopback URLs", () => {
-  assert.throws(() => normalizeServerUrl("https://example.com"));
-  assert.throws(() => normalizeServerUrl("https://127.0.0.1:8787"));
+test("normalizeServerUrl rejects non-loopback http, credentials, and invalid schemes", () => {
+  assert.throws(() => normalizeServerUrl("http://dl.example.com"));
   assert.throws(() => normalizeServerUrl("http://192.168.1.1:8787"));
   assert.throws(() => normalizeServerUrl("http://localhost.evil.com"));
+  assert.throws(() => normalizeServerUrl("https://user:pass@dl.example.com"));
+  assert.throws(() => normalizeServerUrl("ftp://dl.example.com"));
   assert.throws(() => normalizeServerUrl("javascript:alert(1)"));
   assert.throws(() => normalizeServerUrl(""));
 });
@@ -172,6 +178,11 @@ test("manifest.json satisfies cross-browser MV3 schema", () => {
   ]) {
     assert.ok(manifest.host_permissions.includes(host), `missing host_permission: ${host}`);
   }
+  assert.ok(
+    Array.isArray(manifest.optional_host_permissions) &&
+      manifest.optional_host_permissions.includes("https://*/*"),
+    "missing optional_host_permissions entry: https://*/*",
+  );
 
   const expectedMatches = [
     "https://*.facebook.com/*",

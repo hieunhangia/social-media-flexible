@@ -53,6 +53,7 @@ impl TestEnv {
             db_path: PathBuf::from(":memory:"),
             ytdlp_path: "definitely-missing-yt-dlp-binary".to_string(),
             ffmpeg_path: "definitely-missing-ffmpeg-binary".to_string(),
+            allowed_origins: Vec::new(),
         };
         let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
         let state = AppState::new(config, store).expect("app state");
@@ -629,4 +630,182 @@ async fn update_ytdlp_missing_binary_returns_502() {
     let (status, json) = send_json(&env.app, Method::POST, "/api/system/update-ytdlp", None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(json["error"]["code"], "external_tool");
+}
+
+#[tokio::test]
+async fn download_job_file_streams_bytes_ranges_and_blocks_traversal() {
+    let env = TestEnv::new();
+    let fb_dir = env.state.config.download_dir.join("facebook");
+    std::fs::create_dir_all(&fb_dir).expect("create fb dir");
+    let media_bytes = b"0123456789ABCDEF".to_vec();
+    let inside_file = fb_dir.join("Video_tiếng_Việt.mp4");
+    std::fs::write(&inside_file, &media_bytes).expect("write inside file");
+
+    let missing_file = fb_dir.join("deleted.mp4");
+    let outside_file = env.dir.join("secret.txt");
+    std::fs::write(&outside_file, b"TOP_SECRET").expect("write outside file");
+
+    let id = Uuid::new_v4();
+    env.state
+        .store
+        .insert_job(NewJobRecord {
+            id,
+            source_url: "https://www.facebook.com/watch/?v=77".to_string(),
+            platform: Platform::Facebook,
+            lane: JobLane::Direct,
+            media_kind: MediaKind::Video,
+            title: Some("Download Test".to_string()),
+        })
+        .await
+        .expect("insert job");
+    env.state
+        .store
+        .update_job(
+            id,
+            JobPatch {
+                status: Some(JobStatus::Completed),
+                output_paths: Some(vec![
+                    inside_file.to_string_lossy().into_owned(),
+                    outside_file.to_string_lossy().into_owned(),
+                    missing_file.to_string_lossy().into_owned(),
+                ]),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("update job");
+
+    // 1. Valid Bearer auth -> 200 OK, exact bytes, attachment + nosniff
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/jobs/{id}/files/0"))
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let disp = res
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .expect("content-disposition");
+    assert!(
+        disp.starts_with("attachment; filename=\""),
+        "unexpected content-disposition: {disp}"
+    );
+    assert!(
+        disp.contains("filename*=UTF-8''Video_ti%E1%BA%BFng_Vi%E1%BB%87t.mp4"),
+        "missing RFC 5987 UTF-8 filename in: {disp}"
+    );
+    assert_eq!(
+        res.headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(&body[..], &media_bytes[..]);
+
+    // 2. Range request -> 206 Partial Content with 4-byte slice
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/jobs/{id}/files/0"))
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::RANGE, "bytes=0-3")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    let body = res.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(&body[..], b"0123");
+
+    // 3. Query param token -> 200 OK
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/jobs/{id}/files/0?token={TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 4. Missing token -> 401 Unauthorized
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/jobs/{id}/files/0"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Out-of-range index -> 404 Not Found
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/jobs/{id}/files/99"))
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // 6. Path outside download_dir -> 404 Not Found
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/jobs/{id}/files/1"))
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // 7. Deleted/missing file inside download_dir -> 404 Not Found
+    let res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/jobs/{id}/files/2"))
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }

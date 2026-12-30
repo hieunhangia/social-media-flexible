@@ -1,5 +1,11 @@
 import { ext, getActiveTab } from "./browser-api.js";
-import { detectPlatform, isHttpUrl, statusLabel } from "./shared.js";
+import {
+  detectPlatform,
+  isHttpUrl,
+  isRemoteHttpsServer,
+  normalizeServerUrl,
+  statusLabel,
+} from "./shared.js";
 
 const ACTIVE_STATUSES = new Set(["queued", "extracting", "downloading", "remuxing"]);
 const POLL_INTERVAL_MS = 2000;
@@ -207,6 +213,36 @@ async function onDownloadTab() {
 }
 
 async function onSaveSettings() {
+  let normalized;
+  try {
+    normalized = normalizeServerUrl(els.inputServerUrl.value);
+  } catch (err) {
+    showFeedback(els.settingsFeedback, err?.message || "Server URL không hợp lệ.", "err");
+    return;
+  }
+
+  if (isRemoteHttpsServer(normalized) && ext.permissions?.request) {
+    let granted = false;
+    try {
+      granted = await ext.permissions.request({ origins: [`${normalized}/*`] });
+    } catch (err) {
+      showFeedback(
+        els.settingsFeedback,
+        err?.message || "Không thể yêu cầu quyền truy cập tới domain HTTPS.",
+        "err",
+      );
+      return;
+    }
+    if (!granted) {
+      showFeedback(
+        els.settingsFeedback,
+        `Chưa được cấp quyền truy cập tới ${normalized}.`,
+        "err",
+      );
+      return;
+    }
+  }
+
   els.btnSaveSettings.disabled = true;
   showFeedback(els.settingsFeedback, "Đang lưu...", "info");
 
@@ -214,7 +250,7 @@ async function onSaveSettings() {
     const saveRes = await sendBg({
       action: "SAVE_CONFIG",
       config: {
-        serverUrl: els.inputServerUrl.value,
+        serverUrl: normalized,
         apiToken: els.inputApiToken.value,
         includeCookiesForPrivate: els.chkCookies.checked,
       },

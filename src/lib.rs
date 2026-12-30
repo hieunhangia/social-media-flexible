@@ -54,6 +54,7 @@ fn serve_asset(path: &str) -> Response {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let allowed_origins = state.config.allowed_origins.clone();
     let protected_api = Router::new()
         .route("/api/system/status", get(api::system::system_status))
         .route("/api/system/update-ytdlp", post(api::system::update_ytdlp))
@@ -64,6 +65,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/jobs/{id}",
             get(api::jobs::get_job).delete(api::jobs::delete_job),
+        )
+        .route(
+            "/api/jobs/{id}/files/{index}",
+            get(api::jobs::download_job_file),
         )
         .route("/api/jobs/{id}/cancel", post(api::jobs::cancel_job))
         .route("/api/jobs/{id}/retry", post(api::jobs::retry_job))
@@ -79,6 +84,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/static/{*path}", get(static_handler))
         .merge(protected_api)
         .with_state(state)
-        .layer(api::auth::build_cors_layer())
+        .layer(api::auth::build_cors_layer(allowed_origins))
         .layer(TraceLayer::new_for_http())
 }

@@ -1,10 +1,18 @@
+use std::path::Path as StdPath;
+
 use axum::Json;
+use axum::body::Body;
 use axum::extract::Path;
 use axum::extract::Query;
+use axum::extract::Request;
 use axum::extract::State;
+use axum::http::HeaderValue;
 use axum::http::StatusCode;
+use axum::http::header;
+use axum::response::Response;
 use serde::Deserialize;
 use serde::Serialize;
+use tower_http::services::ServeFile;
 use uuid::Uuid;
 
 use crate::api::state::AppState;
@@ -84,4 +92,106 @@ pub async fn delete_job(
     let delete_files = query.delete_files.unwrap_or(false);
     state.manager.delete_job(id, delete_files).await?;
     Ok(Json(DeleteJobResponse { deleted: true, id }))
+}
+
+pub async fn download_job_file(
+    State(state): State<AppState>,
+    Path((id, index)): Path<(Uuid, usize)>,
+    req: Request,
+) -> Result<Response, AppError> {
+    let job = state.manager.get_job(id).await?;
+    let raw_path = job
+        .output_paths
+        .get(index)
+        .ok_or_else(|| AppError::NotFound("file not available".to_string()))?;
+
+    let canon_root = tokio::fs::canonicalize(&state.config.download_dir)
+        .await
+        .map_err(|_| AppError::NotFound("file not available".to_string()))?;
+    let canon_file = tokio::fs::canonicalize(StdPath::new(raw_path))
+        .await
+        .map_err(|_| AppError::NotFound("file not available".to_string()))?;
+
+    if !canon_file.starts_with(&canon_root) {
+        return Err(AppError::NotFound("file not available".to_string()));
+    }
+
+    let is_file = tokio::fs::metadata(&canon_file)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    if !is_file {
+        return Err(AppError::NotFound("file not available".to_string()));
+    }
+
+    let mut service = ServeFile::new(&canon_file);
+    let res = service
+        .try_call(req)
+        .await
+        .map_err(|err| AppError::Internal(format!("failed to stream file: {err}")))?;
+
+    let mut response = res.map(Body::new);
+    if response.status().is_success() {
+        let raw_name = canon_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download");
+        if let Some(disposition) = build_content_disposition(raw_name) {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_DISPOSITION, disposition);
+        }
+        response.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+    }
+
+    Ok(response)
+}
+
+fn build_content_disposition(raw_name: &str) -> Option<HeaderValue> {
+    let cleaned: String = raw_name
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '"' | '\\' | '/'))
+        .collect();
+    let display_name = if cleaned.trim().is_empty() {
+        "download".to_string()
+    } else {
+        cleaned
+    };
+
+    let ascii_safe: String = display_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded = percent_encode_rfc5987(&display_name);
+    let value = format!("attachment; filename=\"{ascii_safe}\"; filename*=UTF-8''{encoded}");
+    HeaderValue::from_str(&value).ok()
+}
+
+fn percent_encode_rfc5987(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let is_attr_char = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if is_attr_char {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+    }
+    out
 }

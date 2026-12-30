@@ -1,5 +1,6 @@
 import {
   ApiError,
+  buildJobFileUrl,
   buildWsUrl,
   cancelJob,
   createJob,
@@ -458,12 +459,37 @@ function buildJobCard(job) {
   if (outputs.length > 0) {
     const outBox = document.createElement("div");
     outBox.className = "job-outputs";
-    for (const filePath of outputs) {
+    outputs.forEach((filePath, idx) => {
+      const row = document.createElement("div");
+      row.className = "job-output-row";
+
+      const info = document.createElement("div");
+      info.className = "job-output-info";
+
+      const pathStr = typeof filePath === "string" ? filePath : "";
+      const fileName = pathStr.split(/[\\/]/).pop() || pathStr;
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "job-output-name";
+      nameEl.textContent = fileName;
+
       const pathEl = document.createElement("div");
       pathEl.className = "job-output-path";
-      pathEl.textContent = filePath;
-      outBox.appendChild(pathEl);
-    }
+      pathEl.textContent = pathStr;
+
+      info.appendChild(nameEl);
+      info.appendChild(pathEl);
+
+      const dlLink = document.createElement("a");
+      dlLink.className = "btn btn-sm btn-primary";
+      dlLink.href = buildJobFileUrl(job.id, idx, getStoredToken());
+      dlLink.setAttribute("download", fileName);
+      dlLink.textContent = "Tải về máy";
+
+      row.appendChild(info);
+      row.appendChild(dlLink);
+      outBox.appendChild(row);
+    });
     card.appendChild(outBox);
   }
 

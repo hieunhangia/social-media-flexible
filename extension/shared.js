@@ -42,13 +42,27 @@ export function normalizeServerUrl(raw) {
   } catch {
     throw new Error("Server URL không hợp lệ.");
   }
-  if (parsed.protocol !== "http:") {
-    throw new Error("Chỉ chấp nhận giao thức http:// cho server nội bộ.");
+  if (parsed.username || parsed.password) {
+    throw new Error("Server URL không được chứa thông tin đăng nhập.");
   }
-  if (!ALLOWED_LOCAL_HOSTS.has(parsed.hostname.toLowerCase())) {
-    throw new Error("Chỉ chấp nhận địa chỉ loopback 127.0.0.1 hoặc localhost.");
+  if (parsed.protocol === "http:") {
+    if (!ALLOWED_LOCAL_HOSTS.has(parsed.hostname.toLowerCase())) {
+      throw new Error(
+        "Chỉ chấp nhận http:// cho địa chỉ loopback 127.0.0.1/localhost; domain từ xa phải dùng https://.",
+      );
+    }
+  } else if (parsed.protocol === "https:") {
+    if (!parsed.hostname) {
+      throw new Error("Server URL không hợp lệ.");
+    }
+  } else {
+    throw new Error("Chỉ chấp nhận giao thức http:// (local) hoặc https://.");
   }
   return parsed.origin.replace(/\/+$/, "");
+}
+
+export function isRemoteHttpsServer(normalizedUrl) {
+  return typeof normalizedUrl === "string" && normalizedUrl.startsWith("https://");
 }
 
 function matchesDomain(host, domain) {

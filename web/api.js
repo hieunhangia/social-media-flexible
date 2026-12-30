@@ -114,6 +114,11 @@ export function deleteJob(token, id, deleteFiles = false) {
   });
 }
 
+export function buildJobFileUrl(id, index, token) {
+  const resolvedToken = token !== undefined ? token : getStoredToken();
+  return `/api/jobs/${encodeURIComponent(id)}/files/${index}?token=${encodeURIComponent(resolvedToken)}`;
+}
+
 export function buildWsUrl(token) {
   const resolvedToken = token !== undefined ? token : getStoredToken();
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";

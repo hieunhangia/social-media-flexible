@@ -10,6 +10,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cfg = flexible_social_dl::config::AppConfig::from_env();
+    if cfg.host != "127.0.0.1"
+        && cfg.host != "localhost"
+        && (cfg.api_token.trim().is_empty() || cfg.api_token == "change-me-local-token")
+    {
+        tracing::warn!(
+            "Binding to non-loopback host '{}' with default or empty API_TOKEN; set a strong API_TOKEN before exposing this server",
+            cfg.host
+        );
+    }
     let store = flexible_social_dl::storage::SqliteStore::open(&cfg.db_path)?;
     let recovered = store.mark_interrupted_jobs_failed().await?;
     if recovered > 0 {

@@ -25,6 +25,10 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 fn test_state(token: &str) -> AppState {
+    test_state_with_origins(token, Vec::new())
+}
+
+fn test_state_with_origins(token: &str, allowed_origins: Vec<String>) -> AppState {
     AppState::new(
         AppConfig {
             host: "127.0.0.1".to_string(),
@@ -34,6 +38,7 @@ fn test_state(token: &str) -> AppState {
             db_path: PathBuf::from(":memory:"),
             ytdlp_path: "definitely-missing-yt-dlp-binary".to_string(),
             ffmpeg_path: "definitely-missing-ffmpeg-binary".to_string(),
+            allowed_origins,
         },
         SqliteStore::open_in_memory().expect("in-memory sqlite"),
     )
@@ -412,6 +417,64 @@ async fn cors_allows_loopback_and_extensions_and_denies_others() {
             "expected origin {origin} to be denied"
         );
     }
+}
+
+#[tokio::test]
+async fn cors_allows_configured_allowed_origins_and_denies_others() {
+    let app = flexible_social_dl::build_router(test_state_with_origins(
+        "tok",
+        vec![
+            " https://dl.example.com/ ".to_string(),
+            "HTTPS://APP.EXAMPLE.COM///".to_string(),
+            "   ".to_string(),
+        ],
+    ));
+
+    for origin in ["https://dl.example.com", "https://app.example.com"] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/jobs")
+                    .header(header::ORIGIN, origin)
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "range")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("res");
+        let allow = res
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(
+            allow,
+            Some(origin),
+            "expected configured origin {origin} to be allowed"
+        );
+    }
+
+    let denied = app
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/jobs")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert!(
+        denied
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none(),
+        "expected unconfigured origin to be denied"
+    );
 }
 
 #[tokio::test]
