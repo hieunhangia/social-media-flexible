@@ -32,11 +32,3 @@ button.smf-media-btn:active {
 button.smf-media-btn[data-smf-hidden="true"] {
   display: none;
 }
-
-button.smf-media-btn[data-smf-state="ok"] {
-  background: rgba(22, 163, 74, 0.95);
-}
-
-button.smf-media-btn[data-smf-state="err"] {
-  background: rgba(220, 38, 38, 0.95);
-}

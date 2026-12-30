@@ -89,10 +89,17 @@ export function listJobs(token, limit = 100) {
   return apiRequest(`/api/jobs?${params.toString()}`, { token });
 }
 
-export function createJob(token, { source_url, title }) {
+export function getJob(token, id) {
+  return apiRequest(`/api/jobs/${encodeURIComponent(id)}`, { token });
+}
+
+export function createJob(token, { source_url, title, direct_items }) {
   const payload = { source_url };
   if (title && title.trim() !== "") {
     payload.title = title.trim();
+  }
+  if (Array.isArray(direct_items) && direct_items.length > 0) {
+    payload.direct_items = direct_items;
   }
   return apiRequest("/api/jobs", { method: "POST", body: payload, token });
 }

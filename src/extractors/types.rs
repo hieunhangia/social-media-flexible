@@ -6,6 +6,7 @@ use serde::Serialize;
 use crate::core::models::JobLane;
 use crate::core::models::MediaKind;
 use crate::core::models::Platform;
+pub use crate::core::models::TrackDelivery;
 
 const KNOWN_MEDIA_EXTS: &[&str] = &[
     "mp4", "webm", "mkv", "mov", "m4v", "m4a", "mp3", "opus", "ogg", "aac", "jpg", "jpeg", "png",
@@ -28,14 +29,6 @@ pub struct CookieItem {
     pub expires: Option<i64>,
     #[serde(default)]
     pub http_only: Option<bool>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrackDelivery {
-    #[default]
-    DirectHttp,
-    ManifestFfmpeg,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

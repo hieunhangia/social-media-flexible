@@ -84,17 +84,9 @@ fn is_allowed_origin(origin: &[u8], configured_origins: &[String]) -> bool {
         return false;
     };
 
-    is_extension_origin(origin, "chrome-extension://")
-        || is_extension_origin(origin, "moz-extension://")
-        || configured_origins
-            .iter()
-            .any(|allowed| origin.eq_ignore_ascii_case(allowed))
-}
-
-fn is_extension_origin(origin: &str, prefix: &str) -> bool {
-    origin
-        .strip_prefix(prefix)
-        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+    configured_origins
+        .iter()
+        .any(|allowed| origin.eq_ignore_ascii_case(allowed))
 }
 
 fn extract_token(req: &Request) -> Option<String> {

@@ -8,7 +8,6 @@ import {
   isCapturableImgCandidate,
   mergeCandidates,
   parseDashManifest,
-  toDirectMediaItems,
 } from "./capture-parser.js";
 
 test("parseDashManifest extracts highest video and audio BaseURL and decodes XML entities", () => {
@@ -109,15 +108,14 @@ test("extractMediaFromJsonText(facebook) parses for(;;); prefix, NDJSON, DASH, H
   });
 
   const raw = `for (;;);${line1}\nnot-json-line\n${line2}`;
-  const pageUrl = "https://www.facebook.com/reel/123";
-  const items = extractMediaFromJsonText("facebook", raw, pageUrl);
+  const items = extractMediaFromJsonText("facebook", raw);
 
   const dash = items.find((c) => c.url === "https://video.fbcdn.net/dash_v.mp4?e=1&s=2");
   assert.ok(dash, "missing DASH video candidate");
   assert.equal(dash.media_kind, "video");
   assert.equal(dash.audio_url, "https://video.fbcdn.net/dash_a.m4a?e=1&s=2");
   assert.equal(dash.qualityScore, 1280 * 1000 + 500000);
-  assert.deepEqual(dash.headers, { Referer: pageUrl });
+  assert.equal(dash.delivery, "direct_http");
 
   const hd = items.find((c) => c.url === "https://video.fbcdn.net/hd.mp4?sig=hd");
   const sd = items.find((c) => c.url === "https://video.fbcdn.net/sd.mp4?sig=sd");
@@ -179,7 +177,7 @@ test("extractMediaFromJsonText(instagram) parses DASH, video_versions, image_ver
     ],
   });
 
-  const items = extractMediaFromJsonText("instagram", payload, "https://www.instagram.com/p/abc/");
+  const items = extractMediaFromJsonText("instagram", payload);
   const dash = items.find((c) => c.url === "https://scontent.cdninstagram.com/reel_v.mp4?a=1&b=2");
   assert.ok(dash);
   assert.equal(dash.audio_url, "https://scontent.cdninstagram.com/reel_a.m4a?a=1&b=2");
@@ -225,8 +223,7 @@ test("extractMediaFromJsonText(facebook) parses 2025-2026 videoDeliveryResponseF
     },
   });
 
-  const pageUrl = "https://www.facebook.com/reel/2026";
-  const items = extractMediaFromJsonText("facebook", payload, pageUrl);
+  const items = extractMediaFromJsonText("facebook", payload);
   const dash = items.find((c) => c.url === "https://video.fbcdn.net/vdr_1080.mp4?e=1&s=2");
   const hd = items.find((c) => c.url === "https://video.fbcdn.net/vdr_hd.mp4?sig=hd");
   const sd = items.find((c) => c.url === "https://video.fbcdn.net/vdr_sd.mp4?sig=sd");
@@ -285,7 +282,7 @@ test("extractMediaFromJsonText(instagram) parses display_resources, display_url,
     },
   });
 
-  const items = extractMediaFromJsonText("instagram", payload, "https://www.instagram.com/p/2026/");
+  const items = extractMediaFromJsonText("instagram", payload);
   assert.ok(items.some((c) => c.url === "https://scontent.cdninstagram.com/dr_hi.jpg" && c.media_kind === "image"));
   assert.equal(items.some((c) => c.url.includes("dr_small.jpg")), false);
   assert.equal(items.some((c) => c.url.includes("dr_mid.jpg")), false);
@@ -345,7 +342,7 @@ test("extractMediaFromJsonText(tiktok) picks highest bitrateInfo, prefers playAd
     },
   });
 
-  const items = extractMediaFromJsonText("tiktok", payload, "https://www.tiktok.com/@u/video/1");
+  const items = extractMediaFromJsonText("tiktok", payload);
   assert.ok(items.some((c) => c.url === "https://v16.tiktokcdn.com/best.mp4?tk=1"));
   assert.equal(items.some((c) => c.url.includes("low.mp4")), false);
   assert.ok(items.some((c) => c.url === "https://v16.tiktokcdn.com/play.mp4"));
@@ -360,7 +357,7 @@ test("extractMediaFromJsonText(tiktok) picks highest bitrateInfo, prefers playAd
       downloadAddr: "https://v16.tiktokcdn.com/fallback_dl.mp4",
     },
   });
-  const fallbackItems = extractMediaFromJsonText("tiktok", fallbackPayload, "https://www.tiktok.com/@u/video/2");
+  const fallbackItems = extractMediaFromJsonText("tiktok", fallbackPayload);
   assert.deepEqual(
     fallbackItems.map((c) => c.url),
     ["https://v16.tiktokcdn.com/fallback_dl.mp4"],
@@ -426,51 +423,6 @@ test("mergeCandidates deduplicates by exact (url, audio_url), keeps higher quali
   );
   assert.equal(keptHigher.length, 1);
   assert.equal(keptHigher[0].qualityScore, 900);
-});
-
-test("toDirectMediaItems maps to backend DirectMediaItem contract", () => {
-  const sourceUrl = "https://www.instagram.com/p/xyz/";
-  const direct = toDirectMediaItems(
-    [
-      {
-        id: "v1",
-        media_kind: "video",
-        url: "https://cdn.example/v.mp4",
-        audio_url: "https://cdn.example/a.m4a",
-        filename_hint: "clip.mp4",
-        headers: { "X-Test": "1" },
-      },
-      {
-        id: "i1",
-        media_kind: "image",
-        url: "https://cdn.example/img.jpg",
-        headers: { Referer: "" },
-      },
-      {
-        id: "bad",
-        media_kind: "video",
-        url: "blob:https://www.instagram.com/abc",
-      },
-    ],
-    sourceUrl,
-  );
-
-  assert.deepEqual(direct, [
-    {
-      url: "https://cdn.example/v.mp4",
-      audio_url: "https://cdn.example/a.m4a",
-      filename_hint: "clip.mp4",
-      media_kind: "video",
-      headers: { Referer: sourceUrl, "X-Test": "1" },
-    },
-    {
-      url: "https://cdn.example/img.jpg",
-      audio_url: null,
-      filename_hint: null,
-      media_kind: "image",
-      headers: { Referer: sourceUrl },
-    },
-  ]);
 });
 
 test("isCapturableImgCandidate enforces URL and dimension rules", () => {

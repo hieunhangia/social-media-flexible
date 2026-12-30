@@ -244,6 +244,7 @@ async fn shutdown_cancels_inflight_download_and_cleans_temp_dir() {
                 headers: std::collections::HashMap::new(),
                 filename_hint: Some("slow.mp4".to_string()),
                 media_kind: MediaKind::Video,
+                delivery: social_media_flexible::core::models::TrackDelivery::DirectHttp,
             }]),
             cookies: None,
         })

@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Xác nhận tải media · social-media-flexible</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="container">
+      <header class="header">
+        <div class="header-brand">
+          <h1>social-media-flexible</h1>
+          <span class="badge ok">Tải từ Extension</span>
+        </div>
+        <div class="header-actions">
+          <button
+            id="btn-settings"
+            type="button"
+            class="btn btn-secondary"
+            aria-expanded="false"
+            aria-controls="token-panel"
+          >
+            Cài đặt token
+          </button>
+          <a href="/" class="btn btn-secondary">← Danh sách tác vụ</a>
+        </div>
+      </header>
+
+      <section id="token-panel" class="card settings-panel" hidden>
+        <div class="settings-header">
+          <h2>Xác thực máy chủ</h2>
+          <p id="token-alert" class="inline-error" role="alert" hidden></p>
+        </div>
+        <div class="field">
+          <label for="input-token">API Token (dùng chung với trang chủ)</label>
+          <div class="token-row">
+            <input
+              id="input-token"
+              type="password"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Nhập API_TOKEN đã cấu hình trên VPS..."
+            />
+            <button id="btn-toggle-token" type="button" class="btn btn-ghost">Hiện</button>
+            <button id="btn-save-token" type="button" class="btn btn-primary">Lưu token</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="capture-invalid" class="card empty-state" hidden>
+        <p id="capture-invalid-text"></p>
+        <a href="/" class="btn btn-primary" style="margin-top: 12px">Về trang chủ</a>
+      </section>
+
+      <section id="capture-card" class="card capture-card" hidden>
+        <div class="section-heading-row">
+          <h2>Thông tin media sẽ tải</h2>
+          <div id="capture-badges" class="job-badges"></div>
+        </div>
+
+        <div class="capture-meta">
+          <div class="field">
+            <label for="input-title">Tiêu đề / tên gợi nhớ</label>
+            <input
+              id="input-title"
+              type="text"
+              autocomplete="off"
+              placeholder="Để trống để hệ thống tự đặt tên..."
+            />
+          </div>
+          <div class="capture-source-row">
+            <span class="capture-source-label">Trang nguồn:</span>
+            <a id="source-url-link" class="job-url" target="_blank" rel="noopener noreferrer">—</a>
+          </div>
+          <p id="mode-summary" class="capture-mode-summary"></p>
+        </div>
+
+        <div id="media-items-section" class="capture-items-section" hidden>
+          <div id="selection-toolbar" class="capture-selection-toolbar" hidden>
+            <span id="selection-count">0 mục được chọn</span>
+            <div class="capture-selection-actions">
+              <button id="btn-select-all" type="button" class="btn btn-ghost btn-sm">Chọn tất cả</button>
+              <button id="btn-clear-selection" type="button" class="btn btn-ghost btn-sm">Bỏ chọn</button>
+            </div>
+          </div>
+          <div id="media-items-list" class="capture-items-list"></div>
+        </div>
+
+        <div class="capture-footer">
+          <label class="checkbox-inline">
+            <input id="chk-auto-save" type="checkbox" checked />
+            <span>Tự động tải file về máy khi xử lý xong</span>
+          </label>
+          <div class="capture-cta-group">
+            <p id="capture-error" class="inline-error" role="alert" hidden></p>
+            <button id="btn-download-now" type="button" class="btn btn-primary btn-lg">
+              Tải ngay
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section id="job-panel" class="card" hidden>
+        <div class="section-heading-row">
+          <h2>Tiến trình tải xuống</h2>
+          <a href="/" class="btn btn-ghost btn-sm">Xem tất cả tác vụ ↗</a>
+        </div>
+        <div id="job-container"></div>
+      </section>
+    </div>
+
+    <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+    <script type="module" src="/static/capture.js"></script>
+  </body>
+</html>

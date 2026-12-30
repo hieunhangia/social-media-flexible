@@ -101,12 +101,42 @@ async fn index_serves_embedded_html() {
 }
 
 #[tokio::test]
+async fn capture_route_serves_embedded_html() {
+    let app = social_media_flexible::build_router(test_state());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/capture")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let html = std::str::from_utf8(&body).expect("utf8");
+    assert!(html.contains("id=\"capture-card\""));
+    assert!(html.contains("id=\"btn-download-now\""));
+    assert!(html.contains("id=\"media-items-list\""));
+    assert!(html.contains("id=\"job-panel\""));
+    assert!(html.contains("/static/capture.js"));
+}
+
+#[tokio::test]
 async fn static_assets_serve_with_expected_content_types() {
     let cases = [
         ("/static/styles.css", "text/css"),
         ("/static/app.js", "javascript"),
         ("/static/api.js", "javascript"),
         ("/static/format.js", "javascript"),
+        ("/static/capture.js", "javascript"),
+        ("/static/capture-payload.js", "javascript"),
     ];
 
     for (uri, expected_mime_part) in cases {

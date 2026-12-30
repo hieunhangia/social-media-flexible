@@ -38,6 +38,10 @@ async fn index_handler() -> Response {
     serve_asset("index.html")
 }
 
+async fn capture_handler() -> Response {
+    serve_asset("capture.html")
+}
+
 async fn static_handler(Path(path): Path<String>) -> Response {
     let trimmed = path.trim_start_matches('/');
     serve_asset(trimmed)
@@ -90,6 +94,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/dl/archive/{id}", get(api::jobs::download_signed_archive))
         .route("/", get(index_handler))
+        .route("/capture", get(capture_handler))
         .route("/static/{*path}", get(static_handler))
         .merge(protected_api)
         .with_state(state)

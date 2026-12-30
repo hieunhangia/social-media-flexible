@@ -152,12 +152,22 @@ impl FromStr for JobStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackDelivery {
+    #[default]
+    DirectHttp,
+    ManifestFfmpeg,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DirectMediaItem {
     pub url: String,
     pub audio_url: Option<String>,
     pub filename_hint: Option<String>,
     pub media_kind: MediaKind,
+    #[serde(default)]
+    pub delivery: TrackDelivery,
     pub headers: HashMap<String, String>,
 }
 

@@ -1,182 +1,148 @@
-import { ext, getCookiesForDomain } from "./browser-api.js";
+import { ext, sessionGet, sessionRemove, sessionSet } from "./browser-api.js";
+import { classifyNetworkResponse, mergeMediaCandidates } from "./media-sniffer.js";
 import {
-  DEFAULT_CONFIG,
-  buildDirectImagePayload,
-  buildServerDownloadTarget,
-  cookieDomainsForUrl,
+  WEB_APP_ORIGIN,
+  buildCaptureRedirectUrl,
+  computeRouteKey,
+  isAllowedRedirectUrl,
   isHttpUrl,
-  normalizeServerUrl,
-  resolveDownloadUrl,
-  toBackendCookieItems,
+  isOwnAppUrl,
 } from "./shared.js";
 
-const CONFIG_STORAGE_KEY = "smf_ext_config";
-const CONTEXT_MENU_ID = "smf-download-item";
-const CONTEXT_MENU_PATTERNS = [
-  "https://*.facebook.com/*",
-  "https://fb.watch/*",
-  "https://*.instagram.com/*",
-  "https://*.tiktok.com/*",
-];
-const AUTO_DOWNLOAD_POLL_MS = 1500;
-const AUTO_DOWNLOAD_MAX_ATTEMPTS = 120;
+const CONTEXT_MENU_ID = "smf-open-capture";
+const TAB_STORE_PREFIX = "smf_tab_";
+const PENDING_HEADER_TTL_MS = 60_000;
+const REQUEST_FILTER = { urls: ["http://*/*", "https://*/*"] };
 
-let badgeTimer = null;
-const watchedJobs = new Set();
+const pendingReqHeaders = new Map();
+const tabQueues = new Map();
+const tabRoutes = new Map();
 
-function isConfigReady(config) {
-  return Boolean(config && config.serverUrl && config.apiToken);
+function tabKey(tabId) {
+  return `${TAB_STORE_PREFIX}${tabId}`;
 }
 
-async function loadConfig() {
-  const stored = await ext.storage.local.get(CONFIG_STORAGE_KEY);
-  const raw = stored?.[CONFIG_STORAGE_KEY];
-  if (!raw || typeof raw !== "object") {
-    return { ...DEFAULT_CONFIG };
-  }
-  let serverUrl = DEFAULT_CONFIG.serverUrl;
-  if (typeof raw.serverUrl === "string" && raw.serverUrl.trim().length > 0) {
-    try {
-      serverUrl = normalizeServerUrl(raw.serverUrl);
-    } catch {
-      serverUrl = DEFAULT_CONFIG.serverUrl;
+function enqueueTabTask(tabId, task) {
+  const prev = tabQueues.get(tabId) || Promise.resolve();
+  const next = prev.then(task, task).finally(() => {
+    if (tabQueues.get(tabId) === next) {
+      tabQueues.delete(tabId);
     }
-  }
-  const apiToken =
-    typeof raw.apiToken === "string" ? raw.apiToken.trim() : DEFAULT_CONFIG.apiToken;
-  const includeCookiesForPrivate =
-    typeof raw.includeCookiesForPrivate === "boolean"
-      ? raw.includeCookiesForPrivate
-      : DEFAULT_CONFIG.includeCookiesForPrivate;
-  const autoDownloadToDevice =
-    typeof raw.autoDownloadToDevice === "boolean"
-      ? raw.autoDownloadToDevice
-      : DEFAULT_CONFIG.autoDownloadToDevice;
-
-  return { serverUrl, apiToken, includeCookiesForPrivate, autoDownloadToDevice };
-}
-
-async function saveConfig(partial) {
-  const current = await loadConfig();
-  const next = { ...current };
-
-  if (partial && typeof partial === "object") {
-    if (partial.serverUrl !== undefined) {
-      const rawUrl = String(partial.serverUrl).trim();
-      next.serverUrl = rawUrl ? normalizeServerUrl(rawUrl) : "";
-    }
-    if (partial.apiToken !== undefined) {
-      next.apiToken = String(partial.apiToken).trim();
-    }
-    if (partial.includeCookiesForPrivate !== undefined) {
-      next.includeCookiesForPrivate = Boolean(partial.includeCookiesForPrivate);
-    }
-    if (partial.autoDownloadToDevice !== undefined) {
-      next.autoDownloadToDevice = Boolean(partial.autoDownloadToDevice);
-    }
-  }
-
-  await ext.storage.local.set({ [CONFIG_STORAGE_KEY]: next });
+  });
+  tabQueues.set(tabId, next);
   return next;
 }
 
-async function callServer(config, path, { method = "GET", body } = {}) {
-  if (!isConfigReady(config)) {
-    return {
-      ok: false,
-      status: 0,
-      code: "unconfigured",
-      error: "Chưa cấu hình VPS Server URL hoặc API Token.",
-    };
+function prunePendingHeaders() {
+  if (pendingReqHeaders.size < 200) {
+    return;
   }
-  const url = `${config.serverUrl}${path}`;
-  const headers = {
-    Authorization: `Bearer ${config.apiToken}`,
+  const cutoff = Date.now() - PENDING_HEADER_TTL_MS;
+  for (const [reqId, entry] of pendingReqHeaders.entries()) {
+    if (!entry || entry.ts < cutoff) {
+      pendingReqHeaders.delete(reqId);
+    }
+  }
+}
+
+async function loadTabState(tabId) {
+  const stored = await sessionGet(tabKey(tabId));
+  if (!stored || typeof stored !== "object") {
+    return { items: [], youtubeDetected: false, routeKey: tabRoutes.get(tabId) || "" };
+  }
+  return {
+    items: Array.isArray(stored.items) ? stored.items : [],
+    youtubeDetected: Boolean(stored.youtubeDetected),
+    routeKey: typeof stored.routeKey === "string" ? stored.routeKey : "",
   };
-  const init = { method, headers };
-
-  if (body !== undefined) {
-    headers["Content-Type"] = "application/json";
-    init.body = JSON.stringify(body);
-  }
-
-  let response;
-  try {
-    response = await fetch(url, init);
-  } catch (err) {
-    return {
-      ok: false,
-      status: 0,
-      code: "network_error",
-      error: `Không thể kết nối tới server (${config.serverUrl}): ${err?.message || "offline"}`,
-    };
-  }
-
-  let payload = null;
-  try {
-    payload = await response.json();
-  } catch {
-    payload = null;
-  }
-
-  if (!response.ok) {
-    const code = payload?.error?.code || `http_${response.status}`;
-    const error =
-      payload?.error?.message ||
-      (response.status === 401
-        ? "API Token không hợp lệ (401)."
-        : `Server trả lỗi HTTP ${response.status}`);
-    return {
-      ok: false,
-      status: response.status,
-      code,
-      error,
-    };
-  }
-
-  return { ok: true, data: payload };
 }
 
-async function collectCookiesForUrl(url, cookieStoreId) {
-  const domains = cookieDomainsForUrl(url);
-  if (domains.length === 0) {
-    return [];
-  }
-  const collected = [];
-  for (const domain of domains) {
-    try {
-      const items = await getCookiesForDomain(domain, cookieStoreId);
-      if (Array.isArray(items) && items.length > 0) {
-        collected.push(...items);
-      }
-    } catch {
-      // Gracefully skip if browser/container denies cookie permission.
-    }
-  }
-  return toBackendCookieItems(collected);
+async function saveTabState(tabId, state) {
+  await sessionSet({
+    [tabKey(tabId)]: {
+      items: Array.isArray(state.items) ? state.items : [],
+      youtubeDetected: Boolean(state.youtubeDetected),
+      routeKey: typeof state.routeKey === "string" ? state.routeKey : "",
+    },
+  });
 }
 
-function flashBadge(text, color) {
-  if (!ext.action?.setBadgeText) {
+function updateBadge(tabId, state) {
+  if (!ext.action?.setBadgeText || !Number.isInteger(tabId) || tabId < 0) {
     return;
   }
   try {
-    ext.action.setBadgeText({ text });
-    ext.action.setBadgeBackgroundColor({ color });
+    const count = Array.isArray(state.items) ? state.items.length : 0;
+    if (count > 0) {
+      ext.action.setBadgeText({ tabId, text: count > 99 ? "99+" : String(count) });
+      ext.action.setBadgeBackgroundColor({ tabId, color: "#2563eb" });
+    } else if (state.youtubeDetected) {
+      ext.action.setBadgeText({ tabId, text: "YT" });
+      ext.action.setBadgeBackgroundColor({ tabId, color: "#dc2626" });
+    } else {
+      ext.action.setBadgeText({ tabId, text: "" });
+    }
   } catch {
+    // Ignore badge update failures for closed/restricted tabs.
+  }
+}
+
+async function notifyTab(tabId, state) {
+  if (!ext.tabs?.sendMessage || !Number.isInteger(tabId) || tabId < 0) {
     return;
   }
-  if (badgeTimer !== null) {
-    clearTimeout(badgeTimer);
+  try {
+    await ext.tabs.sendMessage(tabId, {
+      action: "TAB_MEDIA_UPDATED",
+      items: state.items,
+      youtubeDetected: state.youtubeDetected,
+    });
+  } catch {
+    // Tab may not have content script injected yet (e.g. chrome:// or loading).
   }
-  badgeTimer = setTimeout(() => {
-    badgeTimer = null;
-    try {
-      ext.action.setBadgeText({ text: "" });
-    } catch {
-      // Ignore badge clear errors.
+}
+
+async function mergeIntoTab(tabId, incomingItems, youtubeDetectedFlag = false) {
+  return enqueueTabTask(tabId, async () => {
+    const current = await loadTabState(tabId);
+    const nextItems =
+      Array.isArray(incomingItems) && incomingItems.length > 0
+        ? mergeMediaCandidates(current.items, incomingItems)
+        : current.items;
+    const nextYoutube = current.youtubeDetected || Boolean(youtubeDetectedFlag);
+    const changed =
+      nextYoutube !== current.youtubeDetected ||
+      nextItems.length !== current.items.length ||
+      JSON.stringify(nextItems) !== JSON.stringify(current.items);
+
+    const nextState = {
+      items: nextItems,
+      youtubeDetected: nextYoutube,
+      routeKey: current.routeKey || tabRoutes.get(tabId) || "",
+    };
+
+    if (changed) {
+      await saveTabState(tabId, nextState);
+      updateBadge(tabId, nextState);
+      void notifyTab(tabId, nextState);
     }
-  }, 3000);
+    return nextState;
+  });
+}
+
+async function clearTab(tabId, nextRouteKey = "") {
+  return enqueueTabTask(tabId, async () => {
+    if (nextRouteKey) {
+      tabRoutes.set(tabId, nextRouteKey);
+    } else {
+      tabRoutes.delete(tabId);
+    }
+    await sessionRemove(tabKey(tabId));
+    const emptyState = { items: [], youtubeDetected: false, routeKey: nextRouteKey };
+    updateBadge(tabId, emptyState);
+    void notifyTab(tabId, emptyState);
+    return emptyState;
+  });
 }
 
 async function registerContextMenu() {
@@ -187,266 +153,238 @@ async function registerContextMenu() {
     await ext.contextMenus.removeAll();
     ext.contextMenus.create({
       id: CONTEXT_MENU_ID,
-      title: "Tải với social-media-flexible",
-      contexts: ["page", "link", "image", "video"],
-      documentUrlPatterns: CONTEXT_MENU_PATTERNS,
+      title: "Mở trên social-media-flexible",
+      contexts: ["page", "link", "image", "video", "audio"],
+      documentUrlPatterns: ["http://*/*", "https://*/*"],
     });
   } catch {
-    // Ignore context menu registration errors on restricted environments.
+    // Ignore context menu registration failures on restricted environments.
   }
 }
 
-async function watchJobForAutoDownload(config, jobId) {
-  const id = jobId !== undefined && jobId !== null ? String(jobId).trim() : "";
-  if (!id || watchedJobs.has(id) || !isConfigReady(config)) {
+function installWebRequestListeners() {
+  if (!ext.webRequest) {
     return;
   }
-  watchedJobs.add(id);
-  let consecutiveErrors = 0;
 
-  try {
-    for (let attempt = 0; attempt < AUTO_DOWNLOAD_MAX_ATTEMPTS; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, AUTO_DOWNLOAD_POLL_MS));
-      const result = await callServer(config, `/api/jobs/${encodeURIComponent(id)}`);
-      if (!result.ok) {
-        if (
-          result.status === 401 ||
-          result.status === 404 ||
-          result.code === "unconfigured"
-        ) {
+  const sendHeadersExtra = ["requestHeaders"];
+  if (ext.webRequest.OnSendHeadersOptions?.EXTRA_HEADERS) {
+    sendHeadersExtra.push("extraHeaders");
+  }
+
+  if (ext.webRequest.onSendHeaders?.addListener) {
+    ext.webRequest.onSendHeaders.addListener(
+      (details) => {
+        if (!details || details.tabId < 0 || !details.requestId) {
           return;
         }
-        consecutiveErrors += 1;
-        if (consecutiveErrors >= 3) {
+        const safeHeaders = [];
+        if (Array.isArray(details.requestHeaders)) {
+          for (let i = 0; i < details.requestHeaders.length; i += 1) {
+            const h = details.requestHeaders[i];
+            if (!h || typeof h.name !== "string") {
+              continue;
+            }
+            const lower = h.name.toLowerCase();
+            if (lower === "referer" || lower === "origin") {
+              safeHeaders.push({ name: h.name, value: h.value || "" });
+            }
+          }
+        }
+        if (safeHeaders.length > 0) {
+          pendingReqHeaders.set(details.requestId, {
+            headers: safeHeaders,
+            ts: Date.now(),
+          });
+          prunePendingHeaders();
+        }
+      },
+      REQUEST_FILTER,
+      sendHeadersExtra,
+    );
+  }
+
+  if (ext.webRequest.onResponseStarted?.addListener) {
+    ext.webRequest.onResponseStarted.addListener(
+      (details) => {
+        if (!details || !Number.isInteger(details.tabId) || details.tabId < 0) {
           return;
         }
-        continue;
-      }
+        const pending = pendingReqHeaders.get(details.requestId);
+        pendingReqHeaders.delete(details.requestId);
 
-      consecutiveErrors = 0;
-      const job = result.data;
-      const status = job?.status;
-      if (status === "completed") {
-        const target = buildServerDownloadTarget(config.serverUrl, job);
-        if (target && ext.downloads?.download) {
-          const linkRes = await callServer(config, target.linkPath);
-          if (!linkRes.ok) {
-            return;
-          }
-          const downloadUrl = resolveDownloadUrl(config.serverUrl, linkRes.data?.url);
-          if (!downloadUrl) {
-            return;
-          }
-          try {
-            await ext.downloads.download({
-              url: downloadUrl,
-              filename: target.filename,
-              saveAs: false,
-            });
-            flashBadge("DL", "#38bdf8");
-          } catch {
-            // Ignore browser download initiation failures cleanly.
-          }
+        const pageUrl =
+          isHttpUrl(details.documentUrl)
+            ? details.documentUrl
+            : isHttpUrl(details.initiator)
+              ? details.initiator
+              : "";
+        if (pageUrl && isOwnAppUrl(pageUrl)) {
+          return;
         }
-        return;
-      }
-      if (status === "failed" || status === "canceled") {
-        return;
-      }
-    }
-  } finally {
-    watchedJobs.delete(id);
+
+        const classified = classifyNetworkResponse({
+          url: details.url,
+          statusCode: details.statusCode,
+          responseHeaders: details.responseHeaders || [],
+          requestHeaders: pending?.headers || [],
+          pageUrl,
+        });
+
+        if (classified.type === "youtube_stream") {
+          void mergeIntoTab(details.tabId, [], true);
+        } else if (classified.type === "media" && classified.candidate) {
+          void mergeIntoTab(details.tabId, [classified.candidate], false);
+        }
+      },
+      REQUEST_FILTER,
+      ["responseHeaders"],
+    );
   }
+
+  const cleanupReq = (details) => {
+    if (details?.requestId) {
+      pendingReqHeaders.delete(details.requestId);
+    }
+  };
+  ext.webRequest.onCompleted?.addListener(cleanupReq, REQUEST_FILTER);
+  ext.webRequest.onErrorOccurred?.addListener(cleanupReq, REQUEST_FILTER);
 }
 
-async function submitUrlJob(config, { url, title, includeCookies, cookieStoreId }) {
-  if (!isHttpUrl(url)) {
-    return { ok: false, status: 0, error: "URL không hợp lệ (chỉ hỗ trợ http/https)." };
-  }
-  const body = {
-    source_url: url,
-    title: typeof title === "string" && title.trim() ? title.trim() : null,
-  };
-  if (includeCookies === true) {
-    const cookies = await collectCookiesForUrl(url, cookieStoreId);
-    if (cookies.length > 0) {
-      body.cookies = cookies;
-    }
-  }
-  const result = await callServer(config, "/api/jobs", { method: "POST", body });
-  if (result.ok) {
-    flashBadge("OK", "#22c55e");
-    if (config.autoDownloadToDevice === true && result.data?.id) {
-      void watchJobForAutoDownload(config, result.data.id);
-    }
-    return { ok: true, job: result.data };
-  }
-  flashBadge("ERR", "#ef4444");
-  return { ok: false, status: result.status, code: result.code, error: result.error };
-}
-
-async function submitDirectJob(config, { sourceUrl, title, items, includeCookies, cookieStoreId }) {
-  if (!isHttpUrl(sourceUrl)) {
-    return { ok: false, status: 0, error: "sourceUrl không hợp lệ." };
-  }
-  if (!Array.isArray(items) || items.length === 0) {
-    return { ok: false, status: 0, error: "Danh sách direct_items không được rỗng." };
-  }
-  const normalizedItems = items.map((item) => {
-    if (!item || typeof item !== "object") {
-      return item;
-    }
-    const headers =
-      item.headers && typeof item.headers === "object" ? { ...item.headers } : {};
-    if (!headers.Referer && !headers.referer) {
-      headers.Referer = sourceUrl;
-    }
-    return { ...item, headers };
-  });
-  const body = {
-    source_url: sourceUrl,
-    title: typeof title === "string" && title.trim() ? title.trim() : null,
-    direct_items: normalizedItems,
-  };
-  if (includeCookies === true) {
-    const cookies = await collectCookiesForUrl(sourceUrl, cookieStoreId);
-    if (cookies.length > 0) {
-      body.cookies = cookies;
-    }
-  }
-  const result = await callServer(config, "/api/jobs", { method: "POST", body });
-  if (result.ok) {
-    flashBadge("OK", "#22c55e");
-    if (config.autoDownloadToDevice === true && result.data?.id) {
-      void watchJobForAutoDownload(config, result.data.id);
-    }
-    return { ok: true, job: result.data };
-  }
-  flashBadge("ERR", "#ef4444");
-  return { ok: false, status: result.status, code: result.code, error: result.error };
-}
+installWebRequestListeners();
 
 ext.runtime.onInstalled.addListener(() => {
   void registerContextMenu();
 });
 
-if (ext.runtime.onStartup) {
-  ext.runtime.onStartup.addListener(() => {
-    void registerContextMenu();
-  });
-}
+ext.runtime.onStartup?.addListener(() => {
+  void registerContextMenu();
+});
 
-if (ext.contextMenus?.onClicked) {
-  ext.contextMenus.onClicked.addListener((info, tab) => {
-    if (info.menuItemId !== CONTEXT_MENU_ID) {
-      return;
-    }
-    void (async () => {
-      const config = await loadConfig();
-      const pageUrl = info.pageUrl || tab?.url || "";
-      const cookieStoreId = tab?.cookieStoreId;
+ext.tabs?.onRemoved?.addListener((tabId) => {
+  tabRoutes.delete(tabId);
+  tabQueues.delete(tabId);
+  void sessionRemove(tabKey(tabId));
+});
 
-      if (
-        (info.mediaType === "image" || info.mediaType === "video") &&
-        isHttpUrl(info.srcUrl)
-      ) {
-        try {
-          const payload = buildDirectImagePayload(
-            pageUrl,
-            info.srcUrl,
-            info.mediaType,
-            tab?.title || null,
-          );
-          await submitDirectJob(config, {
-            sourceUrl: payload.source_url,
-            title: payload.title,
-            items: payload.direct_items,
-            includeCookies: config.includeCookiesForPrivate,
-            cookieStoreId,
-          });
-        } catch {
-          flashBadge("ERR", "#ef4444");
-        }
+ext.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
+  if (!changeInfo || typeof changeInfo.url !== "string" || !isHttpUrl(changeInfo.url)) {
+    return;
+  }
+  const nextRoute = computeRouteKey(changeInfo.url);
+  const prevRoute = tabRoutes.get(tabId);
+  if (prevRoute && prevRoute !== nextRoute) {
+    void clearTab(tabId, nextRoute);
+  } else {
+    tabRoutes.set(tabId, nextRoute);
+  }
+});
+
+ext.contextMenus?.onClicked?.addListener((info, tab) => {
+  if (info.menuItemId !== CONTEXT_MENU_ID) {
+    return;
+  }
+  const pageUrl = info.pageUrl || tab?.url || "";
+  if (isOwnAppUrl(pageUrl)) {
+    return;
+  }
+
+  let redirectUrl = "";
+  try {
+    if (
+      (info.mediaType === "image" || info.mediaType === "video" || info.mediaType === "audio") &&
+      isHttpUrl(info.srcUrl) &&
+      isHttpUrl(pageUrl)
+    ) {
+      redirectUrl = buildCaptureRedirectUrl({
+        sourceUrl: pageUrl,
+        title: tab?.title || null,
+        items: [
+          {
+            url: info.srcUrl,
+            media_kind: info.mediaType,
+            label:
+              info.mediaType === "video"
+                ? "Video"
+                : info.mediaType === "audio"
+                  ? "Audio"
+                  : "Image",
+            referer: pageUrl,
+          },
+        ],
+      });
+    } else {
+      const targetUrl = isHttpUrl(info.linkUrl) ? info.linkUrl : pageUrl;
+      if (!isHttpUrl(targetUrl) || isOwnAppUrl(targetUrl)) {
         return;
       }
-
-      const targetUrl = info.linkUrl || pageUrl;
-      await submitUrlJob(config, {
-        url: targetUrl,
+      redirectUrl = buildCaptureRedirectUrl({
+        sourceUrl: targetUrl,
         title: tab?.title || null,
-        includeCookies: config.includeCookiesForPrivate,
-        cookieStoreId,
+        items: [],
       });
-    })();
-  });
-}
+    }
+  } catch {
+    return;
+  }
+
+  if (redirectUrl && isAllowedRedirectUrl(redirectUrl)) {
+    void ext.tabs.create({ url: redirectUrl });
+  }
+});
 
 async function handleMessage(msg, sender) {
   if (!msg || typeof msg !== "object") {
     return { ok: false, error: "invalid message" };
   }
 
+  const targetTabId = Number.isInteger(msg.tabId)
+    ? msg.tabId
+    : Number.isInteger(sender?.tab?.id)
+      ? sender.tab.id
+      : -1;
+
   switch (msg.action) {
-    case "GET_CONFIG": {
-      const config = await loadConfig();
-      return { ok: true, config };
-    }
-    case "SAVE_CONFIG": {
-      const config = await saveConfig(msg.config);
-      return { ok: true, config };
-    }
-    case "CHECK_SERVER": {
-      const config = await loadConfig();
-      const result = await callServer(config, "/api/system/status");
-      if (result.ok) {
-        return { ok: true, status: result.data };
+    case "REPORT_PAGE_MEDIA": {
+      if (targetTabId < 0) {
+        return { ok: false, error: "missing tab id" };
       }
-      return { ok: false, status: result.status, code: result.code, error: result.error };
+      const incoming = Array.isArray(msg.items) ? msg.items : [];
+      const nextState = await mergeIntoTab(targetTabId, incoming, false);
+      return {
+        ok: true,
+        items: nextState.items,
+        youtubeDetected: nextState.youtubeDetected,
+      };
     }
-    case "GET_RECENT_JOBS": {
-      const config = await loadConfig();
-      const result = await callServer(config, "/api/jobs?limit=6");
-      if (result.ok) {
-        const jobs = Array.isArray(result.data?.jobs) ? result.data.jobs : [];
-        return { ok: true, jobs };
+    case "GET_TAB_MEDIA": {
+      if (targetTabId < 0) {
+        return { ok: true, items: [], youtubeDetected: false };
       }
-      return { ok: false, status: result.status, code: result.code, error: result.error };
+      const state = await loadTabState(targetTabId);
+      return {
+        ok: true,
+        items: state.items,
+        youtubeDetected: state.youtubeDetected,
+      };
     }
-    case "SUBMIT_TAB_URL": {
-      const config = await loadConfig();
-      const cookieStoreId = msg.cookieStoreId || sender?.tab?.cookieStoreId;
-      const includeCookies =
-        msg.includeCookies === undefined
-          ? config.includeCookiesForPrivate
-          : msg.includeCookies === true;
-      return submitUrlJob(config, {
-        url: msg.url,
-        title: msg.title,
-        includeCookies,
-        cookieStoreId,
-      });
-    }
-    case "SUBMIT_DIRECT_MEDIA": {
-      const config = await loadConfig();
-      const cookieStoreId = msg.cookieStoreId || sender?.tab?.cookieStoreId;
-      const includeCookies =
-        msg.includeCookies === undefined
-          ? config.includeCookiesForPrivate
-          : msg.includeCookies === true;
-      return submitDirectJob(config, {
-        sourceUrl: msg.sourceUrl,
-        title: msg.title,
-        items: msg.items,
-        includeCookies,
-        cookieStoreId,
-      });
-    }
-    case "OPEN_WEB_UI": {
-      const config = await loadConfig();
-      if (!config.serverUrl) {
-        return { ok: false, error: "Chưa cấu hình VPS Server URL." };
+    case "CLEAR_TAB_MEDIA": {
+      if (targetTabId < 0) {
+        return { ok: true };
       }
-      await ext.tabs.create({ url: config.serverUrl });
+      const routeKey = typeof msg.routeKey === "string" ? msg.routeKey : "";
+      await clearTab(targetTabId, routeKey);
+      return { ok: true };
+    }
+    case "OPEN_CAPTURE_URL": {
+      if (!isAllowedRedirectUrl(msg.url)) {
+        return { ok: false, error: "URL redirect không hợp lệ." };
+      }
+      await ext.tabs.create({ url: msg.url });
+      return { ok: true };
+    }
+    case "OPEN_HOME": {
+      await ext.tabs.create({ url: WEB_APP_ORIGIN });
       return { ok: true };
     }
     default:

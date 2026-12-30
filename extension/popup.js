@@ -1,346 +1,252 @@
 import { ext, getActiveTab } from "./browser-api.js";
 import {
+  buildCaptureRedirectUrl,
   detectPlatform,
+  formatBytesCompact,
   isHttpUrl,
-  normalizeServerUrl,
-  statusLabel,
+  isOwnAppUrl,
+  isYoutubeUrl,
 } from "./shared.js";
 
-const ACTIVE_STATUSES = new Set(["queued", "extracting", "downloading", "remuxing", "uploading"]);
-const POLL_INTERVAL_MS = 2000;
-
 const els = {
-  connBadge: document.getElementById("conn-badge"),
-  btnOpenUi: document.getElementById("btn-open-ui"),
+  btnOpenHome: document.getElementById("btn-open-home"),
   tabPlatform: document.getElementById("tab-platform"),
   tabUrl: document.getElementById("tab-url"),
-  chkCookies: document.getElementById("chk-cookies"),
-  chkAutoDownload: document.getElementById("chk-auto-download"),
-  btnDownloadTab: document.getElementById("btn-download-tab"),
+  btnOpenPage: document.getElementById("btn-open-page"),
   actionFeedback: document.getElementById("action-feedback"),
-  btnRefreshJobs: document.getElementById("btn-refresh-jobs"),
-  recentJobs: document.getElementById("recent-jobs"),
-  recentEmpty: document.getElementById("recent-empty"),
-  settingsDetails: document.getElementById("settings-details"),
-  inputServerUrl: document.getElementById("input-server-url"),
-  inputApiToken: document.getElementById("input-api-token"),
-  btnSaveSettings: document.getElementById("btn-save-settings"),
-  settingsFeedback: document.getElementById("settings-feedback"),
+  mediaSection: document.getElementById("media-section"),
+  mediaHeading: document.getElementById("media-heading"),
+  btnOpenAllImages: document.getElementById("btn-open-all-images"),
+  btnClearMedia: document.getElementById("btn-clear-media"),
+  mediaList: document.getElementById("media-list"),
 };
 
 let activeTab = null;
-let pollTimer = null;
+let tabItems = [];
+let youtubeDetected = false;
 
-function sendBg(message) {
-  return ext.runtime.sendMessage(message);
-}
-
-function setConnBadge(text, variant = "") {
-  els.connBadge.textContent = text;
-  els.connBadge.className = variant ? `badge ${variant}` : "badge";
-}
-
-function showFeedback(el, message, variant = "info") {
+function showFeedback(message, variant = "info") {
   if (!message) {
-    el.textContent = "";
-    el.hidden = true;
+    els.actionFeedback.textContent = "";
+    els.actionFeedback.hidden = true;
     return;
   }
-  el.textContent = message;
-  el.className = `feedback ${variant}`;
-  el.hidden = false;
+  els.actionFeedback.textContent = message;
+  els.actionFeedback.className = `feedback ${variant}`;
+  els.actionFeedback.hidden = false;
 }
 
-function stopPolling() {
-  if (pollTimer !== null) {
-    clearInterval(pollTimer);
-    pollTimer = null;
+function safeHost(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
   }
 }
 
-function syncPolling(jobs) {
-  const hasActive = Array.isArray(jobs) && jobs.some((job) => ACTIVE_STATUSES.has(job.status));
-  if (hasActive && pollTimer === null) {
-    pollTimer = setInterval(() => {
-      void loadRecentJobs();
-    }, POLL_INTERVAL_MS);
-  } else if (!hasActive) {
-    stopPolling();
+function badgeForItem(item) {
+  if (
+    item.stream_type === "hls" ||
+    (item.delivery === "manifest_ffmpeg" && /\.m3u8(\?|$)/i.test(item.url || ""))
+  ) {
+    return { text: "HLS", cls: "badge-hls" };
   }
+  if (
+    item.stream_type === "dash" ||
+    (item.delivery === "manifest_ffmpeg" && /\.mpd(\?|$)/i.test(item.url || ""))
+  ) {
+    return { text: "DASH", cls: "badge-dash" };
+  }
+  if (item.media_kind === "video" && item.audio_url) {
+    return { text: "HD+AUDIO", cls: "badge-dash" };
+  }
+  if (item.media_kind === "video") {
+    return { text: "VIDEO", cls: "badge-video" };
+  }
+  if (item.media_kind === "audio") {
+    return { text: "AUDIO", cls: "badge-audio" };
+  }
+  return { text: "IMAGE", cls: "badge-image" };
 }
 
-function handleAuthFailure(message) {
-  setConnBadge("Lỗi token (401)", "err");
-  showFeedback(
-    els.settingsFeedback,
-    message || "Lỗi token (401). Vui lòng kiểm tra API Token và nhấn Lưu & Kiểm tra.",
-    "err",
-  );
-  els.settingsDetails.open = true;
+async function openCapture(items = []) {
+  if (!activeTab || !isHttpUrl(activeTab.url)) {
+    return;
+  }
+  let url;
+  try {
+    url = buildCaptureRedirectUrl({
+      sourceUrl: activeTab.url,
+      title: activeTab.title || null,
+      items,
+    });
+  } catch (err) {
+    showFeedback(err?.message || "Không thể tạo liên kết chuyển hướng.", "err");
+    return;
+  }
+
+  try {
+    const res = await ext.runtime.sendMessage({ action: "OPEN_CAPTURE_URL", url });
+    if (res?.ok) {
+      window.close();
+      return;
+    }
+    showFeedback(res?.error || "Không thể mở trang tải.", "err");
+  } catch (err) {
+    showFeedback(err?.message || "Lỗi giao tiếp extension.", "err");
+  }
 }
 
 function renderActiveTab(tab) {
   const url = typeof tab?.url === "string" ? tab.url : "";
+  const isHttp = isHttpUrl(url);
+  const isOwn = isOwnAppUrl(url);
   const platform = detectPlatform(url);
-  els.tabPlatform.textContent = platform;
-  els.tabPlatform.className = `pill pill-${platform}`;
+
+  if (platform !== "unknown") {
+    els.tabPlatform.textContent = platform;
+    els.tabPlatform.className = `pill pill-${platform}`;
+  } else if (isYoutubeUrl(url)) {
+    els.tabPlatform.textContent = "youtube";
+    els.tabPlatform.className = "pill pill-youtube";
+  } else if (isHttp) {
+    els.tabPlatform.textContent = safeHost(url) || "web";
+    els.tabPlatform.className = "pill pill-unknown";
+  } else {
+    els.tabPlatform.textContent = "unsupported";
+    els.tabPlatform.className = "pill pill-unknown";
+  }
+
   els.tabUrl.textContent = url || "Không đọc được URL tab hiện tại";
   els.tabUrl.title = url;
 
-  const downloadable = isHttpUrl(url);
-  els.btnDownloadTab.disabled = !downloadable;
-  if (!downloadable && url) {
-    showFeedback(els.actionFeedback, "Trang này không hỗ trợ tải (chỉ hỗ trợ http/https).", "info");
+  const canOpen = isHttp && !isOwn;
+  els.btnOpenPage.disabled = !canOpen;
+  if (isOwn) {
+    showFeedback("Bạn đang ở trang social-media-flexible.", "info");
+  } else if (!isHttp && url) {
+    showFeedback("Chỉ hỗ trợ các trang web http:// hoặc https://.", "info");
+  } else if (youtubeDetected || isYoutubeUrl(url)) {
+    showFeedback("Phát hiện YouTube — mở trang tải để VPS trích xuất bằng yt-dlp.", "info");
+    els.btnOpenPage.textContent = "Tải video YouTube (yt-dlp) ↗";
+  } else {
+    showFeedback("");
+    els.btnOpenPage.textContent = "Mở trang tải cho trang này ↗";
   }
 }
 
-function renderJobs(jobs) {
-  while (els.recentJobs.firstChild) {
-    els.recentJobs.removeChild(els.recentJobs.firstChild);
-  }
-
-  if (!Array.isArray(jobs) || jobs.length === 0) {
-    els.recentEmpty.hidden = false;
+function renderMediaList() {
+  els.mediaList.replaceChildren();
+  if (tabItems.length === 0) {
+    els.mediaSection.hidden = true;
     return;
   }
 
-  els.recentEmpty.hidden = true;
-  for (const job of jobs) {
-    const item = document.createElement("li");
-    item.className = "job-item";
+  els.mediaSection.hidden = false;
+  els.mediaHeading.textContent = `Media đã bắt (${tabItems.length})`;
+
+  const images = tabItems.filter((item) => item.media_kind === "image");
+  if (images.length >= 2) {
+    els.btnOpenAllImages.hidden = false;
+    els.btnOpenAllImages.textContent = `Tất cả ảnh (${images.length}) ↗`;
+  } else {
+    els.btnOpenAllImages.hidden = true;
+  }
+
+  for (const item of tabItems.slice(0, 30)) {
+    const li = document.createElement("li");
+    li.className = "media-item";
+
+    const meta = document.createElement("div");
+    meta.className = "media-meta";
 
     const top = document.createElement("div");
-    top.className = "job-top";
+    top.className = "media-top";
+    const badgeInfo = badgeForItem(item);
+    const badge = document.createElement("span");
+    badge.className = `kind-badge ${badgeInfo.cls}`;
+    badge.textContent = badgeInfo.text;
+    const label = document.createElement("span");
+    label.className = "media-label";
+    label.textContent = item.label || item.media_kind;
+    top.append(badge, label);
 
-    const title = document.createElement("span");
-    title.className = "job-title";
-    title.textContent = job.title || job.source_url || "Không có tiêu đề";
-    title.title = job.source_url || "";
+    const sub = document.createElement("div");
+    sub.className = "media-sub";
+    const parts = [];
+    const sizeText = formatBytesCompact(item.size_bytes);
+    if (sizeText) parts.push(sizeText);
+    if (item.width > 0 && item.height > 0) parts.push(`${item.width}×${item.height}`);
+    const host = safeHost(item.url);
+    if (host) parts.push(host);
+    sub.textContent = parts.join(" · ");
 
-    const status = document.createElement("span");
-    status.className = `job-status status-${job.status || "unknown"}`;
-    status.textContent = statusLabel(job.status);
+    meta.append(top, sub);
 
-    top.appendChild(title);
-    top.appendChild(status);
-    item.appendChild(top);
-
-    if (ACTIVE_STATUSES.has(job.status)) {
-      const progress = document.createElement("div");
-      progress.className = "job-progress";
-
-      const bar = document.createElement("div");
-      bar.className = "job-progress-bar";
-      const pct = Math.max(0, Math.min(100, Number(job.progress_percent) || 0));
-      bar.style.width = `${pct}%`;
-
-      progress.appendChild(bar);
-      item.appendChild(progress);
-    }
-
-    els.recentJobs.appendChild(item);
-  }
-}
-
-async function loadConfigIntoUi() {
-  const res = await sendBg({ action: "GET_CONFIG" });
-  if (res?.ok && res.config) {
-    els.inputServerUrl.value = res.config.serverUrl || "";
-    els.inputApiToken.value = res.config.apiToken || "";
-    els.chkCookies.checked = res.config.includeCookiesForPrivate !== false;
-    els.chkAutoDownload.checked = res.config.autoDownloadToDevice === true;
-    return res.config;
-  }
-  return {
-    serverUrl: "",
-    apiToken: "",
-    includeCookiesForPrivate: true,
-    autoDownloadToDevice: false,
-  };
-}
-
-async function checkServer() {
-  setConnBadge("Đang kiểm tra", "warn");
-  const res = await sendBg({ action: "CHECK_SERVER" });
-  if (res?.ok) {
-    const version = res.status?.version ? ` v${res.status.version}` : "";
-    setConnBadge(`Online${version}`, "ok");
-    return true;
-  }
-  if (res?.status === 401) {
-    handleAuthFailure(res.error);
-    return false;
-  }
-  setConnBadge("Offline", "err");
-  return false;
-}
-
-async function loadRecentJobs() {
-  const res = await sendBg({ action: "GET_RECENT_JOBS" });
-  if (res?.ok) {
-    renderJobs(res.jobs);
-    syncPolling(res.jobs);
-    return;
-  }
-  stopPolling();
-  if (res?.status === 401) {
-    handleAuthFailure(res.error);
-  }
-}
-
-async function onDownloadTab() {
-  if (!activeTab || !isHttpUrl(activeTab.url)) {
-    return;
-  }
-  els.btnDownloadTab.disabled = true;
-  showFeedback(els.actionFeedback, "Đang gửi yêu cầu...", "info");
-
-  try {
-    const res = await sendBg({
-      action: "SUBMIT_TAB_URL",
-      url: activeTab.url,
-      title: activeTab.title || null,
-      includeCookies: els.chkCookies.checked,
-      cookieStoreId: activeTab.cookieStoreId,
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-primary btn-sm";
+    btn.textContent = "Tải ↗";
+    btn.addEventListener("click", () => {
+      void openCapture([item]);
     });
 
-    if (res?.ok) {
-      showFeedback(els.actionFeedback, "Đã thêm vào hàng đợi tải.", "ok");
-      await loadRecentJobs();
-    } else if (res?.status === 401) {
-      showFeedback(els.actionFeedback, "Lỗi token (401). Kiểm tra Cài đặt kết nối.", "err");
-      handleAuthFailure(res.error);
-    } else {
-      showFeedback(els.actionFeedback, res?.error || "Không thể gửi tác vụ tới server.", "err");
-    }
-  } catch (err) {
-    showFeedback(els.actionFeedback, err?.message || "Lỗi kết nối extension.", "err");
-  } finally {
-    els.btnDownloadTab.disabled = !isHttpUrl(activeTab?.url);
-  }
-}
-
-async function onSaveSettings() {
-  let normalized;
-  try {
-    normalized = normalizeServerUrl(els.inputServerUrl.value);
-  } catch (err) {
-    showFeedback(els.settingsFeedback, err?.message || "Server URL không hợp lệ.", "err");
-    return;
-  }
-
-  const token = els.inputApiToken.value.trim();
-  if (!token) {
-    showFeedback(els.settingsFeedback, "API Token không được để trống.", "err");
-    return;
-  }
-
-  if (ext.permissions?.request) {
-    let granted = false;
-    try {
-      granted = await ext.permissions.request({ origins: [`${normalized}/*`] });
-    } catch (err) {
-      showFeedback(
-        els.settingsFeedback,
-        err?.message || "Không thể yêu cầu quyền truy cập tới domain HTTPS.",
-        "err",
-      );
-      return;
-    }
-    if (!granted) {
-      showFeedback(
-        els.settingsFeedback,
-        `Chưa được cấp quyền truy cập tới ${normalized}.`,
-        "err",
-      );
-      return;
-    }
-  }
-
-  els.btnSaveSettings.disabled = true;
-  showFeedback(els.settingsFeedback, "Đang lưu...", "info");
-
-  try {
-    const saveRes = await sendBg({
-      action: "SAVE_CONFIG",
-      config: {
-        serverUrl: normalized,
-        apiToken: token,
-        includeCookiesForPrivate: els.chkCookies.checked,
-        autoDownloadToDevice: els.chkAutoDownload.checked,
-      },
-    });
-    if (!saveRes?.ok) {
-      showFeedback(els.settingsFeedback, saveRes?.error || "Cấu hình không hợp lệ.", "err");
-      return;
-    }
-
-    els.inputServerUrl.value = saveRes.config.serverUrl;
-    els.inputApiToken.value = saveRes.config.apiToken;
-    els.btnOpenUi.disabled = false;
-    els.btnDownloadTab.disabled = !isHttpUrl(activeTab?.url);
-
-    const online = await checkServer();
-    if (online) {
-      showFeedback(els.settingsFeedback, "Đã lưu và kết nối thành công.", "ok");
-      await loadRecentJobs();
-    } else if (els.connBadge.textContent !== "Lỗi token (401)") {
-      showFeedback(els.settingsFeedback, "Đã lưu nhưng chưa kết nối được tới server.", "err");
-    }
-  } catch (err) {
-    showFeedback(els.settingsFeedback, err?.message || "Không thể lưu cấu hình.", "err");
-  } finally {
-    els.btnSaveSettings.disabled = false;
+    li.append(meta, btn);
+    els.mediaList.appendChild(li);
   }
 }
 
 async function init() {
-  els.btnOpenUi.addEventListener("click", () => {
-    void sendBg({ action: "OPEN_WEB_UI" });
+  els.btnOpenHome.addEventListener("click", async () => {
+    await ext.runtime.sendMessage({ action: "OPEN_HOME" });
+    window.close();
   });
-  els.btnDownloadTab.addEventListener("click", () => {
-    void onDownloadTab();
+
+  els.btnOpenPage.addEventListener("click", () => {
+    void openCapture([]);
   });
-  els.btnRefreshJobs.addEventListener("click", () => {
-    void loadRecentJobs();
+
+  els.btnOpenAllImages.addEventListener("click", () => {
+    const images = tabItems.filter((item) => item.media_kind === "image");
+    if (images.length > 0) {
+      void openCapture(images);
+    }
   });
-  els.btnSaveSettings.addEventListener("click", () => {
-    void onSaveSettings();
+
+  els.btnClearMedia.addEventListener("click", async () => {
+    if (!activeTab?.id) {
+      return;
+    }
+    tabItems = [];
+    youtubeDetected = false;
+    renderMediaList();
+    renderActiveTab(activeTab);
+    await ext.runtime.sendMessage({ action: "CLEAR_TAB_MEDIA", tabId: activeTab.id });
   });
-  els.chkAutoDownload.addEventListener("change", () => {
-    void sendBg({
-      action: "SAVE_CONFIG",
-      config: { autoDownloadToDevice: els.chkAutoDownload.checked },
-    });
-  });
-  window.addEventListener("unload", stopPolling);
 
   try {
     activeTab = await getActiveTab();
   } catch {
     activeTab = null;
   }
+
+  if (activeTab?.id && isHttpUrl(activeTab.url) && !isOwnAppUrl(activeTab.url)) {
+    try {
+      const res = await ext.runtime.sendMessage({
+        action: "GET_TAB_MEDIA",
+        tabId: activeTab.id,
+      });
+      if (res?.ok) {
+        tabItems = Array.isArray(res.items) ? res.items : [];
+        youtubeDetected = Boolean(res.youtubeDetected);
+      }
+    } catch {
+      // Ignore background read errors.
+    }
+  }
+
   renderActiveTab(activeTab);
-
-  const config = await loadConfigIntoUi();
-  if (!config.serverUrl || !config.apiToken) {
-    setConnBadge("Chưa cấu hình", "warn");
-    els.settingsDetails.open = true;
-    els.btnOpenUi.disabled = true;
-    els.btnDownloadTab.disabled = true;
-    showFeedback(
-      els.settingsFeedback,
-      "Nhập VPS Server URL (https://...) và API Token rồi nhấn Lưu & Kiểm tra.",
-      "info",
-    );
-    return;
-  }
-
-  els.btnOpenUi.disabled = false;
-  const online = await checkServer();
-  if (online) {
-    await loadRecentJobs();
-  }
+  renderMediaList();
 }
 
 void init();

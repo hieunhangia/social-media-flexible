@@ -777,28 +777,240 @@ a.job-url {
     flex: 1 1 100%;
   }
 
-  .job-output-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.job-expired {
-  font-size: 0.82rem;
-  color: var(--muted);
-  background: rgba(148, 163, 184, 0.08);
-  border: 1px dashed var(--border-strong);
-  border-radius: 6px;
-  padding: 8px 10px;
-}
-
-.job-actions {
+  .job-actions {
     justify-content: flex-start;
   }
 
   .job-output-row {
     flex-direction: column;
     align-items: flex-start;
+  }
+}
+
+/* Capture route (/capture) */
+.capture-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.capture-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.capture-source-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.capture-source-label {
+  font-size: 0.82rem;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.capture-mode-summary {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--info);
+  background: var(--info-bg);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: var(--radius-sm);
+  padding: 8px 11px;
+}
+
+.capture-items-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.capture-selection-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
+.capture-selection-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.capture-items-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 480px;
+  overflow-y: auto;
+}
+
+.capture-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  min-width: 0;
+}
+
+.capture-check {
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.capture-check input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--primary);
+}
+
+.capture-thumb-wrap {
+  width: 64px;
+  height: 64px;
+  border-radius: 6px;
+  overflow: hidden;
+  flex-shrink: 0;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-input);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.capture-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.capture-thumb-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #fff;
+  background: #334155;
+}
+
+.capture-thumb-fallback.stream-hls {
+  background: #d97706;
+}
+
+.capture-thumb-fallback.stream-dash {
+  background: #7c3aed;
+}
+
+.capture-thumb-fallback.kind-video {
+  background: #0284c7;
+}
+
+.capture-thumb-fallback.kind-audio {
+  background: #059669;
+}
+
+.capture-thumb-fallback.kind-image {
+  background: #0d9488;
+}
+
+.capture-item-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.capture-item-title {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.capture-item-url {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.74rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.capture-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.checkbox-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.88rem;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.checkbox-inline input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--primary);
+}
+
+.capture-cta-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.btn-lg {
+  padding: 10px 22px;
+  font-size: 0.96rem;
+  font-weight: 650;
+}
+
+@media (max-width: 720px) {
+  .capture-item {
+    align-items: flex-start;
+  }
+
+  .capture-thumb-wrap {
+    width: 52px;
+    height: 52px;
+  }
+
+  .capture-cta-group {
+    width: 100%;
+    margin-left: 0;
+    justify-content: flex-end;
+  }
+
+  .capture-cta-group .btn-lg {
+    width: 100%;
   }
 }

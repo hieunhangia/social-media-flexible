@@ -1,20 +1,11 @@
-export const DEFAULT_CONFIG = Object.freeze({
-  serverUrl: "",
-  apiToken: "",
-  includeCookiesForPrivate: true,
-  autoDownloadToDevice: false,
-});
+export const WEB_APP_ORIGIN = "https://social-media-flexible.hieunhangia.dpdns.org";
+export const CAPTURE_ROUTE_PATH = "/capture";
+export const CAPTURE_BASE_URL = `${WEB_APP_ORIGIN}${CAPTURE_ROUTE_PATH}`;
+export const MAX_REDIRECT_ITEMS = 50;
 
-const STATUS_LABELS = Object.freeze({
-  queued: "Đang chờ",
-  extracting: "Đang phân tích",
-  downloading: "Đang tải",
-  remuxing: "Đang ghép",
-  uploading: "Đang tải lên kho",
-  completed: "Hoàn thành",
-  failed: "Lỗi",
-  canceled: "Đã hủy",
-});
+const MAX_TITLE_CHARS = 300;
+const ALLOWED_MEDIA_KINDS = new Set(["video", "audio", "image"]);
+const ALLOWED_DELIVERIES = new Set(["direct_http", "manifest_ffmpeg"]);
 
 export function isHttpUrl(url) {
   if (typeof url !== "string") {
@@ -32,23 +23,36 @@ export function isHttpUrl(url) {
   }
 }
 
-export function normalizeServerUrl(raw) {
-  if (typeof raw !== "string" || !raw.trim()) {
-    throw new Error("Server URL không được để trống.");
+export function isOwnAppUrl(url) {
+  if (typeof url !== "string" || !url.trim()) {
+    return false;
   }
-  let parsed;
   try {
-    parsed = new URL(raw.trim());
+    return new URL(url.trim()).origin === WEB_APP_ORIGIN;
   } catch {
-    throw new Error("Server URL không hợp lệ.");
+    return false;
   }
-  if (parsed.username || parsed.password) {
-    throw new Error("Server URL không được chứa thông tin đăng nhập.");
+}
+
+export function isAllowedRedirectUrl(url) {
+  return isOwnAppUrl(url);
+}
+
+function extractNormalizedHost(url) {
+  if (typeof url !== "string") {
+    return "";
   }
-  if (parsed.protocol !== "https:" || !parsed.hostname) {
-    throw new Error("Chỉ chấp nhận VPS Server URL dùng giao thức https://.");
+  const trimmed = url.trim();
+  if (!trimmed) {
+    return "";
   }
-  return parsed.origin.replace(/\/+$/, "");
+  const schemeIdx = trimmed.indexOf("://");
+  const withoutScheme = schemeIdx >= 0 ? trimmed.slice(schemeIdx + 3) : trimmed;
+  const authority = withoutScheme.split(/[/?#\\]/, 1)[0] || "";
+  const atIdx = authority.lastIndexOf("@");
+  const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+  const host = hostPort.startsWith("[") ? hostPort : hostPort.split(":", 1)[0] || "";
+  return host.replace(/\.+$/, "").toLowerCase();
 }
 
 function matchesDomain(host, domain) {
@@ -56,26 +60,10 @@ function matchesDomain(host, domain) {
 }
 
 export function detectPlatform(url) {
-  if (typeof url !== "string") {
-    return "unknown";
-  }
-  const trimmed = url.trim();
-  if (!trimmed) {
-    return "unknown";
-  }
-
-  const schemeIdx = trimmed.indexOf("://");
-  const withoutScheme = schemeIdx >= 0 ? trimmed.slice(schemeIdx + 3) : trimmed;
-  const authority = withoutScheme.split(/[/?#\\]/, 1)[0] || "";
-  const atIdx = authority.lastIndexOf("@");
-  const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
-  const host = hostPort.startsWith("[") ? hostPort : hostPort.split(":", 1)[0] || "";
-  const normalized = host.replace(/\.+$/, "").toLowerCase();
-
+  const normalized = extractNormalizedHost(url);
   if (!normalized) {
     return "unknown";
   }
-
   if (
     matchesDomain(normalized, "facebook.com") ||
     matchesDomain(normalized, "fb.watch") ||
@@ -92,152 +80,171 @@ export function detectPlatform(url) {
   return "unknown";
 }
 
-export function cookieDomainsForUrl(url) {
-  switch (detectPlatform(url)) {
-    case "facebook":
-      return ["facebook.com"];
-    case "instagram":
-      return ["instagram.com"];
-    case "tiktok":
-      return ["tiktok.com", "tiktokcdn.com"];
-    default:
-      return [];
+export function isYoutubeUrl(url) {
+  const normalized = extractNormalizedHost(url);
+  if (!normalized) {
+    return false;
+  }
+  return matchesDomain(normalized, "youtube.com") || matchesDomain(normalized, "youtu.be");
+}
+
+export function computeRouteKey(url) {
+  try {
+    const parsed = new URL(url);
+    const idParts = [];
+    for (const key of ["v", "fbid", "story_fbid", "list"]) {
+      const val = parsed.searchParams.get(key);
+      if (val) {
+        idParts.push(`${key}=${val}`);
+      }
+    }
+    return `${parsed.origin}${parsed.pathname}${idParts.length ? `?${idParts.join("&")}` : ""}`;
+  } catch {
+    return String(url || "");
   }
 }
 
-export function toBackendCookieItems(browserCookies) {
-  if (!Array.isArray(browserCookies)) {
-    return [];
+export function formatBytesCompact(bytes) {
+  const num = Number(bytes);
+  if (!Number.isFinite(num) || num <= 0) {
+    return "";
   }
-  const deduped = new Map();
-  for (const c of browserCookies) {
-    if (!c || typeof c !== "object") {
-      continue;
-    }
-    const domain = typeof c.domain === "string" ? c.domain.trim() : "";
-    const name = typeof c.name === "string" ? c.name.trim() : "";
-    if (!domain || !name) {
-      continue;
-    }
-    const path = typeof c.path === "string" && c.path.length > 0 ? c.path : "/";
-    const value = typeof c.value === "string" ? c.value : String(c.value ?? "");
-    const secure = Boolean(c.secure);
-    const expires = Number.isFinite(c.expirationDate)
-      ? Math.max(0, Math.floor(c.expirationDate))
-      : 0;
-    const http_only = Boolean(c.httpOnly);
-
-    const key = `${domain}\0${path}\0${name}`;
-    deduped.set(key, {
-      domain,
-      name,
-      value,
-      path,
-      secure,
-      expires,
-      http_only,
-    });
+  const units = ["B", "KB", "MB", "GB"];
+  let value = num;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
   }
-  return Array.from(deduped.values());
+  const decimals = idx === 0 ? 0 : value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(decimals)} ${units[idx]}`;
 }
 
-export function buildDirectImagePayload(sourceUrl, mediaUrl, mediaKind, title) {
+export function encodeBase64Url(text) {
+  const encoder = new TextEncoder();
+  const bytes = encoder.encode(String(text ?? ""));
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export function decodeBase64Url(encoded) {
+  if (typeof encoded !== "string" || !encoded) {
+    throw new Error("Base64URL payload rỗng.");
+  }
+  if (!/^[A-Za-z0-9\-_]+$/.test(encoded)) {
+    throw new Error("Base64URL payload chứa ký tự không hợp lệ.");
+  }
+  const padded = encoded.replace(/-/g, "+").replace(/_/g, "/");
+  const mod = padded.length % 4;
+  if (mod === 1) {
+    throw new Error("Base64URL payload có độ dài không hợp lệ.");
+  }
+  const base64 = mod === 0 ? padded : padded + "=".repeat(4 - mod);
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
+
+function toNonNegInt(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;
+}
+
+function normalizeOptionalString(value, maxLen = 200) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  return trimmed.slice(0, maxLen);
+}
+
+function inferDeliveryFromItem(item) {
+  if (typeof item.delivery === "string" && ALLOWED_DELIVERIES.has(item.delivery)) {
+    return item.delivery;
+  }
+  const clean = item.url.split(/[?#]/, 1)[0].toLowerCase();
+  if (clean.endsWith(".m3u8") || clean.endsWith(".mpd")) {
+    return "manifest_ffmpeg";
+  }
+  return "direct_http";
+}
+
+export function buildCapturePayload({ sourceUrl, title = null, items = [] } = {}) {
   if (!isHttpUrl(sourceUrl)) {
     throw new Error("sourceUrl phải là URL http:// hoặc https:// hợp lệ.");
   }
-  if (!isHttpUrl(mediaUrl)) {
-    throw new Error("mediaUrl phải là URL http:// hoặc https:// hợp lệ.");
-  }
-  const normalizedKind = typeof mediaKind === "string" && mediaKind.trim()
-    ? mediaKind.trim()
-    : "image";
-  const normalizedTitle =
-    typeof title === "string" && title.trim().length > 0 ? title.trim() : null;
+  const normalizedSource = sourceUrl.trim();
+  const normalizedTitle = normalizeOptionalString(title, MAX_TITLE_CHARS);
+  const platform = detectPlatform(normalizedSource);
 
-  return {
-    source_url: sourceUrl,
-    title: normalizedTitle,
-    direct_items: [
-      {
-        url: mediaUrl,
-        audio_url: null,
-        filename_hint: null,
-        media_kind: normalizedKind,
-        headers: {
-          Referer: sourceUrl,
-        },
-      },
-    ],
-  };
-}
+  const normalizedItems = [];
+  if (Array.isArray(items)) {
+    for (const raw of items) {
+      if (normalizedItems.length >= MAX_REDIRECT_ITEMS) {
+        break;
+      }
+      if (!raw || typeof raw !== "object" || !isHttpUrl(raw.url)) {
+        continue;
+      }
+      const mediaKind =
+        typeof raw.media_kind === "string" && ALLOWED_MEDIA_KINDS.has(raw.media_kind)
+          ? raw.media_kind
+          : "video";
+      const audioUrl = raw.audio_url && isHttpUrl(raw.audio_url) ? raw.audio_url.trim() : null;
+      const delivery = inferDeliveryFromItem({ ...raw, url: raw.url.trim() });
+      const mimeType = normalizeOptionalString(raw.mime_type, 100);
+      const sizeBytes = toNonNegInt(raw.size_bytes);
+      const width = toNonNegInt(raw.width);
+      const height = toNonNegInt(raw.height);
+      const filenameHint = normalizeOptionalString(raw.filename_hint, 180);
+      const referer = raw.referer && isHttpUrl(raw.referer) ? raw.referer.trim() : null;
+      const origin = raw.origin && isHttpUrl(raw.origin) ? raw.origin.trim() : null;
+      const label =
+        normalizeOptionalString(raw.label, 100) ||
+        (mediaKind === "video"
+          ? `${height > 0 ? `${height}p` : delivery === "manifest_ffmpeg" ? "Stream" : "Video"}${audioUrl ? " HD+AUDIO" : ""}`
+          : mediaKind === "audio"
+            ? "Audio"
+            : width > 0 && height > 0
+              ? `${width}×${height}`
+              : "Image");
 
-export function sanitizeDownloadFilename(raw, fallback = "media") {
-  if (typeof raw !== "string") {
-    return fallback;
-  }
-  const parts = raw.split(/[\\/]/);
-  let name = parts[parts.length - 1] || "";
-  // eslint-disable-next-line no-control-regex
-  name = name.replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, "");
-  name = name.trim().replace(/^\.+/, "").trim();
-  name = name.replace(/\s+/g, "_").replace(/^\.+/, "").slice(0, 120);
-  return name || fallback;
-}
-
-export function buildServerDownloadTarget(serverUrl, job) {
-  try {
-    normalizeServerUrl(serverUrl);
-  } catch {
-    return null;
-  }
-  const jobId =
-    job && job.id !== undefined && job.id !== null ? String(job.id).trim() : "";
-  const outputFiles = Array.isArray(job?.output_files) ? job.output_files : [];
-  if (!jobId || outputFiles.length === 0) {
-    return null;
-  }
-  if (Number.isFinite(job?.expires_at_ms) && Date.now() >= job.expires_at_ms) {
-    return null;
-  }
-
-  const encodedId = encodeURIComponent(jobId);
-
-  if (outputFiles.length === 1) {
-    return {
-      linkPath: `/api/jobs/${encodedId}/files/0/link`,
-      filename: sanitizeDownloadFilename(outputFiles[0]?.filename || "media", "media"),
-    };
-  }
-
-  const stem = sanitizeDownloadFilename(job.title || "album", "album");
-  const filename = stem.toLowerCase().endsWith(".zip") ? stem : `${stem}.zip`;
-  return {
-    linkPath: `/api/jobs/${encodedId}/archive/link`,
-    filename,
-  };
-}
-
-export function resolveDownloadUrl(serverUrl, rawUrl) {
-  let normalizedServerUrl;
-  try {
-    normalizedServerUrl = normalizeServerUrl(serverUrl);
-  } catch {
-    return null;
-  }
-  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
-    return null;
-  }
-  try {
-    const parsed = new URL(rawUrl.trim(), `${normalizedServerUrl}/`);
-    if (parsed.protocol !== "https:") {
-      return null;
+      normalizedItems.push({
+        url: raw.url.trim(),
+        audio_url: audioUrl,
+        media_kind: mediaKind,
+        delivery,
+        mime_type: mimeType,
+        size_bytes: sizeBytes,
+        width,
+        height,
+        label,
+        filename_hint: filenameHint,
+        referer,
+        origin,
+      });
     }
-    return parsed.toString();
-  } catch {
-    return null;
   }
+
+  return {
+    source_url: normalizedSource,
+    title: normalizedTitle,
+    platform,
+    items: normalizedItems,
+  };
 }
 
-export function statusLabel(status) {
-  return STATUS_LABELS[status] || String(status || "Không rõ");
+export function buildCaptureRedirectUrl({ sourceUrl, title = null, items = [] } = {}) {
+  const payload = buildCapturePayload({ sourceUrl, title, items });
+  const encoded = encodeBase64Url(JSON.stringify(payload));
+  return `${CAPTURE_BASE_URL}#payload=${encoded}`;
 }

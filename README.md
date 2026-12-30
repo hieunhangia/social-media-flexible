@@ -66,7 +66,11 @@ docker compose up -d --build
 
 - **Chrome / Edge / Brave:** `chrome://extensions` → bật **Developer mode** → **Load unpacked** → chọn thư mục `extension/`.
 - **Firefox (128+):** `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** → chọn `extension/manifest.json`.
-- Nhập **Server URL** (`https://<tên-miền-của-bạn>`) và `API_TOKEN`. Khi bật **Tự động tải về thiết bị**, extension sẽ tự gọi API lấy link tạm 1 tiếng rồi tải về mà **không gắn `API_TOKEN` vào lịch sử tải của trình duyệt**.
+- Extension hoạt động **không cần cấu hình** theo cơ chế **IDM Media Sniffer 3 lớp trên mọi trang web (`http://*/*`, `https://*/*`)**:
+  1. Bắt thụ động stream HLS (`.m3u8`), DASH (`.mpd`), video/audio trực tiếp (đọc dung lượng thật qua `Content-Range`) bằng `webRequest` mà không đọc `Cookie`/`Authorization`.
+  2. Phân tích sâu JSON/GraphQL trên Facebook, Instagram, TikTok (ghép sẵn cặp DASH HD+AUDIO, album ảnh gốc).
+  3. Hiển thị thanh nổi kiểu IDM trên `<video>` và danh sách gọn ở góc dưới phải (tự ẩn khi chưa bắt được media).
+- Khi bấm tải từ thanh nổi, drawer, popup hoặc menu chuột phải, extension sẽ chuyển hướng sang `https://social-media-flexible.hieunhangia.dpdns.org/capture#payload=...` để xem trước đầy đủ thông tin media và bấm **Tải ngay** (dùng chung `API_TOKEN` lưu trên trình duyệt của trang web).
 
 ## Chạy kiểm thử
 

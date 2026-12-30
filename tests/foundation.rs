@@ -400,36 +400,12 @@ async fn auth_middleware_enforces_token_on_system_status() {
 }
 
 #[tokio::test]
-async fn cors_allows_extensions_and_denies_loopback_by_default() {
+async fn cors_denies_extensions_and_loopback_by_default() {
     let app = social_media_flexible::build_router(test_state("tok"));
 
-    for origin in ["chrome-extension://abcdef", "moz-extension://12345"] {
-        let res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::OPTIONS)
-                    .uri("/api/system/status")
-                    .header(header::ORIGIN, origin)
-                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
-                    .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
-                    .body(Body::empty())
-                    .expect("req"),
-            )
-            .await
-            .expect("res");
-        let allow = res
-            .headers()
-            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-            .and_then(|v| v.to_str().ok());
-        assert_eq!(
-            allow,
-            Some(origin),
-            "expected origin {origin} to be allowed"
-        );
-    }
-
     for origin in [
+        "chrome-extension://abcdef",
+        "moz-extension://12345",
         "http://127.0.0.1:8787",
         "http://127.0.0.1",
         "http://localhost:3000",

@@ -177,7 +177,6 @@ function buildCandidate({
   qualityScore = 0,
   filenameHint = null,
   label = "",
-  referer = "",
 }) {
   if (!isHttpUrl(url)) {
     return null;
@@ -196,14 +195,20 @@ function buildCandidate({
   return {
     id: makeCandidateId(mediaKind, url, validAudio),
     media_kind: mediaKind,
+    delivery: "direct_http",
+    stream_type: validAudio ? "dash_pair" : "direct",
     url,
     audio_url: validAudio,
     width: w,
     height: h,
+    size_bytes: 0,
+    mime_type: null,
     qualityScore: Number.isFinite(qualityScore) ? qualityScore : 0,
-    filename_hint: typeof filenameHint === "string" && filenameHint.trim() ? filenameHint.trim() : null,
+    filename_hint:
+      typeof filenameHint === "string" && filenameHint.trim() ? filenameHint.trim() : null,
     label: computedLabel,
-    headers: { Referer: referer },
+    source: "page",
+    detectedAt: Date.now(),
   };
 }
 
@@ -267,7 +272,7 @@ function pushCandidate(out, candidate) {
   }
 }
 
-function extractFacebookNode(node, referer, out) {
+function extractFacebookNode(node, out) {
   for (const dashField of ["dash_manifest", "dash_manifest_xml_string"]) {
     if (typeof node[dashField] === "string" && node[dashField].includes("<")) {
       const parsed = parseDashManifest(node[dashField]);
@@ -284,7 +289,6 @@ function extractFacebookNode(node, referer, out) {
             height: parsed.height,
             qualityScore,
             label,
-            referer,
           }),
         );
       }
@@ -310,7 +314,6 @@ function extractFacebookNode(node, referer, out) {
             height: parsed.height,
             qualityScore,
             label,
-            referer,
           }),
         );
       }
@@ -334,7 +337,6 @@ function extractFacebookNode(node, referer, out) {
           url: item.progressive_url,
           qualityScore: isHd ? 720 * 1000 + 150000 : 480 * 1000,
           label: isHd ? "HD Video" : "SD Video",
-          referer,
         }),
       );
     }
@@ -349,7 +351,6 @@ function extractFacebookNode(node, referer, out) {
           url: node[hdField],
           qualityScore: 720 * 1000 + 100000,
           label: "HD Video",
-          referer,
         }),
       );
     }
@@ -364,7 +365,6 @@ function extractFacebookNode(node, referer, out) {
           url: node[sdField],
           qualityScore: 480 * 1000,
           label: "SD Video",
-          referer,
         }),
       );
     }
@@ -392,13 +392,12 @@ function extractFacebookNode(node, referer, out) {
         width,
         height,
         qualityScore: areaScore,
-        referer,
       }),
     );
   }
 }
 
-function extractInstagramNode(node, referer, out) {
+function extractInstagramNode(node, out) {
   if (typeof node.video_dash_manifest === "string" && node.video_dash_manifest.includes("<")) {
     const parsed = parseDashManifest(node.video_dash_manifest);
     if (parsed) {
@@ -414,7 +413,6 @@ function extractInstagramNode(node, referer, out) {
           height: parsed.height,
           qualityScore,
           label,
-          referer,
         }),
       );
     }
@@ -430,11 +428,7 @@ function extractInstagramNode(node, referer, out) {
       const height = toPositiveInt(item.height);
       const area = width * height;
       const bandwidth = toFiniteNumber(item.bandwidth);
-      if (
-        !best ||
-        area > best.area ||
-        (area === best.area && bandwidth > best.bandwidth)
-      ) {
+      if (!best || area > best.area || (area === best.area && bandwidth > best.bandwidth)) {
         best = { url: item.url, width, height, area, bandwidth };
       }
     }
@@ -450,7 +444,6 @@ function extractInstagramNode(node, referer, out) {
           height: best.height,
           qualityScore,
           label: best.height > 0 ? `${best.height}p Video` : "Video",
-          referer,
         }),
       );
     }
@@ -482,7 +475,6 @@ function extractInstagramNode(node, referer, out) {
           width: best.width,
           height: best.height,
           qualityScore: best.area > 0 ? best.area : 1000,
-          referer,
         }),
       );
     }
@@ -513,7 +505,6 @@ function extractInstagramNode(node, referer, out) {
           width: best.width,
           height: best.height,
           qualityScore: best.area > 0 ? best.area : 1000,
-          referer,
         }),
       );
     }
@@ -535,7 +526,6 @@ function extractInstagramNode(node, referer, out) {
           width,
           height,
           qualityScore: width > 0 && height > 0 ? width * height : 1000,
-          referer,
         }),
       );
     }
@@ -553,13 +543,12 @@ function extractInstagramNode(node, referer, out) {
         height,
         qualityScore: (height || 720) * 1000 + 100000,
         label: height > 0 ? `${height}p Video` : "Video",
-        referer,
       }),
     );
   }
 }
 
-function extractTiktokNode(node, referer, out) {
+function extractTiktokNode(node, out) {
   if (Array.isArray(node.bitrateInfo) && node.bitrateInfo.length > 0) {
     let best = null;
     for (const item of node.bitrateInfo) {
@@ -590,7 +579,6 @@ function extractTiktokNode(node, referer, out) {
           height: best.height,
           qualityScore,
           label: best.height > 0 ? `${best.height}p Video` : "HD Video",
-          referer,
         }),
       );
     }
@@ -617,7 +605,6 @@ function extractTiktokNode(node, referer, out) {
           : height > 0
             ? `${height}p Download`
             : "Video (DL)",
-        referer,
       }),
     );
   }
@@ -640,19 +627,14 @@ function extractTiktokNode(node, referer, out) {
           width,
           height,
           qualityScore: width > 0 && height > 0 ? width * height : 1000,
-          referer,
         }),
       );
     }
   }
 }
 
-export function extractMediaFromJsonText(platform, rawText, pageUrl) {
-  if (
-    platform !== "facebook" &&
-    platform !== "instagram" &&
-    platform !== "tiktok"
-  ) {
+export function extractMediaFromJsonText(platform, rawText) {
+  if (platform !== "facebook" && platform !== "instagram" && platform !== "tiktok") {
     return [];
   }
   const docs = parseJsonDocuments(rawText);
@@ -660,7 +642,6 @@ export function extractMediaFromJsonText(platform, rawText, pageUrl) {
     return [];
   }
 
-  const referer = typeof pageUrl === "string" ? pageUrl : "";
   const visited = new WeakSet();
   const extracted = [];
 
@@ -681,11 +662,11 @@ export function extractMediaFromJsonText(platform, rawText, pageUrl) {
     }
 
     if (platform === "facebook") {
-      extractFacebookNode(value, referer, extracted);
+      extractFacebookNode(value, extracted);
     } else if (platform === "instagram") {
-      extractInstagramNode(value, referer, extracted);
+      extractInstagramNode(value, extracted);
     } else if (platform === "tiktok") {
-      extractTiktokNode(value, referer, extracted);
+      extractTiktokNode(value, extracted);
     }
 
     for (const key of Object.keys(value)) {
@@ -724,7 +705,10 @@ export function mergeCandidates(existing, incoming, maxItems = 120) {
     }
     const prevScore = Number.isFinite(prev.qualityScore) ? prev.qualityScore : 0;
     const nextScore = Number.isFinite(item.qualityScore) ? item.qualityScore : 0;
-    if (nextScore > prevScore || (nextScore === prevScore && candidateArea(item) > candidateArea(prev))) {
+    if (
+      nextScore > prevScore ||
+      (nextScore === prevScore && candidateArea(item) > candidateArea(prev))
+    ) {
       byKey.set(key, item);
     }
   };
@@ -745,38 +729,6 @@ export function mergeCandidates(existing, incoming, maxItems = 120) {
     return result.slice(result.length - limit);
   }
   return result;
-}
-
-export function toDirectMediaItems(candidates, sourceUrl) {
-  if (!Array.isArray(candidates)) {
-    return [];
-  }
-  const safeSourceUrl = typeof sourceUrl === "string" ? sourceUrl : "";
-  const items = [];
-  for (const c of candidates) {
-    if (!c || typeof c !== "object" || !isHttpUrl(c.url)) {
-      continue;
-    }
-    const audioUrl = c.audio_url && isHttpUrl(c.audio_url) ? c.audio_url : null;
-    const filenameHint =
-      typeof c.filename_hint === "string" && c.filename_hint.trim().length > 0
-        ? c.filename_hint.trim()
-        : null;
-    const mediaKind = c.media_kind === "video" ? "video" : "image";
-    const extraHeaders = c.headers && typeof c.headers === "object" ? c.headers : {};
-    const headers = { Referer: safeSourceUrl, ...extraHeaders };
-    if (!headers.Referer && safeSourceUrl) {
-      headers.Referer = safeSourceUrl;
-    }
-    items.push({
-      url: c.url,
-      audio_url: audioUrl,
-      filename_hint: filenameHint,
-      media_kind: mediaKind,
-      headers,
-    });
-  }
-  return items;
 }
 
 export function isCapturableImgCandidate({ src, naturalWidth, naturalHeight } = {}) {

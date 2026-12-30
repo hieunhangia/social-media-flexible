@@ -11,19 +11,15 @@
 
   const MSG_SOURCE = "smf-page-hook";
   const READY_SOURCE = "smf-content-ready";
-  const MAX_DRAWER_ITEMS = 25;
-  const MIN_VIDEO_DIM = 180;
-  const NAV_POLL_MS = 1500;
-  const FEEDBACK_RESET_MS = 2000;
+  const MAX_VISIBLE_ITEMS = 30;
+  const MIN_VIDEO_WIDTH = 180;
+  const MIN_VIDEO_HEIGHT = 120;
+  const NAV_POLL_MS = 1200;
 
   const SHADOW_CSS = `
     :host {
       all: initial;
-      position: fixed;
-      right: 16px;
-      bottom: 16px;
-      z-index: 2147483646;
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       color: #f1f5f9;
       font-size: 13px;
       line-height: 1.4;
@@ -32,35 +28,176 @@
     * {
       box-sizing: border-box;
     }
-    .smf-wrap {
+    .hidden {
+      display: none !important;
+    }
+
+    /* IDM-style Floating Video Player Bar */
+    .smf-video-bar-wrap {
+      position: fixed;
+      z-index: 2147483647;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
+      pointer-events: none;
+    }
+    .smf-video-bar {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: stretch;
+      border-radius: 8px;
+      overflow: hidden;
+      background: rgba(15, 23, 42, 0.94);
+      border: 1px solid rgba(59, 130, 246, 0.6);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+      backdrop-filter: blur(8px);
+    }
+    .smf-video-bar-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: none;
+      background: transparent;
+      color: #f8fafc;
+      font-size: 12px;
+      font-weight: 650;
+      padding: 7px 11px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .smf-video-bar-btn:hover {
+      background: rgba(37, 99, 235, 0.9);
+    }
+    .smf-video-bar-btn.smf-yt {
+      background: rgba(220, 38, 38, 0.16);
+    }
+    .smf-video-bar-btn.smf-yt:hover {
+      background: rgba(220, 38, 38, 0.85);
+    }
+    .smf-video-bar-dismiss {
+      border: none;
+      border-left: 1px solid rgba(148, 163, 184, 0.25);
+      background: transparent;
+      color: #94a3b8;
+      font-size: 14px;
+      padding: 0 8px;
+      cursor: pointer;
+      line-height: 1;
+    }
+    .smf-video-bar-dismiss:hover {
+      color: #f8fafc;
+      background: rgba(148, 163, 184, 0.18);
+    }
+    .smf-video-menu {
+      pointer-events: auto;
+      width: 320px;
+      max-height: 300px;
+      overflow-y: auto;
+      background: rgba(15, 23, 42, 0.96);
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      border-radius: 10px;
+      padding: 6px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .smf-menu-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 7px;
+      background: #1e293b;
+      color: #f1f5f9;
+      padding: 7px 9px;
+      font-size: 12px;
+      cursor: pointer;
+      text-align: left;
+    }
+    .smf-menu-item:hover {
+      background: #2563eb;
+      border-color: #60a5fa;
+    }
+    .smf-menu-left {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .smf-menu-text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 550;
+    }
+    .smf-menu-right {
+      flex-shrink: 0;
+      font-size: 11px;
+      color: #cbd5e1;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Bottom-Right Compact Pill & Drawer */
+    .smf-corner-wrap {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 2147483646;
       display: flex;
       flex-direction: column;
       align-items: flex-end;
       gap: 8px;
       pointer-events: none;
     }
+    .smf-pill-group {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: stretch;
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid rgba(59, 130, 246, 0.55);
+      background: rgba(15, 23, 42, 0.94);
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+    }
     .smf-pill {
       pointer-events: auto;
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      padding: 8px 14px;
-      border-radius: 999px;
-      border: 1px solid rgba(148, 163, 184, 0.35);
-      background: #0f172a;
+      padding: 8px 13px;
+      border: none;
+      background: transparent;
       color: #f8fafc;
       font-size: 12px;
       font-weight: 700;
       cursor: pointer;
-      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
     }
     .smf-pill:hover {
+      background: rgba(37, 99, 235, 0.85);
+    }
+    .smf-pill-toggle {
+      pointer-events: auto;
+      border: none;
+      border-left: 1px solid rgba(148, 163, 184, 0.28);
+      background: transparent;
+      color: #cbd5e1;
+      font-size: 12px;
+      padding: 0 10px;
+      cursor: pointer;
+    }
+    .smf-pill-toggle:hover {
       background: #1e293b;
-      border-color: #60a5fa;
+      color: #f8fafc;
     }
     .smf-drawer {
       pointer-events: auto;
-      width: 320px;
+      width: 340px;
       max-height: 440px;
       display: flex;
       flex-direction: column;
@@ -69,9 +206,6 @@
       border-radius: 12px;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
       overflow: hidden;
-    }
-    .smf-drawer.hidden {
-      display: none;
     }
     .smf-header {
       display: flex;
@@ -114,6 +248,7 @@
       font-size: 11px;
       font-weight: 600;
       cursor: pointer;
+      white-space: nowrap;
     }
     .smf-btn:hover {
       background: #334155;
@@ -126,28 +261,12 @@
     .smf-btn-primary:hover {
       background: #1d4ed8;
     }
-    .smf-btn-ok {
-      background: #16a34a;
-      border-color: #22c55e;
-      color: #ffffff;
-    }
-    .smf-btn-err {
-      background: #dc2626;
-      border-color: #ef4444;
-      color: #ffffff;
-    }
     .smf-list {
       overflow-y: auto;
       padding: 8px 10px;
       display: flex;
       flex-direction: column;
       gap: 6px;
-    }
-    .smf-empty {
-      color: #94a3b8;
-      font-size: 12px;
-      text-align: center;
-      padding: 16px 8px;
     }
     .smf-item {
       display: flex;
@@ -163,17 +282,34 @@
       min-width: 0;
       flex: 1;
       display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .smf-item-top {
+      display: flex;
       align-items: center;
       gap: 6px;
+      min-width: 0;
+    }
+    .smf-item-sub {
+      font-size: 10px;
+      color: #94a3b8;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     .smf-badge {
       flex-shrink: 0;
       font-size: 10px;
       font-weight: 700;
-      padding: 2px 5px;
+      padding: 1px 5px;
       border-radius: 4px;
       background: #334155;
       color: #e2e8f0;
+    }
+    .smf-badge-hls {
+      background: #d97706;
+      color: #ffffff;
     }
     .smf-badge-dash {
       background: #7c3aed;
@@ -181,6 +317,10 @@
     }
     .smf-badge-video {
       background: #0284c7;
+      color: #ffffff;
+    }
+    .smf-badge-audio {
+      background: #059669;
       color: #ffffff;
     }
     .smf-badge-image {
@@ -196,90 +336,105 @@
     }
   `;
 
-  function computeRouteKey(url) {
-    try {
-      const parsed = new URL(url);
-      const idParts = [];
-      for (const key of ["v", "fbid", "story_fbid"]) {
-        const val = parsed.searchParams.get(key);
-        if (val) {
-          idParts.push(`${key}=${val}`);
-        }
-      }
-      return `${parsed.origin}${parsed.pathname}${idParts.length ? `?${idParts.join("&")}` : ""}`;
-    } catch {
-      return String(url || "");
+  function badgeInfoForCandidate(c) {
+    if (c.stream_type === "hls" || (c.delivery === "manifest_ffmpeg" && /\.m3u8(\?|$)/i.test(c.url || ""))) {
+      return { text: "HLS", cls: "smf-badge-hls" };
     }
+    if (c.stream_type === "dash" || (c.delivery === "manifest_ffmpeg" && /\.mpd(\?|$)/i.test(c.url || ""))) {
+      return { text: "DASH", cls: "smf-badge-dash" };
+    }
+    if (c.media_kind === "video" && c.audio_url) {
+      return { text: "HD+AUDIO", cls: "smf-badge-dash" };
+    }
+    if (c.media_kind === "video") {
+      return { text: "VIDEO", cls: "smf-badge-video" };
+    }
+    if (c.media_kind === "audio") {
+      return { text: "AUDIO", cls: "smf-badge-audio" };
+    }
+    return { text: "IMAGE", cls: "smf-badge-image" };
   }
 
-  function applyTempButtonFeedback(btn, ok, defaultText, useDataAttr = false) {
-    const prevTimer = Number(btn.dataset.smfTimer || 0);
-    if (prevTimer) {
-      window.clearTimeout(prevTimer);
+  function safeHost(url) {
+    try {
+      return new URL(url).hostname;
+    } catch {
+      return "";
     }
-    btn.textContent = ok ? "✓ Đã gửi" : "Lỗi";
-    if (useDataAttr) {
-      btn.setAttribute("data-smf-state", ok ? "ok" : "err");
-    } else {
-      btn.classList.remove("smf-btn-ok", "smf-btn-err");
-      btn.classList.add(ok ? "smf-btn-ok" : "smf-btn-err");
-    }
-    const timer = window.setTimeout(() => {
-      btn.textContent = defaultText;
-      if (useDataAttr) {
-        btn.removeAttribute("data-smf-state");
-      } else {
-        btn.classList.remove("smf-btn-ok", "smf-btn-err");
-      }
-      delete btn.dataset.smfTimer;
-    }, FEEDBACK_RESET_MS);
-    btn.dataset.smfTimer = String(timer);
   }
 
   (async () => {
-    const [{ ext }, { detectPlatform, isHttpUrl }, parser] = await Promise.all([
+    const [{ ext }, shared, parser, sniffer] = await Promise.all([
       import(bootstrapExt.runtime.getURL("browser-api.js")),
       import(bootstrapExt.runtime.getURL("shared.js")),
       import(bootstrapExt.runtime.getURL("capture-parser.js")),
+      import(bootstrapExt.runtime.getURL("media-sniffer.js")),
     ]);
 
     const {
-      extractMediaFromJsonText,
-      mergeCandidates,
-      toDirectMediaItems,
-      isCapturableImgCandidate,
-    } = parser;
+      buildCaptureRedirectUrl,
+      computeRouteKey,
+      detectPlatform,
+      formatBytesCompact,
+      isHttpUrl,
+      isOwnAppUrl,
+      isYoutubeUrl,
+    } = shared;
+
+    if (isOwnAppUrl(location.href)) {
+      return;
+    }
+
+    const { extractMediaFromJsonText, isCapturableImgCandidate } = parser;
+    const { mergeMediaCandidates } = sniffer;
 
     let platform = detectPlatform(location.href);
     let captured = [];
+    let youtubeDetected = isYoutubeUrl(location.href);
     let lastUrl = location.href;
     let lastRouteKey = computeRouteKey(location.href);
     let drawerOpen = false;
-    let hoveredMediaEl = null;
+    let videoMenuOpen = false;
+    let videoBarDismissed = false;
+    let activeVideoEl = null;
+    let hoveredImgEl = null;
     let hoverRafPending = false;
     let pendingPoint = null;
-    let hoverBusy = false;
 
-    async function sendAction(payload) {
+    async function openCapture({ sourceUrl = location.href, title = document.title, items = [] } = {}) {
+      let redirectUrl;
       try {
-        const res = await ext.runtime.sendMessage(payload);
-        return Boolean(res && res.ok);
+        redirectUrl = buildCaptureRedirectUrl({ sourceUrl, title, items });
       } catch {
-        return false;
+        return;
       }
+      try {
+        const res = await ext.runtime.sendMessage({
+          action: "OPEN_CAPTURE_URL",
+          url: redirectUrl,
+        });
+        if (res?.ok) {
+          return;
+        }
+      } catch {
+        // Fallback if service worker is waking or extension reloaded.
+      }
+      window.open(redirectUrl, "_blank", "noopener,noreferrer");
     }
 
-    function candidateBadgeInfo(c) {
-      if (c.media_kind === "video" && c.audio_url) {
-        return { text: "HD+AUDIO", cls: "smf-badge-dash" };
+    function reportPageMedia(newItems) {
+      if (!Array.isArray(newItems) || newItems.length === 0) {
+        return;
       }
-      if (c.media_kind === "video") {
-        return { text: "VIDEO", cls: "smf-badge-video" };
-      }
-      return { text: "IMAGE", cls: "smf-badge-image" };
+      captured = mergeMediaCandidates(captured, newItems);
+      renderCornerUi();
+      renderVideoBar();
+      void ext.runtime
+        .sendMessage({ action: "REPORT_PAGE_MEDIA", items: newItems })
+        .catch(() => {});
     }
 
-    // --- Shadow DOM Floating Launcher & Drawer ---
+    // --- Shadow DOM Host ---
     const host = document.createElement("div");
     host.id = "smf-shadow-host";
     const shadow = host.attachShadow({ mode: "open" });
@@ -288,8 +443,33 @@
     styleEl.textContent = SHADOW_CSS;
     shadow.appendChild(styleEl);
 
-    const wrap = document.createElement("div");
-    wrap.className = "smf-wrap";
+    // 1. IDM-Style Video Player Floating Bar
+    const videoBarWrap = document.createElement("div");
+    videoBarWrap.className = "smf-video-bar-wrap hidden";
+
+    const videoBar = document.createElement("div");
+    videoBar.className = "smf-video-bar";
+
+    const videoBarBtn = document.createElement("button");
+    videoBarBtn.type = "button";
+    videoBarBtn.className = "smf-video-bar-btn";
+
+    const videoBarDismiss = document.createElement("button");
+    videoBarDismiss.type = "button";
+    videoBarDismiss.className = "smf-video-bar-dismiss";
+    videoBarDismiss.textContent = "×";
+    videoBarDismiss.setAttribute("aria-label", "Ẩn thanh tải video");
+
+    videoBar.append(videoBarBtn, videoBarDismiss);
+
+    const videoMenu = document.createElement("div");
+    videoMenu.className = "smf-video-menu hidden";
+
+    videoBarWrap.append(videoBar, videoMenu);
+
+    // 2. Bottom-Right Compact Media Pill & Drawer
+    const cornerWrap = document.createElement("div");
+    cornerWrap.className = "smf-corner-wrap hidden";
 
     const drawer = document.createElement("div");
     drawer.className = "smf-drawer hidden";
@@ -309,170 +489,64 @@
     const actionsBar = document.createElement("div");
     actionsBar.className = "smf-actions";
 
-    const downloadAllImagesBtn = document.createElement("button");
-    downloadAllImagesBtn.type = "button";
-    downloadAllImagesBtn.className = "smf-btn smf-btn-primary";
-    downloadAllImagesBtn.style.display = "none";
+    const openAllImagesBtn = document.createElement("button");
+    openAllImagesBtn.type = "button";
+    openAllImagesBtn.className = "smf-btn smf-btn-primary hidden";
 
-    const downloadPageBtn = document.createElement("button");
-    downloadPageBtn.type = "button";
-    downloadPageBtn.className = "smf-btn";
-    downloadPageBtn.textContent = "Tải trang (yt-dlp)";
+    const openPageBtn = document.createElement("button");
+    openPageBtn.type = "button";
+    openPageBtn.className = "smf-btn";
+    openPageBtn.textContent = "Mở link trang ↗";
 
     const clearBtn = document.createElement("button");
     clearBtn.type = "button";
     clearBtn.className = "smf-btn";
     clearBtn.textContent = "Xóa DS";
 
-    actionsBar.append(downloadAllImagesBtn, downloadPageBtn, clearBtn);
+    actionsBar.append(openAllImagesBtn, openPageBtn, clearBtn);
 
     const listEl = document.createElement("div");
     listEl.className = "smf-list";
 
     drawer.append(header, actionsBar, listEl);
 
+    const pillGroup = document.createElement("div");
+    pillGroup.className = "smf-pill-group";
+
     const pillBtn = document.createElement("button");
     pillBtn.type = "button";
     pillBtn.className = "smf-pill";
-    pillBtn.textContent = "DL (0)";
 
-    wrap.append(drawer, pillBtn);
-    shadow.appendChild(wrap);
+    const pillToggleBtn = document.createElement("button");
+    pillToggleBtn.type = "button";
+    pillToggleBtn.className = "smf-pill-toggle";
+    pillToggleBtn.textContent = "▾";
+    pillToggleBtn.setAttribute("aria-label", "Mở danh sách media");
+
+    pillGroup.append(pillBtn, pillToggleBtn);
+    cornerWrap.append(drawer, pillGroup);
+
+    shadow.append(videoBarWrap, cornerWrap);
     document.documentElement.appendChild(host);
 
-    function renderUi() {
-      pillBtn.textContent = `DL (${captured.length})`;
-      drawer.classList.toggle("hidden", !drawerOpen);
+    // --- On-Image Hover Button (Social platforms only) ---
+    const imgHoverBtn = document.createElement("button");
+    imgHoverBtn.type = "button";
+    imgHoverBtn.className = "smf-media-btn";
+    imgHoverBtn.textContent = "Tải ↗";
+    imgHoverBtn.setAttribute("data-smf-hidden", "true");
+    document.documentElement.appendChild(imgHoverBtn);
 
-      const imageCandidates = captured.filter((c) => c.media_kind === "image");
-      if (imageCandidates.length >= 2) {
-        downloadAllImagesBtn.style.display = "";
-        downloadAllImagesBtn.textContent = `Tải tất cả ảnh (${imageCandidates.length})`;
-      } else {
-        downloadAllImagesBtn.style.display = "none";
-      }
-
-      if (!drawerOpen) {
-        return;
-      }
-
-      listEl.replaceChildren();
-      if (captured.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "smf-empty";
-        empty.textContent = "Chưa bắt được media nào. Cuộn hoặc phát media trên trang.";
-        listEl.appendChild(empty);
-        return;
-      }
-
-      const visible = captured.slice(-MAX_DRAWER_ITEMS).reverse();
-      for (const candidate of visible) {
-        const row = document.createElement("div");
-        row.className = "smf-item";
-
-        const meta = document.createElement("div");
-        meta.className = "smf-item-meta";
-
-        const badgeInfo = candidateBadgeInfo(candidate);
-        const badge = document.createElement("span");
-        badge.className = `smf-badge ${badgeInfo.cls}`;
-        badge.textContent = badgeInfo.text;
-
-        const label = document.createElement("span");
-        label.className = "smf-label";
-        const dimText =
-          candidate.width > 0 && candidate.height > 0
-            ? `${candidate.width}×${candidate.height}`
-            : "";
-        label.textContent = candidate.label || dimText || candidate.media_kind;
-
-        meta.append(badge, label);
-
-        const dlBtn = document.createElement("button");
-        dlBtn.type = "button";
-        dlBtn.className = "smf-btn smf-btn-primary";
-        dlBtn.textContent = "Tải";
-        dlBtn.addEventListener("click", async () => {
-          dlBtn.textContent = "Đang gửi...";
-          const items = toDirectMediaItems([candidate], location.href);
-          const ok =
-            items.length > 0 &&
-            (await sendAction({
-              action: "SUBMIT_DIRECT_MEDIA",
-              sourceUrl: location.href,
-              title: document.title,
-              items,
-            }));
-          applyTempButtonFeedback(dlBtn, ok, "Tải");
-        });
-
-        row.append(meta, dlBtn);
-        listEl.appendChild(row);
-      }
+    function getStreamableItems() {
+      return captured.filter((c) => c.media_kind === "video" || c.media_kind === "audio");
     }
 
-    pillBtn.addEventListener("click", () => {
-      drawerOpen = !drawerOpen;
-      renderUi();
-    });
-
-    closeBtn.addEventListener("click", () => {
-      drawerOpen = false;
-      renderUi();
-    });
-
-    downloadAllImagesBtn.addEventListener("click", async () => {
-      const imageCandidates = captured.filter((c) => c.media_kind === "image");
-      const defaultLabel = `Tải tất cả ảnh (${imageCandidates.length})`;
-      if (imageCandidates.length === 0) {
-        return;
-      }
-      downloadAllImagesBtn.textContent = "Đang gửi...";
-      const items = toDirectMediaItems(imageCandidates, location.href);
-      const ok =
-        items.length > 0 &&
-        (await sendAction({
-          action: "SUBMIT_DIRECT_MEDIA",
-          sourceUrl: location.href,
-          title: document.title,
-          items,
-        }));
-      applyTempButtonFeedback(downloadAllImagesBtn, ok, defaultLabel);
-    });
-
-    downloadPageBtn.addEventListener("click", async () => {
-      downloadPageBtn.textContent = "Đang gửi...";
-      const ok = await sendAction({
-        action: "SUBMIT_TAB_URL",
-        url: location.href,
-        title: document.title,
-        includeCookies: true,
-      });
-      applyTempButtonFeedback(downloadPageBtn, ok, "Tải trang (yt-dlp)");
-    });
-
-    clearBtn.addEventListener("click", () => {
-      captured = [];
-      renderUi();
-    });
-
-    // --- On-Media Hover Quick-Download Button ---
-    const hoverBtn = document.createElement("button");
-    hoverBtn.type = "button";
-    hoverBtn.className = "smf-media-btn";
-    hoverBtn.textContent = "Tải";
-    hoverBtn.setAttribute("data-smf-hidden", "true");
-    document.documentElement.appendChild(hoverBtn);
-
-    function hideHoverBtn() {
-      if (hoverBusy) {
-        return;
-      }
-      hoveredMediaEl = null;
-      hoverBtn.setAttribute("data-smf-hidden", "true");
+    function hideImgHoverBtn() {
+      hoveredImgEl = null;
+      imgHoverBtn.setAttribute("data-smf-hidden", "true");
     }
 
-    function positionHoverBtn(el) {
+    function positionImgHoverBtn(el) {
       const rect = el.getBoundingClientRect();
       if (
         rect.width <= 0 ||
@@ -482,83 +556,26 @@
         rect.top > window.innerHeight ||
         rect.left > window.innerWidth
       ) {
-        hideHoverBtn();
+        hideImgHoverBtn();
         return;
       }
-      const btnWidth = 72;
+      const btnWidth = 68;
       const top = Math.max(8, Math.min(window.innerHeight - 36, rect.top + 8));
       const left = Math.max(8, Math.min(window.innerWidth - btnWidth - 8, rect.right - btnWidth - 8));
-      hoverBtn.style.top = `${Math.round(top)}px`;
-      hoverBtn.style.left = `${Math.round(left)}px`;
-      hoverBtn.removeAttribute("data-smf-hidden");
-    }
-
-    function isEligibleMediaElement(el) {
-      if (!el || typeof el.tagName !== "string") {
-        return false;
-      }
-      const tag = el.tagName.toUpperCase();
-      if (tag === "IMG") {
-        return isCapturableImgCandidate({
-          src: el.currentSrc || el.src,
-          naturalWidth: el.naturalWidth,
-          naturalHeight: el.naturalHeight,
-        });
-      }
-      if (tag === "VIDEO") {
-        const rect = el.getBoundingClientRect();
-        return rect.width >= MIN_VIDEO_DIM && rect.height >= MIN_VIDEO_DIM;
-      }
-      return false;
-    }
-
-    function findMediaAtPoint(x, y) {
-      if (typeof document.elementsFromPoint !== "function") {
-        return null;
-      }
-      const stack = document.elementsFromPoint(x, y);
-      for (const node of stack) {
-        if (node === hoverBtn) {
-          return hoveredMediaEl;
-        }
-        if (node === host) {
-          return null;
-        }
-        if (isEligibleMediaElement(node)) {
-          return node;
-        }
-      }
-      return null;
-    }
-
-    function pickBestVideoCandidate() {
-      let best = null;
-      for (let i = captured.length - 1; i >= 0; i -= 1) {
-        const c = captured[i];
-        if (c.media_kind !== "video" || !isHttpUrl(c.url)) {
-          continue;
-        }
-        if (!best || (c.qualityScore || 0) > (best.qualityScore || 0)) {
-          best = c;
-        }
-      }
-      return best;
+      imgHoverBtn.style.top = `${Math.round(top)}px`;
+      imgHoverBtn.style.left = `${Math.round(left)}px`;
+      imgHoverBtn.removeAttribute("data-smf-hidden");
     }
 
     function findMatchingCapturedImage(imgSrc) {
       try {
         const targetPath = new URL(imgSrc).pathname;
-        const targetFile = targetPath.split("/").pop() || "";
-        if (!targetFile) {
-          return null;
-        }
         let best = null;
         for (const c of captured) {
           if (c.media_kind !== "image" || !isHttpUrl(c.url)) {
             continue;
           }
-          const cPath = new URL(c.url).pathname;
-          if (cPath === targetPath || c.url === imgSrc) {
+          if (c.url === imgSrc || new URL(c.url).pathname === targetPath) {
             if (!best || (c.qualityScore || 0) > (best.qualityScore || 0)) {
               best = c;
             }
@@ -570,94 +587,449 @@
       }
     }
 
-    hoverBtn.addEventListener("click", async (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const target = hoveredMediaEl;
-      if (!target) {
+    function positionVideoBar() {
+      if (!activeVideoEl || !document.contains(activeVideoEl)) {
+        videoBarWrap.classList.add("hidden");
+        return false;
+      }
+      const rect = activeVideoEl.getBoundingClientRect();
+      if (
+        rect.width < MIN_VIDEO_WIDTH ||
+        rect.height < MIN_VIDEO_HEIGHT ||
+        rect.bottom < 20 ||
+        rect.right < 40 ||
+        rect.top > window.innerHeight - 20 ||
+        rect.left > window.innerWidth - 40
+      ) {
+        videoBarWrap.classList.add("hidden");
+        return false;
+      }
+      const top = Math.max(8, Math.min(window.innerHeight - 44, rect.top + 8));
+      const right = Math.max(8, Math.min(window.innerWidth - 160, window.innerWidth - rect.right + 8));
+      videoBarWrap.style.top = `${Math.round(top)}px`;
+      videoBarWrap.style.right = `${Math.round(right)}px`;
+      return true;
+    }
+
+    function renderVideoBar() {
+      if (videoBarDismissed || !activeVideoEl) {
+        videoBarWrap.classList.add("hidden");
+        videoMenu.classList.add("hidden");
+        videoMenuOpen = false;
         return;
       }
 
-      hoverBusy = true;
-      hoverBtn.textContent = "Đang gửi...";
-      let ok = false;
+      const streams = getStreamableItems();
+      const vSrc = activeVideoEl.currentSrc || activeVideoEl.src || "";
+      const hasDirectVideoSrc = isHttpUrl(vSrc);
+      const isYt = youtubeDetected || isYoutubeUrl(location.href);
 
-      const tag = target.tagName.toUpperCase();
-      if (tag === "IMG") {
-        const imgSrc = target.currentSrc || target.src || "";
-        const matched = findMatchingCapturedImage(imgSrc);
-        const candidate = matched || {
-          media_kind: "image",
-          url: imgSrc,
-          audio_url: null,
-          filename_hint: null,
-          headers: { Referer: location.href },
-        };
-        const items = toDirectMediaItems([candidate], location.href);
-        if (items.length > 0) {
-          ok = await sendAction({
-            action: "SUBMIT_DIRECT_MEDIA",
-            sourceUrl: location.href,
-            title: document.title,
-            items,
-          });
-        }
-      } else if (tag === "VIDEO") {
-        const vSrc = target.currentSrc || target.src || "";
-        if (isHttpUrl(vSrc)) {
-          const items = toDirectMediaItems(
-            [
-              {
-                media_kind: "video",
-                url: vSrc,
-                audio_url: null,
-                filename_hint: null,
-                headers: { Referer: location.href },
-              },
-            ],
-            location.href,
-          );
-          if (items.length > 0) {
-            ok = await sendAction({
-              action: "SUBMIT_DIRECT_MEDIA",
-              sourceUrl: location.href,
-              title: document.title,
-              items,
-            });
-          }
-        } else {
-          const bestVideo = pickBestVideoCandidate();
-          if (bestVideo) {
-            const items = toDirectMediaItems([bestVideo], location.href);
-            ok =
-              items.length > 0 &&
-              (await sendAction({
-                action: "SUBMIT_DIRECT_MEDIA",
-                sourceUrl: location.href,
-                title: document.title,
-                items,
-              }));
-          } else {
-            ok = await sendAction({
-              action: "SUBMIT_TAB_URL",
-              url: location.href,
-              title: document.title,
-              includeCookies: true,
-            });
-          }
-        }
+      if (streams.length === 0 && !isYt && !hasDirectVideoSrc) {
+        videoBarWrap.classList.add("hidden");
+        return;
       }
 
-      hoverBusy = false;
-      applyTempButtonFeedback(hoverBtn, ok, "Tải", true);
+      if (!positionVideoBar()) {
+        return;
+      }
+
+      videoBarWrap.classList.remove("hidden");
+      videoBarBtn.classList.toggle("smf-yt", isYt && streams.length === 0);
+
+      if (isYt && streams.length === 0) {
+        videoBarBtn.textContent = "⬇ Tải video YouTube (yt-dlp) ↗";
+        videoMenu.classList.add("hidden");
+        videoMenuOpen = false;
+        return;
+      }
+
+      if (streams.length === 1) {
+        const only = streams[0];
+        const sizeText = formatBytesCompact(only.size_bytes);
+        const badge = badgeInfoForCandidate(only).text;
+        const meta = sizeText ? `${badge} · ${sizeText}` : badge;
+        videoBarBtn.textContent = `⬇ Tải video này · ${meta} ↗`;
+        videoMenu.classList.add("hidden");
+        videoMenuOpen = false;
+        return;
+      }
+
+      if (streams.length === 0 && hasDirectVideoSrc) {
+        videoBarBtn.textContent = "⬇ Tải video này ↗";
+        videoMenu.classList.add("hidden");
+        videoMenuOpen = false;
+        return;
+      }
+
+      videoBarBtn.textContent = `⬇ Tải video này (${streams.length}) ▾`;
+      videoMenu.classList.toggle("hidden", !videoMenuOpen);
+      if (!videoMenuOpen) {
+        return;
+      }
+
+      videoMenu.replaceChildren();
+      for (const item of streams.slice(0, MAX_VISIBLE_ITEMS)) {
+        const rowBtn = document.createElement("button");
+        rowBtn.type = "button";
+        rowBtn.className = "smf-menu-item";
+
+        const left = document.createElement("span");
+        left.className = "smf-menu-left";
+        const badgeInfo = badgeInfoForCandidate(item);
+        const badge = document.createElement("span");
+        badge.className = `smf-badge ${badgeInfo.cls}`;
+        badge.textContent = badgeInfo.text;
+        const label = document.createElement("span");
+        label.className = "smf-menu-text";
+        label.textContent = item.label || safeHost(item.url) || item.media_kind;
+        left.append(badge, label);
+
+        const right = document.createElement("span");
+        right.className = "smf-menu-right";
+        const sizeText = formatBytesCompact(item.size_bytes);
+        right.textContent = sizeText ? `${sizeText} ↗` : "↗";
+
+        rowBtn.append(left, right);
+        rowBtn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          videoMenuOpen = false;
+          renderVideoBar();
+          void openCapture({ items: [item] });
+        });
+        videoMenu.appendChild(rowBtn);
+      }
+
+      const fallbackBtn = document.createElement("button");
+      fallbackBtn.type = "button";
+      fallbackBtn.className = "smf-menu-item";
+      fallbackBtn.textContent = "Mở link trang (yt-dlp / gallery-dl) ↗";
+      fallbackBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        videoMenuOpen = false;
+        renderVideoBar();
+        void openCapture({ items: [] });
+      });
+      videoMenu.appendChild(fallbackBtn);
+    }
+
+    function renderCornerUi() {
+      const hasContent = captured.length > 0 || youtubeDetected;
+      cornerWrap.classList.toggle("hidden", !hasContent);
+      if (!hasContent) {
+        drawerOpen = false;
+        drawer.classList.add("hidden");
+        return;
+      }
+
+      if (captured.length === 0 && youtubeDetected) {
+        pillBtn.textContent = "Tải YouTube ↗";
+        pillToggleBtn.classList.add("hidden");
+        drawerOpen = false;
+        drawer.classList.add("hidden");
+        return;
+      }
+
+      if (captured.length === 1) {
+        const only = captured[0];
+        const sizeText = formatBytesCompact(only.size_bytes);
+        pillBtn.textContent = sizeText ? `Mở trang tải · ${sizeText} ↗` : "Mở trang tải ↗";
+        pillToggleBtn.classList.remove("hidden");
+      } else {
+        pillBtn.textContent = `Bắt được ${captured.length} media`;
+        pillToggleBtn.classList.add("hidden");
+      }
+
+      drawer.classList.toggle("hidden", !drawerOpen);
+
+      const imageCandidates = captured.filter((c) => c.media_kind === "image");
+      if (imageCandidates.length >= 2) {
+        openAllImagesBtn.classList.remove("hidden");
+        openAllImagesBtn.textContent = `Mở tất cả ảnh (${imageCandidates.length}) ↗`;
+      } else {
+        openAllImagesBtn.classList.add("hidden");
+      }
+
+      if (!drawerOpen) {
+        return;
+      }
+
+      listEl.replaceChildren();
+      for (const candidate of captured.slice(0, MAX_VISIBLE_ITEMS)) {
+        const row = document.createElement("div");
+        row.className = "smf-item";
+
+        const meta = document.createElement("div");
+        meta.className = "smf-item-meta";
+
+        const top = document.createElement("div");
+        top.className = "smf-item-top";
+        const badgeInfo = badgeInfoForCandidate(candidate);
+        const badge = document.createElement("span");
+        badge.className = `smf-badge ${badgeInfo.cls}`;
+        badge.textContent = badgeInfo.text;
+        const label = document.createElement("span");
+        label.className = "smf-label";
+        label.textContent = candidate.label || candidate.media_kind;
+        top.append(badge, label);
+
+        const sub = document.createElement("div");
+        sub.className = "smf-item-sub";
+        const parts = [];
+        const sizeText = formatBytesCompact(candidate.size_bytes);
+        if (sizeText) parts.push(sizeText);
+        if (candidate.width > 0 && candidate.height > 0) {
+          parts.push(`${candidate.width}×${candidate.height}`);
+        }
+        const hostName = safeHost(candidate.url);
+        if (hostName) parts.push(hostName);
+        sub.textContent = parts.join(" · ");
+
+        meta.append(top, sub);
+
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "smf-btn smf-btn-primary";
+        dlBtn.textContent = "Mở trang tải ↗";
+        dlBtn.addEventListener("click", () => {
+          void openCapture({ items: [candidate] });
+        });
+
+        row.append(meta, dlBtn);
+        listEl.appendChild(row);
+      }
+    }
+
+    // --- Event Handlers ---
+    videoBarBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const streams = getStreamableItems();
+      const isYt = youtubeDetected || isYoutubeUrl(location.href);
+      if (isYt && streams.length === 0) {
+        void openCapture({ items: [] });
+        return;
+      }
+      if (streams.length === 1) {
+        void openCapture({ items: [streams[0]] });
+        return;
+      }
+      if (streams.length === 0 && activeVideoEl) {
+        const vSrc = activeVideoEl.currentSrc || activeVideoEl.src || "";
+        if (isHttpUrl(vSrc)) {
+          void openCapture({
+            items: [
+              {
+                url: vSrc,
+                media_kind: "video",
+                delivery: /\.m3u8(\?|$)/i.test(vSrc) || /\.mpd(\?|$)/i.test(vSrc)
+                  ? "manifest_ffmpeg"
+                  : "direct_http",
+                label: "Video",
+                referer: location.href,
+              },
+            ],
+          });
+        }
+        return;
+      }
+      videoMenuOpen = !videoMenuOpen;
+      renderVideoBar();
     });
+
+    videoBarDismiss.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      videoBarDismissed = true;
+      videoMenuOpen = false;
+      renderVideoBar();
+    });
+
+    pillBtn.addEventListener("click", () => {
+      if (captured.length === 0 && youtubeDetected) {
+        void openCapture({ items: [] });
+        return;
+      }
+      if (captured.length === 1) {
+        void openCapture({ items: [captured[0]] });
+        return;
+      }
+      drawerOpen = !drawerOpen;
+      renderCornerUi();
+    });
+
+    pillToggleBtn.addEventListener("click", () => {
+      drawerOpen = !drawerOpen;
+      renderCornerUi();
+    });
+
+    closeBtn.addEventListener("click", () => {
+      drawerOpen = false;
+      renderCornerUi();
+    });
+
+    openAllImagesBtn.addEventListener("click", () => {
+      const imageCandidates = captured.filter((c) => c.media_kind === "image");
+      if (imageCandidates.length > 0) {
+        void openCapture({ items: imageCandidates });
+      }
+    });
+
+    openPageBtn.addEventListener("click", () => {
+      void openCapture({ items: [] });
+    });
+
+    clearBtn.addEventListener("click", () => {
+      captured = [];
+      youtubeDetected = false;
+      drawerOpen = false;
+      renderCornerUi();
+      renderVideoBar();
+      void ext.runtime
+        .sendMessage({ action: "CLEAR_TAB_MEDIA", routeKey: lastRouteKey })
+        .catch(() => {});
+    });
+
+    imgHoverBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!hoveredImgEl) {
+        return;
+      }
+      const imgSrc = hoveredImgEl.currentSrc || hoveredImgEl.src || "";
+      if (!isHttpUrl(imgSrc)) {
+        return;
+      }
+      const matched = findMatchingCapturedImage(imgSrc);
+      const item = matched || {
+        media_kind: "image",
+        delivery: "direct_http",
+        url: imgSrc,
+        width: hoveredImgEl.naturalWidth || 0,
+        height: hoveredImgEl.naturalHeight || 0,
+        label: "Image",
+        referer: location.href,
+      };
+      void openCapture({ items: [item] });
+    });
+
+    // --- Layer 3: Universal DOM Media Discovery & Hover Tracking ---
+    function isQualifyingVideo(el) {
+      if (!el || el.tagName?.toUpperCase() !== "VIDEO") {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width >= MIN_VIDEO_WIDTH && rect.height >= MIN_VIDEO_HEIGHT;
+    }
+
+    function isSocialImageHoverTarget(el) {
+      if (platform === "unknown" || !el || el.tagName?.toUpperCase() !== "IMG") {
+        return false;
+      }
+      return isCapturableImgCandidate({
+        src: el.currentSrc || el.src,
+        naturalWidth: el.naturalWidth,
+        naturalHeight: el.naturalHeight,
+      });
+    }
+
+    function findElementAtPoint(x, y) {
+      if (typeof document.elementsFromPoint !== "function") {
+        return { video: null, img: null };
+      }
+      let foundVideo = null;
+      let foundImg = null;
+      const stack = document.elementsFromPoint(x, y);
+      for (const node of stack) {
+        if (node === host) {
+          return { video: activeVideoEl, img: null };
+        }
+        if (node === imgHoverBtn) {
+          return { video: activeVideoEl, img: hoveredImgEl };
+        }
+        if (!foundVideo && isQualifyingVideo(node)) {
+          foundVideo = node;
+        }
+        if (!foundImg && isSocialImageHoverTarget(node)) {
+          foundImg = node;
+        }
+      }
+      return { video: foundVideo, img: foundImg };
+    }
+
+    function inspectMediaElementSrc(el) {
+      if (!el || typeof el.tagName !== "string") {
+        return;
+      }
+      const tag = el.tagName.toUpperCase();
+      if (tag !== "VIDEO" && tag !== "AUDIO") {
+        return;
+      }
+      const src = el.currentSrc || el.src || "";
+      if (!isHttpUrl(src) || isOwnAppUrl(src)) {
+        return;
+      }
+      const isManifest = /\.m3u8(\?|$)/i.test(src) || /\.mpd(\?|$)/i.test(src);
+      const mediaKind = tag === "AUDIO" ? "audio" : "video";
+      const width = tag === "VIDEO" ? el.videoWidth || 0 : 0;
+      const height = tag === "VIDEO" ? el.videoHeight || 0 : 0;
+      reportPageMedia([
+        {
+          id: `${mediaKind}-dom-${src.length}`,
+          media_kind: mediaKind,
+          delivery: isManifest ? "manifest_ffmpeg" : "direct_http",
+          stream_type: isManifest ? (/\.mpd(\?|$)/i.test(src) ? "dash" : "hls") : "direct",
+          url: src,
+          audio_url: null,
+          width,
+          height,
+          size_bytes: 0,
+          mime_type: null,
+          label: isManifest
+            ? /\.mpd(\?|$)/i.test(src)
+              ? "DASH Stream (.mpd)"
+              : "HLS Stream (.m3u8)"
+            : height > 0
+              ? `${height}p Video`
+              : mediaKind === "audio"
+                ? "Audio"
+                : "Video",
+          referer: location.href,
+          qualityScore: isManifest ? 900_000 : mediaKind === "video" ? 720_000 : 520_000,
+          source: "dom",
+          detectedAt: Date.now(),
+        },
+      ]);
+    }
+
+    document.addEventListener(
+      "loadedmetadata",
+      (event) => {
+        inspectMediaElementSrc(event.target);
+        if (isQualifyingVideo(event.target)) {
+          activeVideoEl = event.target;
+          renderVideoBar();
+        }
+      },
+      true,
+    );
+
+    document.addEventListener(
+      "play",
+      (event) => {
+        inspectMediaElementSrc(event.target);
+        if (isQualifyingVideo(event.target)) {
+          activeVideoEl = event.target;
+          renderVideoBar();
+        }
+      },
+      true,
+    );
 
     document.addEventListener(
       "mousemove",
       (event) => {
-        if (hoverBusy) {
-          return;
-        }
         pendingPoint = { x: event.clientX, y: event.clientY, target: event.target };
         if (hoverRafPending) {
           return;
@@ -666,21 +1038,34 @@
         window.requestAnimationFrame(() => {
           hoverRafPending = false;
           const pt = pendingPoint;
-          if (!pt || hoverBusy) {
+          if (!pt) {
             return;
           }
-          if (pt.target === hoverBtn && hoveredMediaEl) {
-            positionHoverBtn(hoveredMediaEl);
+          if (pt.target === host) {
             return;
           }
-          const found = isEligibleMediaElement(pt.target)
-            ? pt.target
-            : findMediaAtPoint(pt.x, pt.y);
-          if (found) {
-            hoveredMediaEl = found;
-            positionHoverBtn(found);
+          if (pt.target === imgHoverBtn && hoveredImgEl) {
+            positionImgHoverBtn(hoveredImgEl);
+            return;
+          }
+
+          const { video, img } = findElementAtPoint(pt.x, pt.y);
+          if (video) {
+            if (activeVideoEl !== video) {
+              activeVideoEl = video;
+              videoMenuOpen = false;
+            }
+            renderVideoBar();
+          } else if (!videoMenuOpen && activeVideoEl && !document.contains(activeVideoEl)) {
+            activeVideoEl = null;
+            renderVideoBar();
+          }
+
+          if (img) {
+            hoveredImgEl = img;
+            positionImgHoverBtn(img);
           } else {
-            hideHoverBtn();
+            hideImgHoverBtn();
           }
         });
       },
@@ -690,30 +1075,71 @@
     window.addEventListener(
       "scroll",
       () => {
-        if (hoveredMediaEl && !hoverBusy) {
-          positionHoverBtn(hoveredMediaEl);
+        if (activeVideoEl) {
+          positionVideoBar();
+        }
+        if (hoveredImgEl) {
+          positionImgHoverBtn(hoveredImgEl);
         }
       },
       { passive: true, capture: true },
     );
 
-    // --- Hook Payload Listener ---
-    window.addEventListener("message", (event) => {
-      if (event.source !== window || event.data?.source !== MSG_SOURCE) {
-        return;
-      }
-      if (typeof event.data.text !== "string") {
-        return;
-      }
-      const extracted = extractMediaFromJsonText(platform, event.data.text, location.href);
-      if (extracted.length > 0) {
-        captured = mergeCandidates(captured, extracted);
-        renderUi();
+    window.addEventListener(
+      "resize",
+      () => {
+        if (activeVideoEl) {
+          positionVideoBar();
+        }
+        if (hoveredImgEl) {
+          positionImgHoverBtn(hoveredImgEl);
+        }
+      },
+      { passive: true },
+    );
+
+    // --- Layer 2: Structured JSON Hook Listener (FB / IG / TikTok) ---
+    if (platform !== "unknown") {
+      window.addEventListener("message", (event) => {
+        if (event.source !== window || event.data?.source !== MSG_SOURCE) {
+          return;
+        }
+        if (typeof event.data.text !== "string") {
+          return;
+        }
+        const extracted = extractMediaFromJsonText(platform, event.data.text);
+        if (extracted.length > 0) {
+          const withReferer = extracted.map((c) => ({
+            ...c,
+            referer: c.referer || location.href,
+          }));
+          reportPageMedia(withReferer);
+        }
+      });
+      window.postMessage({ source: READY_SOURCE }, window.location.origin);
+    }
+
+    // --- Background Sync & Push Listener ---
+    ext.runtime.onMessage.addListener((msg) => {
+      if (msg && msg.action === "TAB_MEDIA_UPDATED") {
+        captured = Array.isArray(msg.items) ? msg.items : [];
+        youtubeDetected = Boolean(msg.youtubeDetected) || isYoutubeUrl(location.href);
+        renderCornerUi();
+        renderVideoBar();
       }
     });
-    window.postMessage({ source: READY_SOURCE }, window.location.origin);
 
-    // --- SPA Navigation Handling ---
+    try {
+      const initial = await ext.runtime.sendMessage({ action: "GET_TAB_MEDIA" });
+      if (initial?.ok) {
+        captured = Array.isArray(initial.items) ? initial.items : [];
+        youtubeDetected = Boolean(initial.youtubeDetected) || isYoutubeUrl(location.href);
+      }
+    } catch {
+      // Ignore startup sync error.
+    }
+
+    // --- SPA Navigation Detection ---
     function checkNavigation() {
       if (location.href === lastUrl) {
         return;
@@ -724,22 +1150,22 @@
       if (nextRoute !== lastRouteKey) {
         lastRouteKey = nextRoute;
         captured = [];
-        hideHoverBtn();
-        renderUi();
+        youtubeDetected = isYoutubeUrl(location.href);
+        videoBarDismissed = false;
+        videoMenuOpen = false;
+        activeVideoEl = null;
+        drawerOpen = false;
+        hideImgHoverBtn();
+        renderCornerUi();
+        renderVideoBar();
       }
     }
 
     window.addEventListener("popstate", checkNavigation);
     window.setInterval(checkNavigation, NAV_POLL_MS);
 
-    // --- Runtime Message Hook ---
-    ext.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-      if (msg && msg.action === "GET_CAPTURED_MEDIA") {
-        sendResponse({ ok: true, count: captured.length, platform });
-      }
-    });
-
-    renderUi();
+    renderCornerUi();
+    renderVideoBar();
   })().catch(() => {
     // Gracefully fail without disrupting host page.
   });

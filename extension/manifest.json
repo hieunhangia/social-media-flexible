@@ -1,16 +1,11 @@
 {
   "manifest_version": 3,
   "name": "social-media-flexible Companion",
-  "version": "0.1.0",
-  "description": "Send public & authorized private media from Facebook, Instagram, TikTok to your VPS social-media-flexible server.",
-  "permissions": ["activeTab", "cookies", "storage", "contextMenus", "downloads"],
+  "version": "0.2.0",
+  "description": "IDM-style media link sniffer for any website that redirects captured media to social-media-flexible.hieunhangia.dpdns.org.",
+  "permissions": ["webRequest", "storage", "activeTab", "contextMenus"],
   "host_permissions": [
-    "https://*.facebook.com/*",
-    "https://fb.watch/*",
-    "https://*.instagram.com/*",
-    "https://*.tiktok.com/*"
-  ],
-  "optional_host_permissions": [
+    "http://*/*",
     "https://*/*"
   ],
   "background": {
@@ -31,9 +26,11 @@
     },
     {
       "matches": [
-        "https://*.facebook.com/*",
-        "https://*.instagram.com/*",
-        "https://*.tiktok.com/*"
+        "http://*/*",
+        "https://*/*"
+      ],
+      "exclude_matches": [
+        "https://social-media-flexible.hieunhangia.dpdns.org/*"
       ],
       "js": ["content.js"],
       "css": ["content.css"],
@@ -43,11 +40,15 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["browser-api.js", "shared.js", "capture-parser.js"],
+      "resources": [
+        "browser-api.js",
+        "shared.js",
+        "capture-parser.js",
+        "media-sniffer.js"
+      ],
       "matches": [
-        "https://*.facebook.com/*",
-        "https://*.instagram.com/*",
-        "https://*.tiktok.com/*"
+        "http://*/*",
+        "https://*/*"
       ]
     }
   ],

@@ -10,68 +10,34 @@
       <header class="header">
         <div class="header-left">
           <h1>social-media-flexible</h1>
-          <span id="conn-badge" class="badge">Đang kiểm tra</span>
+          <span class="subtitle">IDM Media Sniffer · Redirect</span>
         </div>
-        <button id="btn-open-ui" type="button" class="btn btn-ghost">Web UI</button>
+        <button id="btn-open-home" type="button" class="btn btn-ghost">Trang chủ ↗</button>
       </header>
 
       <section class="card" aria-label="Trang hiện tại">
         <div class="tab-meta">
-          <span id="tab-platform" class="pill pill-unknown">unknown</span>
+          <span id="tab-platform" class="pill pill-unknown">web</span>
           <span id="tab-url" class="tab-url" title="">—</span>
         </div>
-        <label class="checkbox-row">
-          <input id="chk-cookies" type="checkbox" checked />
-          <span>Gửi kèm cookie (nội dung riêng tư)</span>
-        </label>
-        <label class="checkbox-row">
-          <input id="chk-auto-download" type="checkbox" />
-          <span>Tự lưu file về máy sau khi VPS tải xong</span>
-        </label>
-        <button id="btn-download-tab" type="button" class="btn btn-primary btn-block" disabled>
-          Tải trang hiện tại
+        <button id="btn-open-page" type="button" class="btn btn-primary btn-block" disabled>
+          Mở trang tải cho trang này ↗
         </button>
         <div id="action-feedback" class="feedback" hidden></div>
       </section>
 
-      <section class="card" aria-label="Tác vụ gần đây">
+      <section id="media-section" class="card" aria-label="Media đã bắt" hidden>
         <div class="section-header">
-          <h2>Tác vụ gần đây</h2>
-          <button id="btn-refresh-jobs" type="button" class="btn btn-ghost btn-sm">Làm mới</button>
+          <h2 id="media-heading">Media đã bắt (0)</h2>
+          <div class="section-actions">
+            <button id="btn-open-all-images" type="button" class="btn btn-primary btn-sm" hidden>
+              Tất cả ảnh ↗
+            </button>
+            <button id="btn-clear-media" type="button" class="btn btn-ghost btn-sm">Xóa</button>
+          </div>
         </div>
-        <ul id="recent-jobs" class="job-list"></ul>
-        <p id="recent-empty" class="empty">Chưa có tác vụ nào.</p>
+        <ul id="media-list" class="media-list"></ul>
       </section>
-
-      <details id="settings-details" class="card settings">
-        <summary>Cài đặt kết nối</summary>
-        <div class="settings-body">
-          <label class="field">
-            <span>Server URL</span>
-            <input
-              id="input-server-url"
-              type="url"
-              placeholder="https://dl.example.com"
-              spellcheck="false"
-              autocomplete="off"
-            />
-          </label>
-          <label class="field">
-            <span>API Token</span>
-            <input
-              id="input-api-token"
-              type="password"
-              placeholder="Bearer token"
-              spellcheck="false"
-              autocomplete="off"
-            />
-          </label>
-          <button id="btn-save-settings" type="button" class="btn btn-primary btn-block">
-            Lưu &amp; Kiểm tra
-          </button>
-          <div id="settings-feedback" class="feedback" hidden></div>
-        </div>
-      </details>
     </main>
     <script type="module" src="popup.js"></script>
   </body>
