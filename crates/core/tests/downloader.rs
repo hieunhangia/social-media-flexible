@@ -1894,3 +1894,393 @@ async fn resumable_checkpoint_skips_completed_ranges_and_resets_on_etag_change()
         .expect("etag-mismatch should reset and succeed");
     assert_eq!(std::fs::read(&dest2).expect("read v2"), *payload_v2);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_hls_fmp4_with_ext_x_map_and_byterange() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let full_media = Arc::new(deterministic_payload(40));
+    let media_srv = Arc::clone(&full_media);
+
+    let router = Router::new()
+        .route(
+            "/fmp4.m3u8",
+            axum::routing::get(|| async move {
+                "#EXTM3U\n\
+                 #EXT-X-VERSION:7\n\
+                 #EXT-X-TARGETDURATION:2\n\
+                 #EXT-X-MAP:URI=\"/media.mp4\",BYTERANGE=\"16@0\"\n\
+                 #EXTINF:2.0,\n\
+                 #EXT-X-BYTERANGE:12@16\n\
+                 /media.mp4\n\
+                 #EXTINF:2.0,\n\
+                 #EXT-X-BYTERANGE:12\n\
+                 /media.mp4\n\
+                 #EXT-X-ENDLIST\n"
+            }),
+        )
+        .route(
+            "/media.mp4",
+            axum::routing::get(move |headers: HeaderMap| {
+                let data = Arc::clone(&media_srv);
+                async move {
+                    let Some((start, end)) = parse_range_header(&headers, data.len()) else {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    };
+                    let slice = data[start..=end].to_vec();
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{}", data.len()),
+                        )
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .body(Body::from(slice))
+                        .unwrap()
+                }
+            }),
+        );
+
+    let base_url = spawn_server(router).await;
+    let dir = TempDirGuard::new("hls-fmp4-br");
+    let output = dir.path().join("fmp4.mp4");
+
+    // Mock ffmpeg validates input is a temp file (NOT pipe:0 for fMP4 init segment) and copies it.
+    let mock_ffmpeg = dir.path().join("mock-ffmpeg-fmp4.sh");
+    let script = "#!/usr/bin/env bash\n\
+set -eu\n\
+in=\"\"\n\
+out=\"${@: -1}\"\n\
+prev=\"\"\n\
+for arg in \"$@\"; do\n\
+  if [ \"$prev\" = \"-i\" ]; then in=\"$arg\"; fi\n\
+  prev=\"$arg\"\n\
+done\n\
+if [ \"$in\" = \"pipe:0\" ]; then\n\
+  echo \"expected disk file input for fMP4, got pipe:0\" >&2\n\
+  exit 8\n\
+fi\n\
+cp \"$in\" \"$out\"\n";
+    std::fs::write(&mock_ffmpeg, script).expect("write mock");
+    let mut perms = std::fs::metadata(&mock_ffmpeg).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_ffmpeg, perms).expect("chmod");
+
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport");
+    let (_h, token) = cancel_pair();
+    download_manifest_with_transport(
+        &transport,
+        mock_ffmpeg.to_str().expect("utf8"),
+        ManifestDownloadRequest {
+            url: format!("{base_url}/fmp4.m3u8"),
+            output_path: output.clone(),
+            headers: HashMap::new(),
+        },
+        token,
+        None,
+        None,
+    )
+    .await
+    .expect("fMP4 ByteRange HLS should succeed");
+
+    assert_eq!(std::fs::read(&output).expect("read"), *full_media);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_hls_aes128_decrypts_in_memory() {
+    use smf_core::downloaders::aes128::iv_from_media_sequence;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Minimal AES-128-CBC encryptor helper matching FIPS-197 for test fixture generation.
+    fn aes128_cbc_encrypt_pkcs7(key: &[u8; 16], iv: &[u8; 16], pt: &[u8]) -> Vec<u8> {
+        const SBOX: [u8; 256] = [
+            0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+            0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+            0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+            0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+            0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+            0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+            0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+            0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+            0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+            0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+            0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+            0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+            0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+            0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+            0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+            0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+        ];
+        const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+        let xtime = |x: u8| (x << 1) ^ (((x >> 7) & 1) * 0x1b);
+        let gmul = |mut a: u8, mut b: u8| {
+            let mut p = 0u8;
+            for _ in 0..8 {
+                if b & 1 != 0 {
+                    p ^= a;
+                }
+                a = xtime(a);
+                b >>= 1;
+            }
+            p
+        };
+        let mut rk = [[0u8; 16]; 11];
+        rk[0] = *key;
+        for r in 0..10 {
+            let p = rk[r];
+            let mut n = [0u8; 16];
+            n[0] = p[0] ^ SBOX[p[13] as usize] ^ RCON[r];
+            n[1] = p[1] ^ SBOX[p[14] as usize];
+            n[2] = p[2] ^ SBOX[p[15] as usize];
+            n[3] = p[3] ^ SBOX[p[12] as usize];
+            for i in 4..16 {
+                n[i] = p[i] ^ n[i - 4];
+            }
+            rk[r + 1] = n;
+        }
+        let enc_blk = |blk: &[u8; 16]| {
+            let mut s = *blk;
+            for i in 0..16 {
+                s[i] ^= rk[0][i];
+            }
+            for round_key in rk.iter().take(10).skip(1) {
+                for b in &mut s {
+                    *b = SBOX[*b as usize];
+                }
+                let t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+                s.swap(2, 10); s.swap(6, 14);
+                let t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+                for c in 0..4 {
+                    let i = c * 4;
+                    let (a, b, d, e) = (s[i], s[i + 1], s[i + 2], s[i + 3]);
+                    s[i] = gmul(a, 2) ^ gmul(b, 3) ^ d ^ e;
+                    s[i + 1] = a ^ gmul(b, 2) ^ gmul(d, 3) ^ e;
+                    s[i + 2] = a ^ b ^ gmul(d, 2) ^ gmul(e, 3);
+                    s[i + 3] = gmul(a, 3) ^ b ^ d ^ gmul(e, 2);
+                }
+                for i in 0..16 {
+                    s[i] ^= round_key[i];
+                }
+            }
+            for b in &mut s {
+                *b = SBOX[*b as usize];
+            }
+            let t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+            s.swap(2, 10); s.swap(6, 14);
+            let t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+            for i in 0..16 {
+                s[i] ^= rk[10][i];
+            }
+            s
+        };
+
+        let pad = 16 - (pt.len() % 16);
+        let mut padded = pt.to_vec();
+        padded.extend(std::iter::repeat_n(pad as u8, pad));
+        let mut out = Vec::with_capacity(padded.len());
+        let mut prev = *iv;
+        for blk in padded.as_chunks::<16>().0 {
+            let mut x = *blk;
+            for i in 0..16 {
+                x[i] ^= prev[i];
+            }
+            let c = enc_blk(&x);
+            out.extend_from_slice(&c);
+            prev = c;
+        }
+        out
+    }
+
+    let key: [u8; 16] = [
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe,
+        0x0f,
+    ];
+    let explicit_iv: [u8; 16] = [0xaa; 16];
+
+    let make_ts = |fill: u8| {
+        let mut v = Vec::new();
+        v.extend(make_ts_packet(fill));
+        v.extend(make_ts_packet(fill.wrapping_add(1)));
+        v
+    };
+    let pt0 = make_ts(0x11);
+    let pt1 = make_ts(0x22);
+    let pt2 = make_ts(0x33);
+
+    // seg0 & seg1 use implicit RFC 8216 sequence IVs (seq=5, seq=6); seg2 uses explicit IV.
+    let ct0 = Arc::new(aes128_cbc_encrypt_pkcs7(&key, &iv_from_media_sequence(5), &pt0));
+    let ct1 = Arc::new(aes128_cbc_encrypt_pkcs7(&key, &iv_from_media_sequence(6), &pt1));
+    let ct2 = Arc::new(aes128_cbc_encrypt_pkcs7(&key, &explicit_iv, &pt2));
+    let key_fetches = Arc::new(AtomicUsize::new(0));
+    let kf_srv = Arc::clone(&key_fetches);
+
+    let router = Router::new()
+        .route(
+            "/enc.m3u8",
+            axum::routing::get(|| async move {
+                "#EXTM3U\n\
+                 #EXT-X-VERSION:3\n\
+                 #EXT-X-MEDIA-SEQUENCE:5\n\
+                 #EXT-X-KEY:METHOD=AES-128,URI=\"/key.bin\"\n\
+                 #EXTINF:2.0,\n/s/0.ts\n\
+                 #EXTINF:2.0,\n/s/1.ts\n\
+                 #EXT-X-KEY:METHOD=AES-128,URI=\"/key.bin\",IV=0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
+                 #EXTINF:2.0,\n/s/2.ts\n\
+                 #EXT-X-ENDLIST\n"
+            }),
+        )
+        .route(
+            "/key.bin",
+            axum::routing::get(move || {
+                kf_srv.fetch_add(1, Ordering::SeqCst);
+                async move { key.to_vec() }
+            }),
+        )
+        .route(
+            "/s/{id}",
+            axum::routing::get({
+                let ct0 = Arc::clone(&ct0);
+                let ct1 = Arc::clone(&ct1);
+                let ct2 = Arc::clone(&ct2);
+                move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let b = match id.as_str() {
+                        "0.ts" => (*ct0).clone(),
+                        "1.ts" => (*ct1).clone(),
+                        _ => (*ct2).clone(),
+                    };
+                    async move { b }
+                }
+            }),
+        );
+
+    let base_url = spawn_server(router).await;
+    let dir = TempDirGuard::new("hls-aes128");
+    let output = dir.path().join("decrypted.mp4");
+
+    let mock_ffmpeg = dir.path().join("mock-ffmpeg-cat.sh");
+    std::fs::write(&mock_ffmpeg, "#!/usr/bin/env bash\nset -eu\ncat > \"${@: -1}\"\n")
+        .expect("write mock");
+    let mut perms = std::fs::metadata(&mock_ffmpeg).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_ffmpeg, perms).expect("chmod");
+
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport");
+    let (_h, token) = cancel_pair();
+    download_manifest_with_transport(
+        &transport,
+        mock_ffmpeg.to_str().expect("utf8"),
+        ManifestDownloadRequest {
+            url: format!("{base_url}/enc.m3u8"),
+            output_path: output.clone(),
+            headers: HashMap::new(),
+        },
+        token,
+        None,
+        None,
+    )
+    .await
+    .expect("AES-128 HLS should decrypt and pipe");
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&pt0);
+    expected.extend_from_slice(&pt1);
+    expected.extend_from_slice(&pt2);
+    assert_eq!(std::fs::read(&output).expect("read"), expected);
+    assert_eq!(
+        key_fetches.load(Ordering::SeqCst),
+        1,
+        "KeyCache must fetch the AES-128 key URI only once"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn manifest_runner_hedged_retry_escapes_stalled_head_segment() {
+    use smf_core::downloaders::{ManifestRunnerConfig, download_manifest_with_config};
+    use std::os::unix::fs::PermissionsExt;
+
+    let seg0 = Arc::new(make_ts_packet(0x41));
+    let seg1 = Arc::new(make_ts_packet(0x42));
+    let seg0_hits = Arc::new(AtomicUsize::new(0));
+    let seg0_srv = Arc::clone(&seg0);
+    let seg1_srv = Arc::clone(&seg1);
+    let hits_srv = Arc::clone(&seg0_hits);
+
+    let router = Router::new()
+        .route(
+            "/hedge.m3u8",
+            axum::routing::get(|| async move {
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\n/h/0.ts\n#EXTINF:2.0,\n/h/1.ts\n#EXT-X-ENDLIST\n"
+            }),
+        )
+        .route(
+            "/h/{id}",
+            axum::routing::get(move |axum::extract::Path(id): axum::extract::Path<String>| {
+                let s0 = Arc::clone(&seg0_srv);
+                let s1 = Arc::clone(&seg1_srv);
+                let hits = Arc::clone(&hits_srv);
+                async move {
+                    if id == "0.ts" {
+                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        }
+                        (*s0).clone()
+                    } else {
+                        (*s1).clone()
+                    }
+                }
+            }),
+        );
+
+    let base_url = spawn_server(router).await;
+    let dir = TempDirGuard::new("hls-hedge");
+    let output = dir.path().join("hedged.mp4");
+
+    let mock_ffmpeg = dir.path().join("mock-ffmpeg-hedge.sh");
+    std::fs::write(&mock_ffmpeg, "#!/usr/bin/env bash\nset -eu\ncat > \"${@: -1}\"\n")
+        .expect("write mock");
+    let mut perms = std::fs::metadata(&mock_ffmpeg).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_ffmpeg, perms).expect("chmod");
+
+    let cfg = ManifestRunnerConfig {
+        hedge_min_delay: Duration::from_millis(150),
+        ..Default::default()
+    };
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport");
+    let (_h, token) = cancel_pair();
+
+    let started = std::time::Instant::now();
+    download_manifest_with_config(
+        &transport,
+        &cfg,
+        mock_ffmpeg.to_str().expect("utf8"),
+        ManifestDownloadRequest {
+            url: format!("{base_url}/hedge.m3u8"),
+            output_path: output.clone(),
+            headers: HashMap::new(),
+        },
+        token,
+        None,
+        None,
+    )
+    .await
+    .expect("hedged HLS should succeed quickly");
+    let elapsed = started.elapsed();
+
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&seg0);
+    expected.extend_from_slice(&seg1);
+    assert_eq!(std::fs::read(&output).expect("read"), expected);
+    assert!(
+        seg0_hits.load(Ordering::SeqCst) >= 2,
+        "expected hedged duplicate request for stalled segment #0"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "hedged anti-HoL retry should beat 10s stall, took {elapsed:?}"
+    );
+}

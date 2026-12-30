@@ -1,7 +1,9 @@
+pub mod aes128;
 pub mod checkpoint;
 pub mod disk;
 pub mod hls;
 pub mod http;
+pub mod manifest_runner;
 pub mod remux;
 pub mod speed;
 pub mod transport;
@@ -20,12 +22,16 @@ pub(crate) fn safe_url_host(url: &str) -> &str {
 }
 
 pub use hls::{
-    ManifestDownloadRequest, ManifestFormat, PhaseCallback, build_manifest_ffmpeg_args,
-    build_pipe_ffmpeg_args, download_manifest_with_transport, strip_disguised_ts_prefix,
+    ManifestDownloadRequest, ManifestFormat, build_manifest_ffmpeg_args, build_pipe_ffmpeg_args,
+    download_manifest_with_config, download_manifest_with_transport, parse_media_playlist,
+    strip_disguised_ts_prefix,
 };
 pub use http::{
     DownloadConfig, DownloadProgress, DownloadRequest, DownloadResult, ProgressCallback,
     SegmentedDownloader,
+};
+pub use manifest_runner::{
+    Aes128KeySpec, ByteRangeSpec, ManifestRunnerConfig, PhaseCallback, SegmentSpec, TrackPlan,
 };
 pub use remux::{RemuxRequest, remux_lossless};
 pub use speed::SpeedEstimator;
