@@ -18,8 +18,8 @@ use uuid::Uuid;
 use smf_core::core::cancel::cancel_pair;
 use smf_core::core::error::AppError;
 use smf_core::downloaders::hls::{
-    ManifestFormat, build_hls_client, build_manifest_ffmpeg_args, build_pipe_ffmpeg_args,
-    download_manifest_with_client, strip_disguised_ts_prefix,
+    ManifestFormat, build_hls_client, build_hls_http1_client, build_manifest_ffmpeg_args,
+    build_pipe_ffmpeg_args, download_manifest_with_client, strip_disguised_ts_prefix,
 };
 use smf_core::downloaders::remux::build_ffmpeg_args;
 use smf_core::downloaders::{
@@ -1059,6 +1059,176 @@ async fn real_ffmpeg_pipes_hls_mpegts_segments_into_valid_mp4() {
         .await
         .expect("verify output mp4");
     assert!(verify.success(), "resulting MP4 should decode cleanly");
+}
+
+#[tokio::test]
+async fn hls_streams_live_progress_before_first_segment_completes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let chunk_size = 32 * 1024;
+    let chunk_count = 4;
+    let total_len = chunk_size * chunk_count;
+    let chunk_data = vec![0x42u8; chunk_size];
+    let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.bin\n#EXT-X-ENDLIST\n";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let chunk_data = chunk_data.clone();
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 2048];
+                let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.starts_with("GET /index.m3u8") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        playlist.len(),
+                        playlist
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if req.starts_with("GET /seg0.bin") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    if socket.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for i in 0..chunk_count {
+                        if socket.write_all(&chunk_data).await.is_err() {
+                            return;
+                        }
+                        let _ = socket.flush().await;
+                        if i + 1 < chunk_count {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = TempDirGuard::new("hls-live-progress");
+    let output = dir.path().join("out.mp4");
+    let (_handle, token) = cancel_pair();
+    let client = build_hls_client().expect("hls client");
+    let _http1 = build_hls_http1_client().expect("hls http1 client");
+
+    let saw_partial = Arc::new(AtomicBool::new(false));
+    let saw_partial_cb = Arc::clone(&saw_partial);
+    let expected_total = total_len as u64;
+    let cb: smf_core::downloaders::ProgressCallback = Arc::new(move |p| {
+        if p.downloaded_bytes > 0 && p.downloaded_bytes < expected_total {
+            saw_partial_cb.store(true, Ordering::Relaxed);
+        }
+    });
+
+    // Non-TS payload is fine: we only verify live progress arrives during seg0 download
+    // before ffmpeg remux even runs (missing binary fails cleanly after seg0 completes).
+    let err = download_manifest_with_client(
+        &client,
+        "definitely-not-a-real-ffmpeg-binary-xyz",
+        ManifestDownloadRequest {
+            url: format!("{base_url}/index.m3u8"),
+            output_path: output,
+            headers: HashMap::new(),
+        },
+        token,
+        Some(cb),
+        None,
+    )
+    .await
+    .expect_err("non-ts remux with missing ffmpeg should fail after downloading seg0");
+    assert!(matches!(err, AppError::ExternalTool(_)));
+
+    server.abort();
+    assert!(
+        saw_partial.load(Ordering::Relaxed),
+        "expected live progress callback with partial bytes before segment #0 completed"
+    );
+}
+
+#[tokio::test]
+async fn hls_retries_truncated_segment_and_succeeds() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let expected_body = b"0123456789ABCDEF".repeat(128);
+    let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.bin\n#EXT-X-ENDLIST\n";
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let body_srv = expected_body.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let body_srv = body_srv.clone();
+            let attempts_srv = Arc::clone(&attempts_srv);
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 2048];
+                let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.starts_with("GET /index.m3u8") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        playlist.len(),
+                        playlist
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if req.starts_with("GET /seg0.bin") {
+                    let attempt = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_srv.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    if attempt == 0 {
+                        // Send truncated body and drop socket immediately.
+                        let _ = socket.write_all(&body_srv[..100]).await;
+                    } else {
+                        let _ = socket.write_all(&body_srv).await;
+                    }
+                    let _ = socket.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let dir = TempDirGuard::new("hls-truncated-retry");
+    let output = dir.path().join("out.mp4");
+    let (_handle, token) = cancel_pair();
+    let client = build_hls_client().expect("hls client");
+
+    let err = download_manifest_with_client(
+        &client,
+        "definitely-not-a-real-ffmpeg-binary-xyz",
+        ManifestDownloadRequest {
+            url: format!("{base_url}/index.m3u8"),
+            output_path: output,
+            headers: HashMap::new(),
+        },
+        token,
+        None,
+        None,
+    )
+    .await
+    .expect_err("missing ffmpeg fails after successful segment retry");
+    server.abort();
+    assert!(matches!(err, AppError::ExternalTool(_)));
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 2,
+        "expected truncated segment to be retried via HTTP/1.1 fallback"
+    );
 }
 
 #[tokio::test]
