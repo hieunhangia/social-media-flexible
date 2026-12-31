@@ -2067,3 +2067,36 @@ fn build_ytdlp_args_uses_muxed_first_format_selector_for_tiktok() {
         "bv*[protocol=https]+ba[protocol=https]/b[protocol=https]/bv*+ba/b"
     );
 }
+
+#[test]
+fn parse_ytdlp_json_drm_only_entry_classifies_as_drm_protected() {
+    use smf_core::ClientSurface;
+    use smf_core::UserErrorKind;
+    use smf_core::format_app_error;
+
+    let raw = r#"{
+        "title": "Protected Stream",
+        "formats": [
+            {
+                "url": "https://cdn.example.com/v.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "has_drm": true
+            }
+        ]
+    }"#;
+
+    let err = parse_ytdlp_json("https://www.youtube.com/watch?v=drm123", raw).unwrap_err();
+    assert!(matches!(err, AppError::ExternalTool(_)));
+    assert!(
+        err.to_string().contains("DRM-protected"),
+        "unexpected error: {err}"
+    );
+
+    let user_err = format_app_error(&err, Some(Platform::Youtube), ClientSurface::Web);
+    assert_eq!(user_err.kind, UserErrorKind::DrmProtected);
+    assert_eq!(user_err.code, "drm_protected");
+    assert!(user_err.message.contains("DRM"));
+}

@@ -22,6 +22,7 @@ use crate::core::models::JobLane;
 use crate::core::models::MediaKind;
 use crate::core::models::Platform;
 use crate::core::models::detect_platform;
+use crate::core::user_error::extract_stderr_excerpt;
 use crate::downloaders::DownloadProgress;
 use crate::downloaders::PhaseCallback;
 use crate::downloaders::ProgressCallback;
@@ -50,6 +51,7 @@ const MAX_STEM_LEN: usize = 80;
 const YTDLP_TIMEOUT: Duration = Duration::from_secs(90);
 const YTDLP_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 const STDERR_EXCERPT_CHARS: usize = 500;
+const STDERR_CAPTURE_CHARS: usize = 8192;
 const FORMAT_SELECTOR: &str = "bv*[protocol=https]+ba[protocol=https]/b[protocol=https]/bv*+ba/b";
 const TIKTOK_FORMAT_SELECTOR: &str = "b[protocol=https]/bv*[protocol=https]+ba[protocol=https]/b";
 const NATIVE_FORMAT_SELECTOR: &str = "bv*+ba/b";
@@ -673,11 +675,11 @@ async fn run_ytdlp_download_once(
                     continue;
                 }
                 let mut guard = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.chars().count() < STDERR_EXCERPT_CHARS {
+                if guard.chars().count() < STDERR_CAPTURE_CHARS {
                     if !guard.is_empty() {
                         guard.push('\n');
                     }
-                    let remaining = STDERR_EXCERPT_CHARS.saturating_sub(guard.chars().count());
+                    let remaining = STDERR_CAPTURE_CHARS.saturating_sub(guard.chars().count());
                     let chunk: String = trimmed.chars().take(remaining).collect();
                     guard.push_str(&chunk);
                 }
@@ -715,11 +717,12 @@ async fn run_ytdlp_download_once(
     let _ = stderr_task.await;
 
     if !status.success() {
-        let excerpt = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let message = if excerpt.trim().is_empty() {
+        let raw_stderr = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let excerpt = stderr_excerpt(&raw_stderr);
+        let message = if excerpt.is_empty() {
             format!("yt-dlp download exited with status {status}")
         } else {
-            format!("yt-dlp download exited with status {status}: {}", excerpt.trim())
+            format!("yt-dlp download exited with status {status}: {excerpt}")
         };
         return Err(AppError::ExternalTool(message));
     }
@@ -1037,11 +1040,7 @@ where
 }
 
 fn stderr_excerpt(stderr: &str) -> String {
-    stderr
-        .trim()
-        .chars()
-        .take(STDERR_EXCERPT_CHARS)
-        .collect::<String>()
+    extract_stderr_excerpt(stderr, STDERR_EXCERPT_CHARS)
 }
 
 fn resolve_entry(
@@ -1083,6 +1082,12 @@ fn resolve_entry(
         resolve_manifest_fallback(entry, &title, entry_headers, &entry_inherited_cookies)
     {
         return Ok(item);
+    }
+
+    if entry_has_drm_formats(entry) {
+        return Err(AppError::ExternalTool(
+            "yt-dlp entry contains only DRM-protected formats".to_owned(),
+        ));
     }
 
     Err(AppError::ExternalTool(
@@ -1814,6 +1819,20 @@ fn detect_format_kind(fmt: &Map<String, Value>) -> MediaKind {
 
 fn is_drm_format(fmt: &Map<String, Value>) -> bool {
     fmt.get("has_drm") == Some(&Value::Bool(true))
+}
+
+fn entry_has_drm_formats(entry: &Map<String, Value>) -> bool {
+    if is_drm_format(entry) {
+        return true;
+    }
+    for key in ["formats", "requested_formats"] {
+        if let Some(arr) = entry.get(key).and_then(Value::as_array)
+            && arr.iter().filter_map(Value::as_object).any(is_drm_format)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_storyboard_or_ignored(fmt: &Map<String, Value>) -> bool {

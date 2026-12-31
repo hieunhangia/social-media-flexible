@@ -14,6 +14,7 @@ use crate::core::error::AppError;
 use crate::core::models::JobLane;
 use crate::core::models::MediaKind;
 use crate::core::models::detect_platform;
+use crate::core::user_error::extract_stderr_excerpt;
 use crate::extractors::cookies::EphemeralCookieFile;
 use crate::extractors::types::CookieItem;
 use crate::extractors::types::ExtractedMedia;
@@ -359,9 +360,5 @@ where
 }
 
 fn stderr_excerpt(stderr: &str) -> String {
-    stderr
-        .trim()
-        .chars()
-        .take(STDERR_EXCERPT_CHARS)
-        .collect::<String>()
+    extract_stderr_excerpt(stderr, STDERR_EXCERPT_CHARS)
 }
