@@ -231,7 +231,7 @@ test("buildDesktopCaptureCode outputs smf1:<base64url> payload for binary app", 
   assert.throws(() => buildDesktopCaptureCode({ sourceUrl: "javascript:alert(1)" }));
 });
 
-test("manifest.json satisfies MV3 IDM sniffer schema with zero legacy permissions", () => {
+test("manifest.json satisfies MV3 toolbar-only sniffer schema with zero page overlays", () => {
   const manifestUrl = new URL("./manifest.json", import.meta.url);
   const manifest = JSON.parse(readFileSync(manifestUrl, "utf8"));
 
@@ -240,12 +240,12 @@ test("manifest.json satisfies MV3 IDM sniffer schema with zero legacy permission
   assert.equal(manifest.background?.type, "module");
   assert.equal(manifest.background?.scripts, undefined);
   assert.equal(manifest.browser_specific_settings, undefined);
+  assert.equal(manifest.action?.default_popup, "popup.html");
 
   assert.deepEqual(manifest.permissions, [
     "webRequest",
     "storage",
     "activeTab",
-    "contextMenus",
     "cookies",
   ]);
   assert.deepEqual(manifest.host_permissions, ["http://*/*", "https://*/*"]);
@@ -253,8 +253,10 @@ test("manifest.json satisfies MV3 IDM sniffer schema with zero legacy permission
 
   const raw = JSON.stringify(manifest);
   assert.equal(raw.includes('"downloads"'), false);
+  assert.equal(raw.includes('"contextMenus"'), false);
   assert.equal(raw.includes("127.0.0.1"), false);
   assert.equal(raw.includes("localhost"), false);
+  assert.equal(raw.includes("content.css"), false);
 
   const mainScript = manifest.content_scripts.find(
     (entry) => entry.world === "MAIN" && entry.js?.includes("page-hook.js"),
@@ -268,12 +270,10 @@ test("manifest.json satisfies MV3 IDM sniffer schema with zero legacy permission
   ]);
 
   const isolatedScript = manifest.content_scripts.find(
-    (entry) =>
-      entry.world === "ISOLATED" &&
-      entry.js?.includes("content.js") &&
-      entry.css?.includes("content.css"),
+    (entry) => entry.world === "ISOLATED" && entry.js?.includes("content.js"),
   );
   assert.ok(isolatedScript);
+  assert.equal(isolatedScript.css, undefined);
   assert.equal(isolatedScript.run_at, "document_idle");
   assert.deepEqual(isolatedScript.matches, ["http://*/*", "https://*/*"]);
   assert.deepEqual(isolatedScript.exclude_matches, [
@@ -281,15 +281,35 @@ test("manifest.json satisfies MV3 IDM sniffer schema with zero legacy permission
   ]);
 
   const war = manifest.web_accessible_resources.find((entry) =>
-    ["browser-api.js", "shared.js", "capture-parser.js", "media-sniffer.js"].every((r) =>
+    ["browser-api.js", "shared.js", "capture-parser.js"].every((r) =>
       entry.resources?.includes(r),
     ),
   );
   assert.ok(war);
+  assert.equal(war.resources.includes("media-sniffer.js"), false);
   assert.deepEqual(war.matches, ["http://*/*", "https://*/*"]);
+
+  const contentSrc = readFileSync(new URL("./content.js", import.meta.url), "utf8");
+  for (const forbidden of [
+    "attachShadow",
+    "smf-shadow-host",
+    "smf-media-btn",
+    "smf-video-bar",
+    "smf-corner-wrap",
+    "mousemove",
+    "requestAnimationFrame",
+    "setInterval",
+    "TAB_MEDIA_UPDATED",
+  ]) {
+    assert.equal(
+      contentSrc.includes(forbidden),
+      false,
+      `headless content.js must not contain ${forbidden}`,
+    );
+  }
 });
 
-test("build-extension.mjs outputs clean Chromium and Firefox MV3 packages without test files", () => {
+test("build-extension.mjs outputs clean Chromium and Firefox MV3 packages without test files or content.css", () => {
   const outDir = mkdtempSync(path.join(tmpdir(), "smf-ext-build-"));
   try {
     const result = buildExtension({ outDir });
@@ -298,8 +318,12 @@ test("build-extension.mjs outputs clean Chromium and Firefox MV3 packages withou
 
     assert.deepEqual(chromiumFiles.sort(), firefoxFiles.sort());
     assert.equal(chromiumFiles.some((name) => name.endsWith(".test.mjs")), false);
+    assert.equal(chromiumFiles.includes("content.css"), false);
     assert.ok(chromiumFiles.includes("manifest.json"));
     assert.ok(chromiumFiles.includes("background.js"));
+    assert.ok(chromiumFiles.includes("popup.html"));
+    assert.ok(chromiumFiles.includes("popup.js"));
+    assert.ok(chromiumFiles.includes("popup.css"));
     assert.ok(chromiumFiles.includes("media-sniffer.js"));
 
     const chromiumManifest = JSON.parse(

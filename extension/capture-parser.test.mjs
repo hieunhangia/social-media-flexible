@@ -5,7 +5,6 @@ import vm from "node:vm";
 
 import {
   extractMediaFromJsonText,
-  isCapturableImgCandidate,
   mergeCandidates,
   parseDashManifest,
 } from "./capture-parser.js";
@@ -423,57 +422,6 @@ test("mergeCandidates deduplicates by exact (url, audio_url), keeps higher quali
   );
   assert.equal(keptHigher.length, 1);
   assert.equal(keptHigher[0].qualityScore, 900);
-});
-
-test("isCapturableImgCandidate enforces URL and dimension rules", () => {
-  assert.equal(
-    isCapturableImgCandidate({
-      src: "https://scontent.xx.fbcdn.net/photo.jpg",
-      naturalWidth: 200,
-      naturalHeight: 150,
-    }),
-    true,
-  );
-  assert.equal(
-    isCapturableImgCandidate({
-      src: "https://scontent.xx.fbcdn.net/small.jpg",
-      naturalWidth: 199,
-      naturalHeight: 199,
-    }),
-    false,
-  );
-  assert.equal(
-    isCapturableImgCandidate({
-      src: "https://static.xx.fbcdn.net/rsrc.php/icon.png",
-      naturalWidth: 512,
-      naturalHeight: 512,
-    }),
-    false,
-  );
-  assert.equal(
-    isCapturableImgCandidate({
-      src: "https://static.xx.fbcdn.net/images/emoji/1f600.png",
-      naturalWidth: 512,
-      naturalHeight: 512,
-    }),
-    false,
-  );
-  assert.equal(
-    isCapturableImgCandidate({
-      src: "https://cdn.example.com/static/logo.png",
-      naturalWidth: 512,
-      naturalHeight: 512,
-    }),
-    false,
-  );
-  assert.equal(
-    isCapturableImgCandidate({
-      src: "data:image/png;base64,abc",
-      naturalWidth: 512,
-      naturalHeight: 512,
-    }),
-    false,
-  );
 });
 
 test("page-hook.js buffers payloads until smf-content-ready, caps oldest, and flushes in order", async () => {

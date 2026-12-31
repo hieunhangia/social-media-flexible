@@ -1,16 +1,14 @@
 import { ext, sessionGet, sessionRemove, sessionSet } from "./browser-api.js";
 import { classifyNetworkResponse, mergeMediaCandidates } from "./media-sniffer.js";
 import {
+  TAB_STORE_PREFIX,
   WEB_APP_ORIGIN,
-  buildCaptureRedirectUrl,
   computeRouteKey,
   isAllowedRedirectUrl,
   isHttpUrl,
   isOwnAppUrl,
 } from "./shared.js";
 
-const CONTEXT_MENU_ID = "smf-open-capture";
-const TAB_STORE_PREFIX = "smf_tab_";
 const PENDING_HEADER_TTL_MS = 60_000;
 const REQUEST_FILTER = { urls: ["http://*/*", "https://*/*"] };
 
@@ -87,21 +85,6 @@ function updateBadge(tabId, state) {
   }
 }
 
-async function notifyTab(tabId, state) {
-  if (!ext.tabs?.sendMessage || !Number.isInteger(tabId) || tabId < 0) {
-    return;
-  }
-  try {
-    await ext.tabs.sendMessage(tabId, {
-      action: "TAB_MEDIA_UPDATED",
-      items: state.items,
-      youtubeDetected: state.youtubeDetected,
-    });
-  } catch {
-    // Tab may not have content script injected yet (e.g. chrome:// or loading).
-  }
-}
-
 async function mergeIntoTab(tabId, incomingItems, youtubeDetectedFlag = false, pageUrl = "") {
   return enqueueTabTask(tabId, async () => {
     const current = await loadTabState(tabId);
@@ -130,42 +113,19 @@ async function mergeIntoTab(tabId, incomingItems, youtubeDetectedFlag = false, p
     if (changed) {
       await saveTabState(tabId, nextState);
       updateBadge(tabId, nextState);
-      void notifyTab(tabId, nextState);
     }
     return nextState;
   });
 }
 
-async function clearTab(tabId, nextRouteKey = "") {
+async function clearTab(tabId) {
   return enqueueTabTask(tabId, async () => {
-    if (nextRouteKey) {
-      tabRoutes.set(tabId, nextRouteKey);
-    } else {
-      tabRoutes.delete(tabId);
-    }
+    const resolvedRouteKey = tabRoutes.get(tabId) || "";
     await sessionRemove(tabKey(tabId));
-    const emptyState = { items: [], youtubeDetected: false, routeKey: nextRouteKey };
+    const emptyState = { items: [], youtubeDetected: false, routeKey: resolvedRouteKey };
     updateBadge(tabId, emptyState);
-    void notifyTab(tabId, emptyState);
     return emptyState;
   });
-}
-
-async function registerContextMenu() {
-  if (!ext.contextMenus) {
-    return;
-  }
-  try {
-    await ext.contextMenus.removeAll();
-    ext.contextMenus.create({
-      id: CONTEXT_MENU_ID,
-      title: "Mở trên social-media-flexible",
-      contexts: ["page", "link", "image", "video", "audio"],
-      documentUrlPatterns: ["http://*/*", "https://*/*"],
-    });
-  } catch {
-    // Ignore context menu registration failures on restricted environments.
-  }
 }
 
 function installWebRequestListeners() {
@@ -259,14 +219,6 @@ function installWebRequestListeners() {
 
 installWebRequestListeners();
 
-ext.runtime.onInstalled.addListener(() => {
-  void registerContextMenu();
-});
-
-ext.runtime.onStartup?.addListener(() => {
-  void registerContextMenu();
-});
-
 ext.tabs?.onRemoved?.addListener((tabId) => {
   tabRoutes.delete(tabId);
   tabQueues.delete(tabId);
@@ -287,64 +239,10 @@ ext.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
       await sessionRemove(tabKey(tabId));
       const emptyState = { items: [], youtubeDetected: false, routeKey: nextRoute };
       updateBadge(tabId, emptyState);
-      void notifyTab(tabId, emptyState);
     } else {
       tabRoutes.set(tabId, nextRoute);
     }
   });
-});
-
-ext.contextMenus?.onClicked?.addListener((info, tab) => {
-  if (info.menuItemId !== CONTEXT_MENU_ID) {
-    return;
-  }
-  const pageUrl = info.pageUrl || tab?.url || "";
-  if (isOwnAppUrl(pageUrl)) {
-    return;
-  }
-
-  let redirectUrl = "";
-  try {
-    if (
-      (info.mediaType === "image" || info.mediaType === "video" || info.mediaType === "audio") &&
-      isHttpUrl(info.srcUrl) &&
-      isHttpUrl(pageUrl)
-    ) {
-      redirectUrl = buildCaptureRedirectUrl({
-        sourceUrl: pageUrl,
-        title: tab?.title || null,
-        items: [
-          {
-            url: info.srcUrl,
-            media_kind: info.mediaType,
-            label:
-              info.mediaType === "video"
-                ? "Video"
-                : info.mediaType === "audio"
-                  ? "Audio"
-                  : "Image",
-            referer: pageUrl,
-          },
-        ],
-      });
-    } else {
-      const targetUrl = isHttpUrl(info.linkUrl) ? info.linkUrl : pageUrl;
-      if (!isHttpUrl(targetUrl) || isOwnAppUrl(targetUrl)) {
-        return;
-      }
-      redirectUrl = buildCaptureRedirectUrl({
-        sourceUrl: targetUrl,
-        title: tab?.title || null,
-        items: [],
-      });
-    }
-  } catch {
-    return;
-  }
-
-  if (redirectUrl && isAllowedRedirectUrl(redirectUrl)) {
-    void ext.tabs.create({ url: redirectUrl });
-  }
 });
 
 async function handleMessage(msg, sender) {
@@ -368,7 +266,7 @@ async function handleMessage(msg, sender) {
       const nextState = await mergeIntoTab(targetTabId, incoming, false, pageUrl);
       return {
         ok: true,
-        items: nextState.items,
+        count: nextState.items.length,
         youtubeDetected: nextState.youtubeDetected,
       };
     }
@@ -376,7 +274,7 @@ async function handleMessage(msg, sender) {
       if (targetTabId < 0) {
         return { ok: true, items: [], youtubeDetected: false };
       }
-      const state = await loadTabState(targetTabId);
+      const state = await enqueueTabTask(targetTabId, () => loadTabState(targetTabId));
       return {
         ok: true,
         items: state.items,
@@ -387,8 +285,7 @@ async function handleMessage(msg, sender) {
       if (targetTabId < 0) {
         return { ok: true };
       }
-      const routeKey = typeof msg.routeKey === "string" ? msg.routeKey : "";
-      await clearTab(targetTabId, routeKey);
+      await clearTab(targetTabId);
       return { ok: true };
     }
     case "OPEN_CAPTURE_URL": {

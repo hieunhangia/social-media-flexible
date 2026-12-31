@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "social-media-flexible Companion",
   "version": "0.2.0",
-  "description": "IDM-style media link sniffer for any website that redirects captured media to social-media-flexible.hieunhangia.dpdns.org.",
-  "permissions": ["webRequest", "storage", "activeTab", "contextMenus", "cookies"],
+  "description": "Toolbar-only media link sniffer for social-media-flexible.hieunhangia.dpdns.org with no floating page overlays.",
+  "permissions": ["webRequest", "storage", "activeTab", "cookies"],
   "host_permissions": [
     "http://*/*",
     "https://*/*"
@@ -32,7 +32,6 @@
         "https://social-media-flexible.hieunhangia.dpdns.org/*"
       ],
       "js": ["content.js"],
-      "css": ["content.css"],
       "world": "ISOLATED",
       "run_at": "document_idle"
     }
@@ -42,8 +41,7 @@
       "resources": [
         "browser-api.js",
         "shared.js",
-        "capture-parser.js",
-        "media-sniffer.js"
+        "capture-parser.js"
       ],
       "matches": [
         "http://*/*",

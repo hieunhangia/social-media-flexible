@@ -3,6 +3,7 @@ export const CAPTURE_ROUTE_PATH = "/capture";
 export const CAPTURE_BASE_URL = `${WEB_APP_ORIGIN}${CAPTURE_ROUTE_PATH}`;
 export const DESKTOP_CODE_PREFIX = "smf1:";
 export const COOKIE_CODE_PREFIX = "smfc1:";
+export const TAB_STORE_PREFIX = "smf_tab_";
 export const MAX_REDIRECT_ITEMS = 50;
 
 export const SUPPORTED_VIDEO_COOKIE_DOMAINS = Object.freeze([

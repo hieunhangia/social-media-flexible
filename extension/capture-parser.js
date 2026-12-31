@@ -730,14 +730,3 @@ export function mergeCandidates(existing, incoming, maxItems = 120) {
   }
   return result;
 }
-
-export function isCapturableImgCandidate({ src, naturalWidth, naturalHeight } = {}) {
-  if (!isHttpUrl(src)) {
-    return false;
-  }
-  const lower = src.toLowerCase();
-  if (lower.includes("rsrc.php") || lower.includes("emoji") || lower.includes("/static/")) {
-    return false;
-  }
-  return Math.max(naturalWidth || 0, naturalHeight || 0) >= MIN_IMAGE_DIM;
-}

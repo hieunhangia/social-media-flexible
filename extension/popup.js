@@ -1,6 +1,7 @@
 import { ext, getActiveTab } from "./browser-api.js";
 import {
   SUPPORTED_VIDEO_COOKIE_DOMAINS,
+  TAB_STORE_PREFIX,
   buildAllVideoCookiesCode,
   buildCaptureRedirectUrl,
   buildDesktopCaptureCode,
@@ -50,6 +51,8 @@ function flashCopied(btn, copiedLabel = "Đã chép ✓") {
   }, 1800);
   copyTimers.set(btn, timer);
 }
+
+const MAX_POPUP_MEDIA_ITEMS = 60;
 
 let activeTab = null;
 let tabItems = [];
@@ -245,10 +248,8 @@ function renderActiveTab(tab) {
     showFeedback("Chỉ hỗ trợ các trang web http:// hoặc https://.", "info");
   } else if (youtubeDetected || isYoutubeUrl(url)) {
     showFeedback("Phát hiện YouTube — copy mã cho app trên máy hoặc tải trên web.", "info");
-    els.btnOpenPage.textContent = "Tải ngay trên web";
   } else {
     showFeedback("");
-    els.btnOpenPage.textContent = "Tải ngay trên web";
   }
 }
 
@@ -272,7 +273,7 @@ function renderMediaList() {
     els.btnCopyAllImages.hidden = true;
   }
 
-  for (const item of tabItems.slice(0, 30)) {
+  for (const item of tabItems.slice(0, MAX_POPUP_MEDIA_ITEMS)) {
     const li = document.createElement("li");
     li.className = "media-item";
 
@@ -374,12 +375,33 @@ async function init() {
   }
 
   if (activeTab?.id && isHttpUrl(activeTab.url) && !isOwnAppUrl(activeTab.url)) {
+    const tabStorageKey = `${TAB_STORE_PREFIX}${activeTab.id}`;
+    let hasLiveUpdate = false;
+    if (ext.storage?.onChanged?.addListener) {
+      ext.storage.onChanged.addListener((changes, area) => {
+        if (area !== "session" || !changes || !(tabStorageKey in changes)) {
+          return;
+        }
+        hasLiveUpdate = true;
+        const next = changes[tabStorageKey]?.newValue;
+        if (!next || typeof next !== "object") {
+          tabItems = [];
+          youtubeDetected = false;
+        } else {
+          tabItems = Array.isArray(next.items) ? next.items : [];
+          youtubeDetected = Boolean(next.youtubeDetected);
+        }
+        renderActiveTab(activeTab);
+        renderMediaList();
+      });
+    }
+
     try {
       const res = await ext.runtime.sendMessage({
         action: "GET_TAB_MEDIA",
         tabId: activeTab.id,
       });
-      if (res?.ok) {
+      if (!hasLiveUpdate && res?.ok) {
         tabItems = Array.isArray(res.items) ? res.items : [];
         youtubeDetected = Boolean(res.youtubeDetected);
       }
