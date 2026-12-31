@@ -2,7 +2,76 @@ export const WEB_APP_ORIGIN = "https://social-media-flexible.hieunhangia.dpdns.o
 export const CAPTURE_ROUTE_PATH = "/capture";
 export const CAPTURE_BASE_URL = `${WEB_APP_ORIGIN}${CAPTURE_ROUTE_PATH}`;
 export const DESKTOP_CODE_PREFIX = "smf1:";
+export const COOKIE_CODE_PREFIX = "smfc1:";
 export const MAX_REDIRECT_ITEMS = 50;
+
+export const SUPPORTED_VIDEO_COOKIE_DOMAINS = Object.freeze([
+  Object.freeze({ platform: "youtube", domain: "youtube.com" }),
+  Object.freeze({ platform: "facebook", domain: "facebook.com" }),
+  Object.freeze({ platform: "instagram", domain: "instagram.com" }),
+  Object.freeze({ platform: "tiktok", domain: "tiktok.com" }),
+]);
+
+const VIDEO_COOKIE_ALLOWLISTS = Object.freeze({
+  youtube: new Set([
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "SAPISID",
+    "LOGIN_INFO",
+    "SIDCC",
+    "VISITOR_INFO1_LIVE",
+    "VISITOR_PRIVACY_METADATA",
+    "YSC",
+    "SOCS",
+    "CONSENT",
+    "PREF",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+    "__Secure-1PSIDTS",
+    "__Secure-3PSIDTS",
+    "__Secure-1PSIDCC",
+    "__Secure-3PSIDCC",
+    "__Secure-ROLLOUT_TOKEN",
+    "__Secure-YEC",
+  ]),
+  facebook: new Set(["c_user", "xs", "datr", "sb", "fr", "i_user", "ps_l", "ps_n"]),
+  instagram: new Set([
+    "sessionid",
+    "ds_user_id",
+    "csrftoken",
+    "mid",
+    "ig_did",
+    "rur",
+    "datr",
+    "shbid",
+    "shbts",
+  ]),
+  tiktok: new Set([
+    "sessionid",
+    "sessionid_ss",
+    "sid_tt",
+    "uid_tt",
+    "uid_tt_ss",
+    "sid_guard",
+    "ttwid",
+    "tt_chain_token",
+    "tt_csrf_token",
+    "msToken",
+    "odin_tt",
+    "s_v_web_id",
+    "passport_csrf_token",
+    "passport_csrf_token_default",
+    "store-idc",
+    "store-country-code",
+  ]),
+});
+
+const TRACKING_COOKIE_RE =
+  /^(?:_ga(?:_|$)|_gid$|_gat(?:_|$)|_gcl_|__utm|_fbp$|_fbc$|_ttp$|_tt_enable_cookie$|_clck$|_clsk$|_hjid|_hjsession|_hjfirstseen|_hjincludedin|_uetsid$|_uetvid$|_pin_unauth$|_rdt_uuid$|_scid|ajs_|mp_|amp_|optimizely|intercom-)/i;
 
 const MAX_TITLE_CHARS = 300;
 const ALLOWED_MEDIA_KINDS = new Set(["video", "audio", "image"]);
@@ -254,6 +323,160 @@ export function buildDesktopCaptureCode({ sourceUrl, title = null, items = [] } 
   const payload = buildCapturePayload({ sourceUrl, title, items });
   const encoded = encodeBase64Url(JSON.stringify(payload));
   return `${DESKTOP_CODE_PREFIX}${encoded}`;
+}
+
+export function getCookieQueryTarget(sourceUrl) {
+  if (!isHttpUrl(sourceUrl)) {
+    throw new Error("URL trang hiện tại không hợp lệ.");
+  }
+  const trimmed = sourceUrl.trim();
+  if (isYoutubeUrl(trimmed)) {
+    return { platform: "youtube", domain: "youtube.com", url: trimmed };
+  }
+  const platform = detectPlatform(trimmed);
+  if (platform === "facebook") {
+    return { platform, domain: "facebook.com", url: trimmed };
+  }
+  if (platform === "instagram") {
+    return { platform, domain: "instagram.com", url: trimmed };
+  }
+  if (platform === "tiktok") {
+    return { platform, domain: "tiktok.com", url: trimmed };
+  }
+  return { platform: "unknown", domain: extractNormalizedHost(trimmed), url: trimmed };
+}
+
+function stripCookieControlChars(value) {
+  return String(value ?? "").replace(/[\r\n\t]+/g, "");
+}
+
+function normalizeCookieDomain(cookie) {
+  const raw = stripCookieControlChars(cookie?.domain).trim();
+  if (!raw) {
+    return "";
+  }
+  if (cookie.hostOnly === true) {
+    return raw.replace(/^\.+/, "");
+  }
+  if (cookie.hostOnly === false && !raw.startsWith(".")) {
+    return `.${raw}`;
+  }
+  return raw;
+}
+
+export function filterCookiesForPlatform(
+  cookies,
+  platform = "unknown",
+  nowSec = Math.floor(Date.now() / 1000),
+) {
+  const allowlist = VIDEO_COOKIE_ALLOWLISTS[platform] || null;
+  const deduped = new Map();
+
+  for (const raw of Array.isArray(cookies) ? cookies : []) {
+    if (!raw || typeof raw !== "object") {
+      continue;
+    }
+    const name = stripCookieControlChars(raw.name).trim();
+    const domain = normalizeCookieDomain(raw);
+    if (!name || !domain) {
+      continue;
+    }
+    const rawExp = Number(raw.expirationDate ?? raw.expires);
+    const expires = Number.isFinite(rawExp) && rawExp > 0 ? Math.floor(rawExp) : null;
+    if (expires !== null && expires < nowSec) {
+      continue;
+    }
+    if (allowlist) {
+      if (!allowlist.has(name)) {
+        continue;
+      }
+    } else if (TRACKING_COOKIE_RE.test(name)) {
+      continue;
+    }
+
+    const rawPath = stripCookieControlChars(raw.path).trim();
+    const path = rawPath && rawPath.startsWith("/") ? rawPath : "/";
+    const value = stripCookieControlChars(raw.value);
+    const item = {
+      domain,
+      name,
+      value,
+      path,
+      secure: Boolean(raw.secure),
+      expires,
+      http_only: Boolean(raw.httpOnly ?? raw.http_only),
+    };
+
+    const key = `${domain.toLowerCase()}\0${path}\0${name}`;
+    const existing = deduped.get(key);
+    if (!existing || (item.expires ?? 0) > (existing.expires ?? 0)) {
+      deduped.set(key, item);
+    }
+  }
+
+  return Array.from(deduped.values());
+}
+
+export function buildAllVideoCookiesCode({
+  platformCookies = {},
+  activeTabUrl = "",
+  activeTabCookies = [],
+  nowSec = Math.floor(Date.now() / 1000),
+} = {}) {
+  const deduped = new Map();
+  const summary = [];
+
+  const appendItems = (label, items) => {
+    let addedForLabel = 0;
+    for (const item of items) {
+      const key = `${item.domain.toLowerCase()}\0${item.path}\0${item.name}`;
+      const existing = deduped.get(key);
+      if (!existing) {
+        deduped.set(key, item);
+        addedForLabel += 1;
+      } else if ((item.expires ?? 0) > (existing.expires ?? 0)) {
+        deduped.set(key, item);
+      }
+    }
+    if (addedForLabel > 0) {
+      summary.push({ domain: label, count: addedForLabel });
+    }
+  };
+
+  for (const entry of SUPPORTED_VIDEO_COOKIE_DOMAINS) {
+    const rawList = platformCookies?.[entry.platform] ?? platformCookies?.[entry.domain] ?? [];
+    const filtered = filterCookiesForPlatform(rawList, entry.platform, nowSec);
+    appendItems(entry.domain, filtered);
+  }
+
+  if (isHttpUrl(activeTabUrl) && !isOwnAppUrl(activeTabUrl)) {
+    const target = getCookieQueryTarget(activeTabUrl);
+    if (target.platform === "unknown" && target.domain) {
+      const filtered = filterCookiesForPlatform(activeTabCookies, "unknown", nowSec);
+      appendItems(target.domain, filtered);
+    }
+  }
+
+  const allCookies = Array.from(deduped.values());
+  if (allCookies.length === 0) {
+    throw new Error(
+      "Không tìm thấy cookie cần thiết (YouTube, Facebook, Instagram, TikTok hoặc trang hiện tại).",
+    );
+  }
+
+  const domains = summary.map((s) => s.domain);
+  const payload = {
+    v: 1,
+    domains,
+    cookies: allCookies,
+  };
+  const encoded = encodeBase64Url(JSON.stringify(payload));
+  return {
+    code: `${COOKIE_CODE_PREFIX}${encoded}`,
+    count: allCookies.length,
+    domains,
+    summary,
+  };
 }
 
 export async function copyTextToClipboard(text) {

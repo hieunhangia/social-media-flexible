@@ -227,7 +227,7 @@ mod tests {
             Platform::Youtube,
             Some("ERROR: [youtube] abc: Sign in to confirm you're not a bot."),
         ));
-        assert!(yt_bot.contains("Cookies từ trình duyệt"));
+        assert!(yt_bot.contains("cookie từ extension"));
         assert!(yt_bot.contains("Cài đặt"));
         assert!(!yt_bot.contains("PO Token"));
         assert_no_raw_stderr(&yt_bot);
@@ -290,10 +290,10 @@ mod tests {
         assert!(bad_capture.contains("Dữ liệu đầu vào"));
 
         let bad_cookies = format_app_error(
-            &AppError::BadRequest("cookies file is unreadable".into()),
+            &AppError::BadRequest("invalid cookie code: payload is empty".into()),
             Some(Platform::Unknown),
         );
-        assert!(bad_cookies.contains("cookies"));
+        assert!(bad_cookies.contains("cookie"));
         assert!(bad_cookies.contains("Cài đặt"));
 
         let bad_state = format_app_error(

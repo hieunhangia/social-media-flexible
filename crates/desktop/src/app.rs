@@ -39,6 +39,8 @@ use smf_core::core::models::MediaKind;
 use smf_core::core::models::detect_platform;
 use smf_core::downloaders::DownloadConfig;
 use smf_core::downloaders::SegmentedDownloader;
+use smf_core::extractors::decode_cookie_code;
+use smf_core::extractors::summarize_cookies_by_domain;
 use smf_core::storage::FileStorage;
 use smf_core::storage::LocalFileStorage;
 use smf_core::storage::SqliteStore;
@@ -153,8 +155,7 @@ pub enum Message {
     OpenDownloadRoot,
     ToggleSettings,
     DraftDownloadDirChanged(String),
-    DraftCookiesBrowserChanged(String),
-    DraftCookiesFileChanged(String),
+    DraftCookieStringChanged(String),
     PickDownloadFolder,
     FolderPicked(Option<PathBuf>),
     SaveSettings,
@@ -172,8 +173,7 @@ pub enum Message {
 pub struct DesktopApp {
     settings: DesktopSettings,
     draft_download_dir: String,
-    draft_cookies_browser: String,
-    draft_cookies_file: String,
+    draft_cookie_string: String,
     settings_open: bool,
     store: SqliteStore,
     storage: Arc<LocalFileStorage>,
@@ -276,8 +276,7 @@ fn boot() -> (DesktopApp, Task<Message>) {
 
     let state = DesktopApp {
         draft_download_dir: settings.download_dir.display().to_string(),
-        draft_cookies_browser: settings.cookies_from_browser.clone(),
-        draft_cookies_file: settings.cookies_file.clone(),
+        draft_cookie_string: settings.cookie_string.clone(),
         settings,
         settings_open: false,
         store,
@@ -693,8 +692,7 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             state.settings_open = !state.settings_open;
             if state.settings_open {
                 state.draft_download_dir = state.settings.download_dir.display().to_string();
-                state.draft_cookies_browser = state.settings.cookies_from_browser.clone();
-                state.draft_cookies_file = state.settings.cookies_file.clone();
+                state.draft_cookie_string = state.settings.cookie_string.clone();
             }
             Task::none()
         }
@@ -702,12 +700,8 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             state.draft_download_dir = v;
             Task::none()
         }
-        Message::DraftCookiesBrowserChanged(v) => {
-            state.draft_cookies_browser = v;
-            Task::none()
-        }
-        Message::DraftCookiesFileChanged(v) => {
-            state.draft_cookies_file = v;
+        Message::DraftCookieStringChanged(v) => {
+            state.draft_cookie_string = v;
             Task::none()
         }
         Message::PickDownloadFolder => {
@@ -747,10 +741,34 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                 return Task::none();
             }
 
+            let trimmed_cookie = state.draft_cookie_string.trim();
+            let cookie_summary = if trimmed_cookie.is_empty() {
+                String::new()
+            } else {
+                match decode_cookie_code(trimmed_cookie) {
+                    Ok(items) => {
+                        let total = items.len();
+                        let by_domain = summarize_cookies_by_domain(&items);
+                        let detail = format_cookie_domain_summary(&by_domain);
+                        if detail.is_empty() {
+                            format!(" ({total} cookie)")
+                        } else {
+                            format!(" ({total} cookie: {detail})")
+                        }
+                    }
+                    Err(err) => {
+                        state.notice = Some(Notice {
+                            kind: NoticeKind::Error,
+                            text: format_app_error(&err, None),
+                        });
+                        return Task::none();
+                    }
+                }
+            };
+
             let new_settings = DesktopSettings {
                 download_dir: PathBuf::from(trimmed_dir),
-                cookies_from_browser: state.draft_cookies_browser.trim().to_owned(),
-                cookies_file: state.draft_cookies_file.trim().to_owned(),
+                cookie_string: trimmed_cookie.to_owned(),
             };
 
             if let Err(err) = std::fs::create_dir_all(&new_settings.download_dir) {
@@ -773,12 +791,13 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             let old_manager = std::mem::replace(&mut state.manager, new_manager);
             state.storage = new_storage;
             state.settings = new_settings;
+            state.draft_cookie_string = state.settings.cookie_string.clone();
             state.manager_generation = state.manager_generation.wrapping_add(1);
             state.settings_open = false;
             state.notice = Some(Notice {
                 kind: NoticeKind::Ok,
                 text: format!(
-                    "Đã lưu cài đặt. Thư mục tải: {}",
+                    "Đã lưu cài đặt{cookie_summary}. Thư mục tải: {}",
                     state.settings.download_dir.display()
                 ),
             });
@@ -1415,30 +1434,41 @@ fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let yt_grid_1 = row![
-        labeled_input(
-            "Cookies trình duyệt (tuỳ chọn: chrome, firefox, edge, brave)",
-            "vd: firefox",
-            &state.draft_cookies_browser,
-            Message::DraftCookiesBrowserChanged,
-        ),
-        labeled_input(
-            "File cookies.txt (tuỳ chọn)",
-            "/đường/dẫn/cookies.txt",
-            &state.draft_cookies_file,
-            Message::DraftCookiesFileChanged,
-        ),
-    ]
-    .spacing(10);
+    let cookie_input = labeled_input(
+        "Chuỗi cookie từ extension (smfc1:..., tuỳ chọn)",
+        "Dán chuỗi cookie sao chép từ extension...",
+        &state.draft_cookie_string,
+        Message::DraftCookieStringChanged,
+    );
+
+    let trimmed_cookie = state.draft_cookie_string.trim();
+    let cookie_status: Element<'_, Message> = if trimmed_cookie.is_empty() {
+        text("Nhấn \"Copy cookie tải video\" 1 lần trên extension để lấy đủ cookie YouTube, Facebook, Instagram, TikTok (và trang đang mở nếu có).")
+            .size(11)
+            .color(TEXT_MUTED)
+            .into()
+    } else {
+        match decode_cookie_code(trimmed_cookie) {
+            Ok(items) => {
+                let by_domain = summarize_cookies_by_domain(&items);
+                let detail = format_cookie_domain_summary(&by_domain);
+                text(format!("Đã nhận diện {} cookie: {detail}", items.len()))
+                    .size(11)
+                    .color(TEXT_OK)
+                    .into()
+            }
+            Err(_) => text("Chuỗi cookie không hợp lệ hoặc bị hỏng. Hãy sao chép lại từ extension.")
+                .size(11)
+                .color(TEXT_ERR)
+                .into(),
+        }
+    };
 
     let panel = column![
         text("Cài đặt ứng dụng cục bộ (không cần API token)").size(15),
         text("Thư mục lưu file tải về").size(12).color(TEXT_MUTED),
         folder_row,
-        text("Tùy chọn YouTube / Cookies (tuỳ chọn)")
-            .size(12)
-            .color(TEXT_MUTED),
-        yt_grid_1,
+        column![cookie_input, cookie_status].spacing(4),
         row![
             text("Lưu ý: Các công cụ yt-dlp, ffmpeg, gallery-dl, deno, bgutil-pot và plugin được quản lý trong thư mục tools cạnh file chạy.")
                 .size(12)
@@ -1454,6 +1484,14 @@ fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
     .spacing(10);
 
     card(panel.into())
+}
+
+fn format_cookie_domain_summary(by_domain: &[(String, usize)]) -> String {
+    by_domain
+        .iter()
+        .map(|(domain, count)| format!("{domain} ({count})"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn view_download_card(state: &DesktopApp) -> Element<'_, Message> {

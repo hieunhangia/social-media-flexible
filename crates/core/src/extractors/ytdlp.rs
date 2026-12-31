@@ -68,8 +68,7 @@ const FILE_PREFIX: &str = "SMF_FILE|";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct YtdlpConfig {
-    pub cookies_file: Option<PathBuf>,
-    pub cookies_from_browser: Option<String>,
+    pub cookies: Option<Vec<CookieItem>>,
     pub pot_provider_url: Option<String>,
     pub ytdlp_plugin_dirs: Option<PathBuf>,
     pub youtube_player_clients: Option<String>,
@@ -79,7 +78,6 @@ pub struct YtdlpConfig {
 pub struct YtdlpArgOptions<'a> {
     pub deno_path: &'a str,
     pub cookie_file: Option<&'a Path>,
-    pub cookies_from_browser: Option<&'a str>,
     pub impersonate: bool,
     pub force_ipv4: bool,
     pub pot_provider_url: Option<&'a str>,
@@ -117,7 +115,7 @@ pub fn build_ytdlp_inspect_args(source_url: &str, opts: &YtdlpArgOptions<'_>) ->
         args.push(OsString::from("chrome"));
     }
 
-    push_cookie_args(&mut args, opts.cookie_file, opts.cookies_from_browser);
+    push_cookie_args(&mut args, opts.cookie_file);
 
     args.push(OsString::from("--"));
     args.push(OsString::from(source_url));
@@ -198,7 +196,7 @@ pub fn build_ytdlp_args(source_url: &str, opts: &YtdlpArgOptions<'_>) -> Vec<OsS
         args.push(OsString::from("chrome"));
     }
 
-    push_cookie_args(&mut args, opts.cookie_file, opts.cookies_from_browser);
+    push_cookie_args(&mut args, opts.cookie_file);
 
     args.push(OsString::from("--"));
     args.push(OsString::from(source_url));
@@ -281,7 +279,7 @@ pub fn build_ytdlp_download_args_with_selection(
         args.push(OsString::from("chrome"));
     }
 
-    push_cookie_args(&mut args, opts.cookie_file, opts.cookies_from_browser);
+    push_cookie_args(&mut args, opts.cookie_file);
 
     args.push(OsString::from("--"));
     args.push(OsString::from(source_url));
@@ -404,13 +402,12 @@ pub async fn extract_with_ytdlp(
     let has_request_cookies = cookies.is_some_and(|c| !c.is_empty());
     let force_ipv4 = is_youtube;
 
-    let (cookie_file, cookies_from_browser) = resolve_cookie_source(cookies, ytdlp_cfg)?;
+    let cookie_file = resolve_cookie_source(cookies, ytdlp_cfg)?;
     let cookie_path = cookie_file.as_ref().map(EphemeralCookieFile::path);
 
     let base_opts = YtdlpArgOptions {
         deno_path,
         cookie_file: cookie_path,
-        cookies_from_browser,
         impersonate: hint_impersonate,
         force_ipv4,
         pot_provider_url: ytdlp_cfg.pot_provider_url.as_deref(),
@@ -497,7 +494,6 @@ pub async fn extract_with_ytdlp(
     {
         let cookieless_opts = YtdlpArgOptions {
             cookie_file: None,
-            cookies_from_browser: None,
             impersonate: impersonate_available,
             ..base_opts.clone()
         };
@@ -517,7 +513,6 @@ pub async fn extract_with_ytdlp(
             {
                 let plain_cookieless_opts = YtdlpArgOptions {
                     cookie_file: None,
-                    cookies_from_browser: None,
                     impersonate: false,
                     ..base_opts
                 };
@@ -593,13 +588,12 @@ pub async fn download_with_ytdlp_native_with_selection(
     let is_youtube = detect_platform(source_url) == Platform::Youtube;
     let force_ipv4 = is_youtube;
 
-    let (cookie_file, cookies_from_browser) = resolve_cookie_source(cookies, ytdlp_cfg)?;
+    let cookie_file = resolve_cookie_source(cookies, ytdlp_cfg)?;
     let cookie_path = cookie_file.as_ref().map(EphemeralCookieFile::path);
 
     let base_opts = YtdlpArgOptions {
         deno_path,
         cookie_file: cookie_path,
-        cookies_from_browser,
         impersonate: false,
         force_ipv4,
         pot_provider_url: ytdlp_cfg.pot_provider_url.as_deref(),
@@ -976,23 +970,21 @@ async fn run_ytdlp_once(
     parse_ytdlp_json(source_url, &stdout)
 }
 
-fn resolve_cookie_source<'a>(
+fn resolve_cookie_source(
     cookies: Option<&[CookieItem]>,
-    ytdlp_cfg: &'a YtdlpConfig,
-) -> Result<(Option<EphemeralCookieFile>, Option<&'a str>), AppError> {
+    ytdlp_cfg: &YtdlpConfig,
+) -> Result<Option<EphemeralCookieFile>, AppError> {
     if let Some(list) = cookies
         && !list.is_empty()
     {
-        return Ok((Some(EphemeralCookieFile::create(list)?), None));
+        return Ok(Some(EphemeralCookieFile::create(list)?));
     }
-    if let Some(path) = ytdlp_cfg
-        .cookies_file
-        .as_deref()
-        .filter(|p| !p.as_os_str().is_empty())
+    if let Some(list) = ytdlp_cfg.cookies.as_deref()
+        && !list.is_empty()
     {
-        return Ok((Some(EphemeralCookieFile::copy_from_path(path)?), None));
+        return Ok(Some(EphemeralCookieFile::create(list)?));
     }
-    Ok((None, trimmed_non_empty(ytdlp_cfg.cookies_from_browser.as_deref())))
+    Ok(None)
 }
 
 fn format_js_runtime(deno_path: &str) -> String {
@@ -1028,17 +1020,10 @@ fn push_youtube_extractor_args(
     }
 }
 
-fn push_cookie_args(
-    args: &mut Vec<OsString>,
-    cookie_file: Option<&Path>,
-    cookies_from_browser: Option<&str>,
-) {
+fn push_cookie_args(args: &mut Vec<OsString>, cookie_file: Option<&Path>) {
     if let Some(path) = cookie_file {
         args.push(OsString::from("--cookies"));
         args.push(path.as_os_str().to_os_string());
-    } else if let Some(browser) = trimmed_non_empty(cookies_from_browser) {
-        args.push(OsString::from("--cookies-from-browser"));
-        args.push(OsString::from(browser));
     }
 }
 
@@ -2125,13 +2110,12 @@ pub async fn inspect_with_ytdlp(
     let has_request_cookies = cookies.is_some_and(|c| !c.is_empty());
     let force_ipv4 = is_youtube;
 
-    let (cookie_file, cookies_from_browser) = resolve_cookie_source(cookies, ytdlp_cfg)?;
+    let cookie_file = resolve_cookie_source(cookies, ytdlp_cfg)?;
     let cookie_path = cookie_file.as_ref().map(EphemeralCookieFile::path);
 
     let base_opts = YtdlpArgOptions {
         deno_path,
         cookie_file: cookie_path,
-        cookies_from_browser,
         impersonate: hint_impersonate,
         force_ipv4,
         pot_provider_url: ytdlp_cfg.pot_provider_url.as_deref(),
@@ -2222,7 +2206,6 @@ pub async fn inspect_with_ytdlp(
     {
         let cookieless_opts = YtdlpArgOptions {
             cookie_file: None,
-            cookies_from_browser: None,
             impersonate: impersonate_available,
             ..base_opts.clone()
         };
@@ -2243,7 +2226,6 @@ pub async fn inspect_with_ytdlp(
             {
                 let plain_cookieless_opts = YtdlpArgOptions {
                     cookie_file: None,
-                    cookies_from_browser: None,
                     impersonate: false,
                     ..base_opts
                 };

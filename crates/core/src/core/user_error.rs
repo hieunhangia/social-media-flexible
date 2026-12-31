@@ -210,7 +210,7 @@ pub fn format_app_error(
         }
         AppError::BadRequest(msg) => {
             let lower = msg.to_ascii_lowercase();
-            let kind = if lower.contains("cookies file") {
+            let kind = if lower.contains("cookie code") {
                 UserErrorKind::InvalidCookiesConfig
             } else if lower.contains("only failed or canceled")
                 || lower.contains("only server lane")
@@ -465,7 +465,7 @@ fn classify_priority_one(lower: &str) -> Option<UserErrorKind> {
     if contains_any(
         lower,
         &[
-            "configured cookies file is unreadable",
+            "invalid cookie code",
             "failed to create ephemeral cookie",
             "failed to write ephemeral cookie",
         ],
@@ -934,10 +934,10 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
     match kind {
         UserErrorKind::YoutubeBotCheck => match surface {
             ClientSurface::Web => {
-                "YouTube đang chặn IP máy chủ (yêu cầu xác minh không phải bot). Hãy cấu hình PO Token hoặc cookies YouTube trên máy chủ, hoặc tải trực tiếp bằng ứng dụng trên máy."
+                "YouTube đang chặn IP máy chủ (yêu cầu đăng nhập xác minh không phải bot). Hãy sao chép cookie từ extension và dán vào hộp thoại để tải cho phiên này."
             }
             ClientSurface::Desktop => {
-                "YouTube đang yêu cầu xác minh không phải bot từ mạng hiện tại. Hãy chọn Cookies từ trình duyệt trong Cài đặt hoặc thử lại sau."
+                "YouTube đang yêu cầu xác minh không phải bot từ mạng hiện tại. Hãy sao chép cookie từ extension và dán vào Cài đặt hoặc thử lại sau."
             }
         },
         UserErrorKind::YoutubeMembersOnly => {
@@ -945,10 +945,10 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
         }
         UserErrorKind::YoutubeAgeRestricted => match surface {
             ClientSurface::Web => {
-                "Video YouTube này bị giới hạn độ tuổi. Hãy cấu hình cookies YouTube trên máy chủ hoặc tải bằng ứng dụng trên máy."
+                "Video YouTube này bị giới hạn độ tuổi và cần đăng nhập. Hãy sao chép cookie từ extension và dán vào hộp thoại để tải cho phiên này."
             }
             ClientSurface::Desktop => {
-                "Video YouTube này bị giới hạn độ tuổi. Hãy chọn Cookies từ trình duyệt trong Cài đặt rồi thử lại."
+                "Video YouTube này bị giới hạn độ tuổi. Hãy sao chép cookie từ extension và dán vào Cài đặt rồi thử lại."
             }
         },
         UserErrorKind::YoutubePremiereOrLive => {
@@ -992,7 +992,7 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
                 "Nội dung TikTok này ở chế độ riêng tư hoặc yêu cầu đăng nhập/xác minh. Hãy dùng extension bắt trực tiếp hoặc thử lại bằng ứng dụng trên máy."
             }
             ClientSurface::Desktop => {
-                "Nội dung TikTok này ở chế độ riêng tư hoặc yêu cầu đăng nhập/xác minh. Hãy chọn Cookies từ trình duyệt trong Cài đặt hoặc dùng extension để bắt trực tiếp."
+                "Nội dung TikTok này ở chế độ riêng tư hoặc yêu cầu đăng nhập/xác minh. Hãy sao chép cookie từ extension dán vào Cài đặt hoặc dùng extension để bắt trực tiếp."
             }
         },
         UserErrorKind::TiktokUnavailable => match surface {
@@ -1008,7 +1008,7 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
                 "Nội dung Facebook này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập. Hãy dùng extension trình duyệt để bắt trực tiếp."
             }
             ClientSurface::Desktop => {
-                "Nội dung Facebook này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập. Hãy chọn Cookies từ trình duyệt trong Cài đặt hoặc dùng mã từ extension."
+                "Nội dung Facebook này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập. Hãy sao chép cookie từ extension dán vào Cài đặt hoặc dùng mã từ extension."
             }
         },
         UserErrorKind::FacebookUnavailable => {
@@ -1019,7 +1019,7 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
                 "Instagram đang yêu cầu đăng nhập hoặc tạm giới hạn truy cập từ máy chủ. Hãy thử lại sau ít phút hoặc dùng extension trình duyệt để bắt trực tiếp."
             }
             ClientSurface::Desktop => {
-                "Instagram đang yêu cầu đăng nhập hoặc tạm giới hạn truy cập. Hãy chọn Cookies từ trình duyệt trong Cài đặt, dùng mã từ extension hoặc thử lại sau."
+                "Instagram đang yêu cầu đăng nhập hoặc tạm giới hạn truy cập. Hãy sao chép cookie từ extension dán vào Cài đặt, dùng mã từ extension hoặc thử lại sau."
             }
         },
         UserErrorKind::InstagramUnavailable => {
@@ -1056,10 +1056,10 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
         }
         UserErrorKind::InvalidCookiesConfig => match surface {
             ClientSurface::Web => {
-                "Không đọc được tệp cookies đã cấu hình trên máy chủ. Vui lòng kiểm tra lại cấu hình."
+                "Chuỗi cookie không hợp lệ hoặc bị hỏng. Hãy sao chép lại từ nút Copy cookie tải video trên extension."
             }
             ClientSurface::Desktop => {
-                "Không đọc được tệp cookies đã chọn. Vui lòng kiểm tra lại trong Cài đặt."
+                "Chuỗi cookie trong Cài đặt không hợp lệ hoặc bị hỏng. Hãy sao chép lại từ extension."
             }
         },
         UserErrorKind::DrmProtected => {
@@ -1206,11 +1206,11 @@ mod tests {
             let web = classify_raw_error(Platform::Youtube, raw, ClientSurface::Web);
             assert_eq!(web.kind, UserErrorKind::YoutubeBotCheck);
             assert_eq!(web.code, "youtube_bot_check");
-            assert!(web.message.contains("PO Token"));
+            assert!(web.message.contains("cookie từ extension"));
 
             let desktop = classify_raw_error(Platform::Youtube, raw, ClientSurface::Desktop);
             assert_eq!(desktop.kind, UserErrorKind::YoutubeBotCheck);
-            assert!(desktop.message.contains("Cookies từ trình duyệt"));
+            assert!(desktop.message.contains("cookie từ extension"));
         }
 
         let cases = [
@@ -1356,7 +1356,7 @@ mod tests {
             ),
             (
                 Platform::Unknown,
-                "configured cookies file is unreadable",
+                "invalid cookie code: payload is empty",
                 UserErrorKind::InvalidCookiesConfig,
             ),
             (
@@ -1476,7 +1476,7 @@ mod tests {
         );
         assert_eq!(
             format_app_error(
-                &AppError::BadRequest("bad cookies file".into()),
+                &AppError::BadRequest("invalid cookie code: bad base64".into()),
                 None,
                 ClientSurface::Web
             )

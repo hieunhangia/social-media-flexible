@@ -219,6 +219,60 @@
       </section>
     </div>
 
+    <div id="cookie-modal" class="modal-backdrop" hidden>
+      <div
+        class="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="cookie-modal-title"
+        aria-describedby="cookie-modal-message"
+      >
+        <div class="modal-header">
+          <h2 id="cookie-modal-title">Video này cần đăng nhập</h2>
+          <button
+            id="btn-cookie-close"
+            type="button"
+            class="btn btn-ghost btn-sm"
+            aria-label="Đóng hộp thoại"
+          >
+            ✕
+          </button>
+        </div>
+        <p id="cookie-modal-message" class="modal-message"></p>
+        <p class="modal-hint">
+          Mở extension trên trình duyệt, nhấn <strong>Copy cookie tải video</strong> rồi dán chuỗi
+          <code>smfc1:...</code> vào ô bên dưới. Cookie không được lưu trữ và chỉ dùng cho đúng phiên
+          này.
+        </p>
+        <form id="cookie-modal-form" class="modal-form" novalidate>
+          <label for="cookie-modal-input" class="sr-only">Chuỗi cookie từ extension</label>
+          <div class="token-row">
+            <input
+              id="cookie-modal-input"
+              type="password"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              placeholder="Dán chuỗi smfc1:... từ extension"
+            />
+            <button
+              id="btn-cookie-toggle"
+              type="button"
+              class="btn btn-secondary"
+              aria-label="Hiện hoặc ẩn chuỗi cookie"
+            >
+              Hiện
+            </button>
+          </div>
+          <p id="cookie-modal-error" class="inline-error" role="alert" hidden></p>
+          <div class="modal-actions">
+            <button id="btn-cookie-cancel" type="button" class="btn btn-ghost">Hủy</button>
+            <button id="btn-cookie-submit" type="submit" class="btn btn-primary">Tiếp tục</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
     <script type="module" src="/static/app.js"></script>
   </body>

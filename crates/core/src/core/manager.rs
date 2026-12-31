@@ -297,12 +297,24 @@ impl JobManager {
         let source_url = built.source_url;
         let platform = detect_platform(&source_url);
         let (_, cancel) = cancel_pair();
+        let effective_cookies = input
+            .cookies
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .or_else(|| {
+                self.inner
+                    .config
+                    .ytdlp
+                    .cookies
+                    .as_deref()
+                    .filter(|c| !c.is_empty())
+            });
 
         match inspect_with_ytdlp(
             &self.inner.config.ytdlp_path,
             &self.inner.config.deno_path,
             &source_url,
-            input.cookies.as_deref(),
+            effective_cookies,
             &self.inner.config.ytdlp,
             Some(self.inner.downloader.transport()),
             cancel.clone(),
@@ -318,7 +330,7 @@ impl JobManager {
                     && let Ok(gdl_res) = extract_with_gallery_dl(
                         &self.inner.config.gallery_dl_path,
                         &source_url,
-                        input.cookies.as_deref(),
+                        effective_cookies,
                         &self.inner.config.ytdlp,
                         cancel,
                     )
@@ -330,8 +342,10 @@ impl JobManager {
                     res.item_count = gdl_res.items.len();
                 }
 
-                let cache_key = inspect_cache_key(&source_url, input.cookies.as_deref());
-                store_inspect_cache(&self.inner.inspect_cache, cache_key, raw_json);
+                if effective_cookies.is_none() {
+                    let cache_key = inspect_cache_key(&source_url);
+                    store_inspect_cache(&self.inner.inspect_cache, cache_key, raw_json);
+                }
                 Ok(res)
             }
             Err(err)
@@ -341,7 +355,7 @@ impl JobManager {
                 match extract_with_gallery_dl(
                     &self.inner.config.gallery_dl_path,
                     &source_url,
-                    input.cookies.as_deref(),
+                    effective_cookies,
                     &self.inner.config.ytdlp,
                     cancel,
                 )
@@ -815,6 +829,10 @@ async fn run_job(
         return;
     }
 
+    let cookies = cookies
+        .filter(|c| !c.is_empty())
+        .or_else(|| inner.config.ytdlp.cookies.clone().filter(|c| !c.is_empty()));
+
     let (extracted_res, fallback_cookies, extracted_by_ytdlp) = match pre_extracted {
         Some(mut res) => {
             if let Some(cookie_list) = cookies.as_deref() {
@@ -825,8 +843,11 @@ async fn run_job(
         }
         None => {
             let mut used_ytdlp = false;
-            let cache_key = inspect_cache_key(&job.source_url, cookies.as_deref());
-            let cached_raw = load_inspect_cache(&inner.inspect_cache, &cache_key);
+            let has_cookies = cookies.as_deref().is_some_and(|c| !c.is_empty());
+            let cache_key = (!has_cookies).then(|| inspect_cache_key(&job.source_url));
+            let cached_raw = cache_key
+                .as_deref()
+                .and_then(|key| load_inspect_cache(&inner.inspect_cache, key));
 
             let res = if !selection.is_default() {
                 if let Some(raw_json) = cached_raw {
@@ -845,11 +866,13 @@ async fn run_job(
                     .await
                     {
                         Ok((_, raw_json)) => {
-                            store_inspect_cache(
-                                &inner.inspect_cache,
-                                cache_key,
-                                raw_json.clone(),
-                            );
+                            if let Some(key) = cache_key {
+                                store_inspect_cache(
+                                    &inner.inspect_cache,
+                                    key,
+                                    raw_json.clone(),
+                                );
+                            }
                             used_ytdlp = true;
                             parse_ytdlp_json_with_selection(&job.source_url, &raw_json, &selection)
                         }
@@ -2397,9 +2420,8 @@ pub async fn cleanup_temp_dir(temp_dir: &Path) -> usize {
     removed
 }
 
-fn inspect_cache_key(source_url: &str, cookies: Option<&[CookieItem]>) -> String {
-    let has_cookies = cookies.is_some_and(|c| !c.is_empty());
-    format!("{}|{}", u8::from(has_cookies), source_url.trim())
+fn inspect_cache_key(source_url: &str) -> String {
+    source_url.trim().to_owned()
 }
 
 fn store_inspect_cache(

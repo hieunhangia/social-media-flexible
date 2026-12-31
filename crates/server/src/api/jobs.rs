@@ -23,12 +23,47 @@ use crate::zip_stream::stream_zip_archive_from_storage;
 use smf_core::core::error::AppError;
 use smf_core::core::manager::CreateJobInput;
 use smf_core::core::manager::InspectInput;
+use smf_core::core::models::DirectMediaItem;
+use smf_core::core::models::DownloadMode;
 use smf_core::core::models::Job;
 use smf_core::core::models::JobStatus;
 use smf_core::core::models::now_epoch_ms;
 use smf_core::core::zip_store::prepare_zip_entries_from_stored_files;
+use smf_core::extractors::CookieItem;
 use smf_core::extractors::InspectResult;
+use smf_core::extractors::decode_cookie_code;
 use smf_core::storage::build_content_disposition_string;
+
+#[derive(Debug, Deserialize)]
+pub struct InspectRequest {
+    pub source_url: String,
+    #[serde(default)]
+    pub cookie_code: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateJobRequest {
+    pub source_url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub direct_items: Option<Vec<DirectMediaItem>>,
+    #[serde(default)]
+    pub cookie_code: Option<String>,
+    #[serde(default)]
+    pub video_format_id: Option<String>,
+    #[serde(default)]
+    pub audio_format_id: Option<String>,
+    #[serde(default)]
+    pub download_mode: Option<DownloadMode>,
+}
+
+fn decode_optional_cookie_code(raw: Option<&str>) -> Result<Option<Vec<CookieItem>>, AppError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    decode_cookie_code(trimmed).map(Some)
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ListJobsQuery {
@@ -94,16 +129,31 @@ pub struct DownloadLinkResponse {
 
 pub async fn inspect_media(
     State(state): State<AppState>,
-    Json(input): Json<InspectInput>,
+    Json(req): Json<InspectRequest>,
 ) -> Result<Json<InspectResult>, ApiError> {
+    let cookies = decode_optional_cookie_code(req.cookie_code.as_deref())?;
+    let input = InspectInput {
+        source_url: req.source_url,
+        cookies,
+    };
     let result = state.manager.inspect_url(input).await?;
     Ok(Json(result))
 }
 
 pub async fn create_job(
     State(state): State<AppState>,
-    Json(input): Json<CreateJobInput>,
+    Json(req): Json<CreateJobRequest>,
 ) -> Result<(StatusCode, Json<ApiJob>), ApiError> {
+    let cookies = decode_optional_cookie_code(req.cookie_code.as_deref())?;
+    let input = CreateJobInput {
+        source_url: req.source_url,
+        title: req.title,
+        direct_items: req.direct_items,
+        cookies,
+        video_format_id: req.video_format_id,
+        audio_format_id: req.audio_format_id,
+        download_mode: req.download_mode,
+    };
     let job = state.manager.submit_job(input).await?;
     Ok((StatusCode::CREATED, Json(ApiJob::from(job))))
 }

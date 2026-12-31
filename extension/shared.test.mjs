@@ -14,12 +14,15 @@ import {
   detectPlatformClient,
   formatClientError,
   formatJobError,
+  isLoginRequiredErrorCode,
 } from "../web/format.js";
 import {
   CAPTURE_BASE_URL,
+  COOKIE_CODE_PREFIX,
   DESKTOP_CODE_PREFIX,
   MAX_REDIRECT_ITEMS,
   WEB_APP_ORIGIN,
+  buildAllVideoCookiesCode,
   buildCapturePayload,
   buildCaptureRedirectUrl,
   buildDesktopCaptureCode,
@@ -27,7 +30,9 @@ import {
   decodeBase64Url,
   detectPlatform,
   encodeBase64Url,
+  filterCookiesForPlatform,
   formatBytesCompact,
+  getCookieQueryTarget,
   isAllowedRedirectUrl,
   isOwnAppUrl,
   isYoutubeUrl,
@@ -236,12 +241,17 @@ test("manifest.json satisfies MV3 IDM sniffer schema with zero legacy permission
   assert.equal(manifest.background?.scripts, undefined);
   assert.equal(manifest.browser_specific_settings, undefined);
 
-  assert.deepEqual(manifest.permissions, ["webRequest", "storage", "activeTab", "contextMenus"]);
+  assert.deepEqual(manifest.permissions, [
+    "webRequest",
+    "storage",
+    "activeTab",
+    "contextMenus",
+    "cookies",
+  ]);
   assert.deepEqual(manifest.host_permissions, ["http://*/*", "https://*/*"]);
   assert.equal(manifest.optional_host_permissions, undefined);
 
   const raw = JSON.stringify(manifest);
-  assert.equal(raw.includes('"cookies"'), false);
   assert.equal(raw.includes('"downloads"'), false);
   assert.equal(raw.includes("127.0.0.1"), false);
   assert.equal(raw.includes("localhost"), false);
@@ -417,4 +427,208 @@ test("web/format.js detects platforms and formats server-provided Vietnamese err
     "Không thể thực hiện thao tác.",
   );
   assert.equal(formatClientError(null), "Đã xảy ra lỗi. Vui lòng thử lại.");
+});
+
+test("cookie target detection and platform filtering keep only essential cookies", () => {
+  assert.equal(COOKIE_CODE_PREFIX, "smfc1:");
+
+  assert.deepEqual(getCookieQueryTarget("https://youtu.be/dQw4w9WgXcQ"), {
+    platform: "youtube",
+    domain: "youtube.com",
+    url: "https://youtu.be/dQw4w9WgXcQ",
+  });
+  assert.equal(getCookieQueryTarget("https://www.tiktok.com/@u/video/1").domain, "tiktok.com");
+  assert.equal(getCookieQueryTarget("https://www.facebook.com/reel/1").domain, "facebook.com");
+  assert.equal(getCookieQueryTarget("https://www.instagram.com/p/1/").domain, "instagram.com");
+  assert.equal(getCookieQueryTarget("https://example.org/watch/1").domain, "example.org");
+
+  const nowSec = 1_700_000_000;
+  const ytFiltered = filterCookiesForPlatform(
+    [
+      {
+        domain: ".youtube.com",
+        hostOnly: false,
+        name: "SID",
+        value: "sid-val",
+        path: "/",
+        secure: true,
+        httpOnly: false,
+        expirationDate: nowSec + 3600,
+      },
+      {
+        domain: "youtube.com",
+        hostOnly: false,
+        name: "__Secure-1PSID",
+        value: "psid-val",
+        path: "/",
+        secure: true,
+        httpOnly: true,
+        expirationDate: nowSec + 7200,
+      },
+      {
+        domain: ".youtube.com",
+        hostOnly: false,
+        name: "VISITOR_INFO1_LIVE",
+        value: "expired-val",
+        path: "/",
+        secure: true,
+        httpOnly: true,
+        expirationDate: nowSec - 60,
+      },
+      {
+        domain: ".youtube.com",
+        hostOnly: false,
+        name: "GPS",
+        value: "noise",
+        path: "/",
+        secure: false,
+        httpOnly: false,
+      },
+      {
+        domain: ".youtube.com",
+        hostOnly: false,
+        name: "_ga",
+        value: "tracking",
+        path: "/",
+        secure: false,
+        httpOnly: false,
+      },
+      {
+        domain: ".youtube.com",
+        hostOnly: false,
+        name: "SID",
+        value: "newer-sid-val",
+        path: "/",
+        secure: true,
+        httpOnly: false,
+        expirationDate: nowSec + 9999,
+      },
+    ],
+    "youtube",
+    nowSec,
+  );
+  assert.deepEqual(
+    ytFiltered.map((c) => [c.domain, c.name, c.value, c.http_only]),
+    [
+      [".youtube.com", "SID", "newer-sid-val", false],
+      [".youtube.com", "__Secure-1PSID", "psid-val", true],
+    ],
+  );
+
+  // Generic site drops analytics cookies but retains cf_clearance and session cookies.
+  const genericFiltered = filterCookiesForPlatform(
+    [
+      { domain: "example.org", hostOnly: true, name: "cf_clearance", value: "ok", path: "/" },
+      { domain: ".example.org", hostOnly: false, name: "session", value: "s1", path: "/" },
+      { domain: ".example.org", hostOnly: false, name: "_ga_ABC123", value: "drop", path: "/" },
+      { domain: ".example.org", hostOnly: false, name: "_fbp", value: "drop", path: "/" },
+    ],
+    "unknown",
+    nowSec,
+  );
+  assert.deepEqual(
+    genericFiltered.map((c) => [c.domain, c.name]),
+    [
+      ["example.org", "cf_clearance"],
+      [".example.org", "session"],
+    ],
+  );
+});
+
+test("buildAllVideoCookiesCode bundles all major platforms plus active site in one click", () => {
+  const nowSec = 1_700_000_000;
+  const combined = buildAllVideoCookiesCode({
+    platformCookies: {
+      youtube: [
+        { domain: ".youtube.com", hostOnly: false, name: "SID", value: "yt1", path: "/" },
+        { domain: ".youtube.com", hostOnly: false, name: "GPS", value: "drop", path: "/" },
+      ],
+      facebook: [
+        { domain: ".facebook.com", hostOnly: false, name: "c_user", value: "fb1", path: "/" },
+        { domain: ".facebook.com", hostOnly: false, name: "xs", value: "fb2", path: "/" },
+        { domain: ".facebook.com", hostOnly: false, name: "wd", value: "drop", path: "/" },
+      ],
+      instagram: [
+        { domain: ".instagram.com", hostOnly: false, name: "sessionid", value: "ig1", path: "/" },
+      ],
+      tiktok: [
+        { domain: ".tiktok.com", hostOnly: false, name: "ttwid", value: "tt1", path: "/" },
+        {
+          domain: ".tiktok.com",
+          hostOnly: false,
+          name: "tt_chain_token",
+          value: "expired",
+          path: "/",
+          expirationDate: nowSec - 10,
+        },
+      ],
+    },
+    activeTabUrl: "https://vimeo.com/12345",
+    activeTabCookies: [
+      { domain: "vimeo.com", hostOnly: true, name: "vuid", value: "vm1", path: "/" },
+      { domain: ".vimeo.com", hostOnly: false, name: "_ga", value: "drop", path: "/" },
+    ],
+    nowSec,
+  });
+
+  assert.equal(combined.count, 6);
+  assert.deepEqual(combined.domains, [
+    "youtube.com",
+    "facebook.com",
+    "instagram.com",
+    "tiktok.com",
+    "vimeo.com",
+  ]);
+  assert.deepEqual(combined.summary, [
+    { domain: "youtube.com", count: 1 },
+    { domain: "facebook.com", count: 2 },
+    { domain: "instagram.com", count: 1 },
+    { domain: "tiktok.com", count: 1 },
+    { domain: "vimeo.com", count: 1 },
+  ]);
+
+  const decoded = JSON.parse(decodeBase64Url(combined.code.slice(COOKIE_CODE_PREFIX.length)));
+  assert.equal(decoded.v, 1);
+  assert.deepEqual(decoded.domains, combined.domains);
+  assert.equal(decoded.cookies.length, 6);
+
+  assert.throws(() =>
+    buildAllVideoCookiesCode({
+      platformCookies: {},
+      activeTabUrl: "chrome://extensions",
+      activeTabCookies: [],
+      nowSec,
+    }),
+  );
+});
+
+test("isLoginRequiredErrorCode matches only login-required error codes", () => {
+  for (const code of [
+    "private_or_login_required",
+    "facebook_private_or_login",
+    "tiktok_private_or_login",
+    "instagram_login_or_rate_limit",
+    "youtube_private",
+    "youtube_age_restricted",
+    "youtube_bot_check",
+    "age_restricted",
+  ]) {
+    assert.equal(isLoginRequiredErrorCode(code), true, `expected true for ${code}`);
+  }
+  for (const code of [
+    "youtube_unavailable",
+    "tiktok_region_locked",
+    "tiktok_ip_blocked",
+    "drm_protected",
+    "content_not_found",
+    "rate_limited",
+    "network_error",
+    "youtube_members_only",
+    "invalid_cookies_config",
+    "",
+    null,
+    undefined,
+  ]) {
+    assert.equal(isLoginRequiredErrorCode(code), false, `expected false for ${code}`);
+  }
 });

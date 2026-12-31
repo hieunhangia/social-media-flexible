@@ -22,6 +22,7 @@ import {
   formatRelativeTime,
   formatSpeed,
   friendlyFileType,
+  isLoginRequiredErrorCode,
   isSafeHttpUrl,
   platformLabel,
   statusLabel,
@@ -44,6 +45,10 @@ const state = {
   inspectResult: null,
   inspecting: false,
   submittingSelection: false,
+  ephemeralCookie: null,
+  cookieModal: null,
+  cookieSubmitting: false,
+  promptedJobIds: new Set(),
 };
 
 const els = {
@@ -76,6 +81,15 @@ const els = {
   btnRefresh: document.getElementById("btn-refresh"),
   jobsList: document.getElementById("jobs-list"),
   jobsEmpty: document.getElementById("jobs-empty"),
+  cookieModal: document.getElementById("cookie-modal"),
+  cookieModalMessage: document.getElementById("cookie-modal-message"),
+  cookieModalForm: document.getElementById("cookie-modal-form"),
+  cookieModalInput: document.getElementById("cookie-modal-input"),
+  cookieModalError: document.getElementById("cookie-modal-error"),
+  btnCookieClose: document.getElementById("btn-cookie-close"),
+  btnCookieCancel: document.getElementById("btn-cookie-cancel"),
+  btnCookieToggle: document.getElementById("btn-cookie-toggle"),
+  btnCookieSubmit: document.getElementById("btn-cookie-submit"),
   toastContainer: document.getElementById("toast-container"),
   filterTabs: Array.from(document.querySelectorAll(".tab[data-filter]")),
   countEls: {
@@ -167,6 +181,77 @@ function clearAuthFailure() {
   showSettingsAlert("");
 }
 
+function showCookieModalError(message) {
+  if (!message) {
+    els.cookieModalError.textContent = "";
+    els.cookieModalError.hidden = true;
+    return;
+  }
+  els.cookieModalError.textContent = message;
+  els.cookieModalError.hidden = false;
+}
+
+function openCookieModal(config) {
+  state.cookieModal = config;
+  state.cookieSubmitting = false;
+  els.cookieModalMessage.textContent =
+    config?.message || "Nội dung này yêu cầu đăng nhập để tiếp tục tải.";
+  els.cookieModalInput.value = "";
+  els.cookieModalInput.type = "password";
+  els.btnCookieToggle.textContent = "Hiện";
+  els.btnCookieSubmit.disabled = false;
+  els.btnCookieSubmit.textContent = "Tiếp tục";
+  showCookieModalError("");
+  els.cookieModal.hidden = false;
+  window.setTimeout(() => {
+    els.cookieModalInput.focus();
+  }, 0);
+}
+
+function closeCookieModal() {
+  state.cookieModal = null;
+  state.cookieSubmitting = false;
+  els.cookieModalInput.value = "";
+  els.cookieModalInput.type = "password";
+  els.btnCookieToggle.textContent = "Hiện";
+  els.btnCookieSubmit.disabled = false;
+  els.btnCookieSubmit.textContent = "Tiếp tục";
+  showCookieModalError("");
+  els.cookieModal.hidden = true;
+}
+
+function getEphemeralCookieForUrl(sourceUrl) {
+  if (
+    state.ephemeralCookie &&
+    typeof sourceUrl === "string" &&
+    state.ephemeralCookie.sourceUrl === sourceUrl
+  ) {
+    return state.ephemeralCookie.cookieCode;
+  }
+  return undefined;
+}
+
+function maybePromptCookieForJobFailure(prevJob, nextJob) {
+  if (
+    !nextJob?.id ||
+    nextJob.status !== "failed" ||
+    !isLoginRequiredErrorCode(nextJob.error_code) ||
+    !prevJob ||
+    !ACTIVE_STATUSES.has(prevJob.status) ||
+    state.promptedJobIds.has(nextJob.id) ||
+    state.cookieModal !== null
+  ) {
+    return;
+  }
+  state.promptedJobIds.add(nextJob.id);
+  openCookieModal({
+    mode: "retry_job",
+    sourceUrl: nextJob.source_url,
+    title: nextJob.title || undefined,
+    message: formatJobError(nextJob),
+  });
+}
+
 function scheduleReconnect() {
   if (state.authError || state.reconnectTimer !== null) {
     return;
@@ -222,8 +307,12 @@ function connectWebSocket() {
       }
       renderJobs();
     } else if ((msg.type === "job_created" || msg.type === "job_updated") && msg.job?.id) {
+      const prevJob = state.jobsById.get(msg.job.id);
       state.jobsById.set(msg.job.id, msg.job);
       renderJobs();
+      if (msg.type === "job_updated") {
+        maybePromptCookieForJobFailure(prevJob, msg.job);
+      }
     } else if (msg.type === "job_deleted" && msg.id) {
       state.jobsById.delete(msg.id);
       renderJobs();
@@ -688,6 +777,18 @@ function buildJobCard(job) {
   }
 
   if (RETRYABLE_STATUSES.has(status) && job.lane === "server") {
+    if (status === "failed" && isLoginRequiredErrorCode(job.error_code)) {
+      actions.appendChild(
+        createActionButton("Dán cookie", "btn-primary", `cookie-retry:${job.id}`, async () => {
+          openCookieModal({
+            mode: "retry_job",
+            sourceUrl: job.source_url,
+            title: job.title || undefined,
+            message: formatJobError(job),
+          });
+        }),
+      );
+    }
     actions.appendChild(
       createActionButton("Thử lại", "btn-secondary", `retry:${job.id}`, async () => {
         try {
@@ -918,6 +1019,10 @@ async function submitSelectedDownload(mode) {
     title,
     download_mode: mode,
   };
+  const sessionCookie = getEphemeralCookieForUrl(result.source_url);
+  if (sessionCookie) {
+    payload.cookie_code = sessionCookie;
+  }
   if (mode === "video_only") {
     if (!videoId) return;
     payload.video_format_id = videoId;
@@ -951,11 +1056,89 @@ async function submitSelectedDownload(mode) {
       handleAuthFailure(formatClientError(err));
       return;
     }
+    if (err instanceof ApiError && isLoginRequiredErrorCode(err.detailCode)) {
+      openCookieModal({
+        mode: "submit_job",
+        sourceUrl: result.source_url,
+        title,
+        downloadPayload: { ...payload },
+        message: formatClientError(err),
+      });
+      return;
+    }
     showFormError(
       formatClientError(err, "Không thể gửi yêu cầu tải lúc này. Vui lòng thử lại."),
     );
   } finally {
     setInspectBusy(false);
+  }
+}
+
+async function handleCookieModalSubmit(event) {
+  event.preventDefault();
+  if (!state.cookieModal || state.cookieSubmitting) return;
+  showCookieModalError("");
+
+  const cookieCode = els.cookieModalInput.value.trim();
+  if (!cookieCode) {
+    showCookieModalError("Vui lòng dán chuỗi cookie smfc1:... sao chép từ extension.");
+    els.cookieModalInput.focus();
+    return;
+  }
+  if (!cookieCode.startsWith("smfc1:")) {
+    showCookieModalError(
+      "Chuỗi cookie không đúng định dạng. Hãy nhấn \"Copy cookie tải video\" trên extension.",
+    );
+    els.cookieModalInput.focus();
+    return;
+  }
+
+  const ctx = state.cookieModal;
+  state.cookieSubmitting = true;
+  els.btnCookieSubmit.disabled = true;
+  els.btnCookieSubmit.textContent = "Đang xử lý...";
+
+  try {
+    if (ctx.mode === "inspect") {
+      const result = await inspectMedia(getStoredToken(), {
+        source_url: ctx.sourceUrl,
+        cookie_code: cookieCode,
+      });
+      state.ephemeralCookie = { sourceUrl: result.source_url, cookieCode };
+      state.inspectResult = result;
+      showFormError("");
+      closeCookieModal();
+      renderInspectPanel();
+      showToast("Đã nhận cookie tạm cho phiên này.", "ok");
+    } else {
+      const payload = ctx.downloadPayload
+        ? { ...ctx.downloadPayload, cookie_code: cookieCode }
+        : {
+            source_url: ctx.sourceUrl,
+            title: ctx.title,
+            cookie_code: cookieCode,
+          };
+      const job = await createJob(getStoredToken(), payload);
+      if (job?.id) {
+        state.jobsById.set(job.id, job);
+        renderJobs();
+      }
+      closeCookieModal();
+      showToast("Đã gửi tác vụ với cookie tạm cho phiên này.", "ok");
+    }
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      closeCookieModal();
+      handleAuthFailure(formatClientError(err));
+      return;
+    }
+    showCookieModalError(
+      formatClientError(err, "Không thể sử dụng chuỗi cookie này. Vui lòng thử lại."),
+    );
+  } finally {
+    state.cookieSubmitting = false;
+    els.btnCookieSubmit.disabled = false;
+    els.btnCookieSubmit.textContent = "Tiếp tục";
   }
 }
 
@@ -991,6 +1174,31 @@ function bindEvents() {
   els.inputUrl.addEventListener("input", () => {
     updatePlatformPill();
     if (!els.formError.hidden) showFormError("");
+    const current = els.inputUrl.value.trim();
+    if (state.ephemeralCookie && state.ephemeralCookie.sourceUrl !== current) {
+      state.ephemeralCookie = null;
+    }
+  });
+
+  els.btnCookieClose.addEventListener("click", () => closeCookieModal());
+  els.btnCookieCancel.addEventListener("click", () => closeCookieModal());
+  els.btnCookieToggle.addEventListener("click", () => {
+    const isPassword = els.cookieModalInput.type === "password";
+    els.cookieModalInput.type = isPassword ? "text" : "password";
+    els.btnCookieToggle.textContent = isPassword ? "Ẩn" : "Hiện";
+  });
+  els.cookieModalForm.addEventListener("submit", (event) => {
+    void handleCookieModalSubmit(event);
+  });
+  els.cookieModal.addEventListener("click", (event) => {
+    if (event.target === els.cookieModal) {
+      closeCookieModal();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !els.cookieModal.hidden) {
+      closeCookieModal();
+    }
   });
 
   els.btnDlVideo.addEventListener("click", () => {
@@ -1028,22 +1236,37 @@ function bindEvents() {
 
     state.inspecting = true;
     state.inspectResult = null;
+    if (state.ephemeralCookie && state.ephemeralCookie.sourceUrl !== sourceUrl) {
+      state.ephemeralCookie = null;
+    }
     renderInspectPanel();
 
     els.btnSubmit.disabled = true;
     const originalLabel = els.btnSubmit.textContent;
     els.btnSubmit.textContent = "Đang kiểm tra...";
     try {
-      const result = await inspectMedia(getStoredToken(), { source_url: sourceUrl });
+      const result = await inspectMedia(getStoredToken(), {
+        source_url: sourceUrl,
+        cookie_code: getEphemeralCookieForUrl(sourceUrl),
+      });
       state.inspectResult = result;
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         handleAuthFailure(formatClientError(err));
         return;
       }
-      showFormError(
-        formatClientError(err, "Không thể kiểm tra các tùy chọn chất lượng cho đường dẫn này."),
+      const message = formatClientError(
+        err,
+        "Không thể kiểm tra các tùy chọn chất lượng cho đường dẫn này.",
       );
+      showFormError(message);
+      if (err instanceof ApiError && isLoginRequiredErrorCode(err.detailCode)) {
+        openCookieModal({
+          mode: "inspect",
+          sourceUrl,
+          message,
+        });
+      }
     } finally {
       state.inspecting = false;
       els.btnSubmit.disabled = false;

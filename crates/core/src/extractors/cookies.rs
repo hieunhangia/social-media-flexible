@@ -7,10 +7,122 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::core::error::AppError;
 use crate::extractors::types::CookieItem;
+
+pub const COOKIE_CODE_PREFIX: &str = "smfc1:";
+
+#[derive(Debug, Deserialize)]
+struct RawCookiePayload {
+    #[serde(default)]
+    cookies: Vec<CookieItem>,
+}
+
+pub fn is_cookie_code(raw: &str) -> bool {
+    raw.trim().starts_with(COOKIE_CODE_PREFIX)
+}
+
+pub fn decode_cookie_code(raw: &str) -> Result<Vec<CookieItem>, AppError> {
+    let trimmed = raw.trim();
+    let encoded = trimmed
+        .strip_prefix(COOKIE_CODE_PREFIX)
+        .ok_or_else(|| {
+            AppError::BadRequest(format!(
+                "invalid cookie code: missing {COOKIE_CODE_PREFIX} prefix"
+            ))
+        })?
+        .trim();
+
+    if encoded.is_empty() {
+        return Err(AppError::BadRequest(
+            "invalid cookie code: payload is empty".to_owned(),
+        ));
+    }
+
+    let padded = encoded.trim_end_matches('=');
+    let bytes = URL_SAFE_NO_PAD
+        .decode(padded)
+        .map_err(|e| AppError::BadRequest(format!("invalid cookie code base64url: {e}")))?;
+
+    let payload: RawCookiePayload = serde_json::from_slice(&bytes)
+        .map_err(|e| AppError::BadRequest(format!("invalid cookie code JSON: {e}")))?;
+
+    let cookies: Vec<CookieItem> = payload
+        .cookies
+        .into_iter()
+        .filter_map(|mut item| {
+            item.domain = strip_control_delims(&item.domain).trim().to_owned();
+            item.name = strip_control_delims(&item.name).trim().to_owned();
+            item.value = strip_control_delims(&item.value);
+            if let Some(ref mut path) = item.path {
+                let cleaned = strip_control_delims(path).trim().to_owned();
+                if cleaned.is_empty() {
+                    item.path = None;
+                } else {
+                    *path = cleaned;
+                }
+            }
+            if item.domain.is_empty() || item.name.is_empty() {
+                None
+            } else {
+                Some(item)
+            }
+        })
+        .collect();
+
+    if cookies.is_empty() {
+        return Err(AppError::BadRequest(
+            "invalid cookie code: no valid cookies found".to_owned(),
+        ));
+    }
+
+    Ok(cookies)
+}
+
+pub fn summarize_cookies_by_domain(cookies: &[CookieItem]) -> Vec<(String, usize)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for cookie in cookies {
+        let label = normalize_cookie_summary_domain(&cookie.domain);
+        if label.is_empty() {
+            continue;
+        }
+        if let Some(count) = counts.get_mut(&label) {
+            *count += 1;
+        } else {
+            order.push(label.clone());
+            counts.insert(label, 1);
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|domain| counts.get(&domain).map(|&c| (domain, c)))
+        .collect()
+}
+
+fn normalize_cookie_summary_domain(raw: &str) -> String {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    for base in ["youtube.com", "facebook.com", "instagram.com", "tiktok.com"] {
+        if cleaned == base || cleaned.ends_with(&format!(".{base}")) {
+            return base.to_owned();
+        }
+    }
+    cleaned
+        .strip_prefix("www.")
+        .unwrap_or(&cleaned)
+        .to_owned()
+}
 
 pub fn format_netscape_cookies(cookies: &[CookieItem]) -> String {
     let mut out = String::from("# Netscape HTTP Cookie File\n");
@@ -312,16 +424,6 @@ impl EphemeralCookieFile {
     pub fn create(cookies: &[CookieItem]) -> Result<Self, AppError> {
         let content = format_netscape_cookies(cookies);
         Self::write_bytes(content.as_bytes())
-    }
-
-    pub fn copy_from_path(src: &Path) -> Result<Self, AppError> {
-        let bytes = std::fs::read(src).map_err(|err| {
-            AppError::BadRequest(format!(
-                "configured cookies file is unreadable '{}': {err}",
-                src.display()
-            ))
-        })?;
-        Self::write_bytes(&bytes)
     }
 
     fn write_bytes(bytes: &[u8]) -> Result<Self, AppError> {

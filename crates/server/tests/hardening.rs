@@ -727,17 +727,13 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
 fn app_config_parses_and_validates_youtube_env_vars() {
     let cfg = AppConfig::from_lookup(|key| match key {
         "API_TOKEN" => Some("strong-secret".to_owned()),
-        "YTDLP_COOKIES_FILE" => Some("/data/cookies/youtube.txt".to_owned()),
         "YTDLP_POT_PROVIDER_URL" => Some("http://bgutil-provider:4416/".to_owned()),
         "YOUTUBE_PLAYER_CLIENTS" => Some("tv_downgraded,web".to_owned()),
         _ => None,
     })
     .expect("valid youtube env vars");
 
-    assert_eq!(
-        cfg.ytdlp.cookies_file.as_deref(),
-        Some(Path::new("/data/cookies/youtube.txt"))
-    );
+    assert_eq!(cfg.ytdlp.cookies, None);
     assert_eq!(
         cfg.ytdlp.pot_provider_url.as_deref(),
         Some("http://bgutil-provider:4416")

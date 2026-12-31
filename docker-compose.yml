@@ -24,7 +24,6 @@ services:
       STORAGE_DIR: /data/files
       DB_PATH: /data/social_media_flexible.db
       YTDLP_POT_PROVIDER_URL: ${YTDLP_POT_PROVIDER_URL:-http://bgutil-provider:4416}
-      YTDLP_COOKIES_FILE: ${YTDLP_COOKIES_FILE:-}
       YOUTUBE_PLAYER_CLIENTS: ${YOUTUBE_PLAYER_CLIENTS:-}
       FILE_TTL_SECONDS: ${FILE_TTL_SECONDS:-3600}
       CLEANUP_INTERVAL_SECONDS: ${CLEANUP_INTERVAL_SECONDS:-60}
@@ -32,9 +31,6 @@ services:
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - app_data:/data
-      # Optional: mount a read-only YouTube Netscape cookies.txt exported from a secondary account
-      # and set YTDLP_COOKIES_FILE=/data/cookies/youtube.txt in .env
-      # - ./youtube-cookies.txt:/data/cookies/youtube.txt:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/health"]
       interval: 30s

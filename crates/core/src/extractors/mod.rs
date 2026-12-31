@@ -4,9 +4,13 @@ pub mod gallery_dl;
 pub mod types;
 pub mod ytdlp;
 
+pub use cookies::COOKIE_CODE_PREFIX;
 pub use cookies::EphemeralCookieFile;
 pub use cookies::build_cookie_header_for_url;
+pub use cookies::decode_cookie_code;
+pub use cookies::is_cookie_code;
 pub use cookies::parse_ytdlp_cookies;
+pub use cookies::summarize_cookies_by_domain;
 pub use direct::extract_direct;
 pub use gallery_dl::extract_with_gallery_dl;
 pub use gallery_dl::parse_gallery_dl_json;

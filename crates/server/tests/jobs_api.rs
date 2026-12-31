@@ -1909,3 +1909,139 @@ async fn inspect_endpoint_returns_options_caches_and_supports_selected_audio_job
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn server_cookie_code_is_ephemeral_validated_and_bypasses_inspect_cache() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!("smf-server-cookie-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let calls_file = dir.join("calls.log");
+    let ytdlp_script = dir.join("fake-ytdlp.sh");
+    std::fs::write(
+        &ytdlp_script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             has_cookie=0\n\
+             prev=\"\"\n\
+             for arg in \"$@\"; do\n\
+               if [[ \"$prev\" == \"--cookies\" ]] && [[ -f \"$arg\" ]]; then\n\
+                 has_cookie=1\n\
+               fi\n\
+               prev=\"$arg\"\n\
+             done\n\
+             echo \"cookie=$has_cookie\" >> \"{}\"\n\
+             if [[ \"$has_cookie\" == \"0\" ]]; then\n\
+               echo 'ERROR: [youtube] demo: Sign in to confirm you are not a bot.' >&2\n\
+               exit 1\n\
+             fi\n\
+             printf '%s\\n' '{{\"id\":\"demo\",\"title\":\"Auth Video\",\"formats\":[{{\"format_id\":\"v1\",\"url\":\"https://cdn.example.com/v.mp4\",\"ext\":\"mp4\",\"height\":720,\"vcodec\":\"avc1\",\"acodec\":\"mp4a\",\"protocol\":\"https\"}}]}}'\n",
+            calls_file.display()
+        ),
+    )
+    .expect("write ytdlp");
+    let mut perms = std::fs::metadata(&ytdlp_script).expect("stat").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&ytdlp_script, perms).expect("chmod");
+
+    let temp_dir = dir.join("work");
+    let storage_dir = dir.join("files");
+    std::fs::create_dir_all(&temp_dir).expect("mkdir temp");
+    std::fs::create_dir_all(&storage_dir).expect("mkdir storage");
+    let storage = Arc::new(TestStorage::new(storage_dir.clone()));
+    let config = AppConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        api_token: TEST_TOKEN.to_owned(),
+        temp_dir,
+        storage_dir,
+        db_path: PathBuf::from(":memory:"),
+        ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
+        gallery_dl_path: "missing-gdl".to_owned(),
+        ffmpeg_path: "missing-ffmpeg".to_owned(),
+        deno_path: "missing-deno".to_owned(),
+        ytdlp: Default::default(),
+        allowed_origins: Vec::new(),
+        public_base_url: None,
+        file_ttl_seconds: 3600,
+        cleanup_interval_seconds: 60,
+        max_storage_mb: 20480,
+    };
+    let state = AppState::new(config, SqliteStore::open_in_memory().expect("db"), storage)
+        .expect("state");
+    let app = smf_server::build_router(state);
+
+    // 1. Invalid cookie_code is rejected with 400 + invalid_cookies_config
+    let (status, bad_json) = send_json(
+        &app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({
+            "source_url": "https://www.youtube.com/watch?v=demo",
+            "cookie_code": "bad-cookie-string"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_json["error"]["detail_code"], "invalid_cookies_config");
+
+    // 2. Cookieless inspect fails with youtube_bot_check
+    let (status, err_json) = send_json(
+        &app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({
+            "source_url": "https://www.youtube.com/watch?v=demo"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(err_json["error"]["detail_code"], "youtube_bot_check");
+
+    // 3. Valid smfc1 cookie_code succeeds for this single session
+    let valid_cookie = "smfc1:eyJ2IjoxLCJkb21haW4iOiJ5b3V0dWJlLmNvbSIsImNvb2tpZXMiOlt7ImRvbWFpbiI6Ii55b3V0dWJlLmNvbSIsIm5hbWUiOiJTSUQiLCJ2YWx1ZSI6ImFiYzEyMyIsInBhdGgiOiIvIiwic2VjdXJlIjp0cnVlLCJleHBpcmVzIjoxOTAwMDAwMDAwLCJodHRwX29ubHkiOnRydWV9XX0";
+    let (status, ok_json) = send_json(
+        &app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({
+            "source_url": "https://www.youtube.com/watch?v=demo",
+            "cookie_code": valid_cookie
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ok_json["title"], "Auth Video");
+
+    // 4. Subsequent cookieless call MUST still fail (no cached cookie session leaked!)
+    let (status, err_again) = send_json(
+        &app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({
+            "source_url": "https://www.youtube.com/watch?v=demo"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(err_again["error"]["detail_code"], "youtube_bot_check");
+
+    // 5. Repeat inspect with cookie_code hits yt-dlp again (not shared cache)
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({
+            "source_url": "https://www.youtube.com/watch?v=demo",
+            "cookie_code": valid_cookie
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let log = std::fs::read_to_string(&calls_file).expect("read log");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines, vec!["cookie=0", "cookie=1", "cookie=0", "cookie=1"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

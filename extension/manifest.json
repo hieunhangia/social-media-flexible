@@ -3,7 +3,7 @@
   "name": "social-media-flexible Companion",
   "version": "0.2.0",
   "description": "IDM-style media link sniffer for any website that redirects captured media to social-media-flexible.hieunhangia.dpdns.org.",
-  "permissions": ["webRequest", "storage", "activeTab", "contextMenus"],
+  "permissions": ["webRequest", "storage", "activeTab", "contextMenus", "cookies"],
   "host_permissions": [
     "http://*/*",
     "https://*/*"

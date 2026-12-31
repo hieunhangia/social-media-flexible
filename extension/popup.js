@@ -1,10 +1,13 @@
 import { ext, getActiveTab } from "./browser-api.js";
 import {
+  SUPPORTED_VIDEO_COOKIE_DOMAINS,
+  buildAllVideoCookiesCode,
   buildCaptureRedirectUrl,
   buildDesktopCaptureCode,
   copyTextToClipboard,
   detectPlatform,
   formatBytesCompact,
+  getCookieQueryTarget,
   isHttpUrl,
   isOwnAppUrl,
   isYoutubeUrl,
@@ -16,6 +19,7 @@ const els = {
   tabUrl: document.getElementById("tab-url"),
   btnOpenPage: document.getElementById("btn-open-page"),
   btnCopyPage: document.getElementById("btn-copy-page"),
+  btnCopyCookies: document.getElementById("btn-copy-cookies"),
   actionFeedback: document.getElementById("action-feedback"),
   mediaSection: document.getElementById("media-section"),
   mediaHeading: document.getElementById("media-heading"),
@@ -148,6 +152,66 @@ async function copyCaptureCode(items = [], triggerBtn = null) {
   }
 }
 
+async function copyVideoCookies(triggerBtn = null) {
+  if (!ext.cookies?.getAll) {
+    showFeedback("Trình duyệt không hỗ trợ đọc cookie từ extension.", "err");
+    return;
+  }
+
+  const storeId =
+    typeof activeTab?.cookieStoreId === "string" && activeTab.cookieStoreId
+      ? activeTab.cookieStoreId
+      : "";
+  const withStore = (query) => (storeId ? { ...query, storeId } : query);
+
+  let result;
+  try {
+    const platformCookies = {};
+    await Promise.all(
+      SUPPORTED_VIDEO_COOKIE_DOMAINS.map(async (entry) => {
+        try {
+          platformCookies[entry.platform] = await ext.cookies.getAll(
+            withStore({ domain: entry.domain }),
+          );
+        } catch {
+          platformCookies[entry.platform] = [];
+        }
+      }),
+    );
+
+    const activeUrl = typeof activeTab?.url === "string" ? activeTab.url : "";
+    let activeTabCookies = [];
+    if (isHttpUrl(activeUrl) && !isOwnAppUrl(activeUrl)) {
+      const target = getCookieQueryTarget(activeUrl);
+      if (target.platform === "unknown") {
+        try {
+          activeTabCookies = await ext.cookies.getAll(withStore({ url: target.url }));
+        } catch {
+          activeTabCookies = [];
+        }
+      }
+    }
+
+    result = buildAllVideoCookiesCode({
+      platformCookies,
+      activeTabUrl: activeUrl,
+      activeTabCookies,
+    });
+  } catch (err) {
+    showFeedback(err?.message || "Không thể đọc cookie từ trình duyệt.", "err");
+    return;
+  }
+
+  const ok = await copyTextToClipboard(result.code);
+  if (ok) {
+    flashCopied(triggerBtn);
+    const detail = result.summary.map((s) => `${s.domain}: ${s.count}`).join(", ");
+    showFeedback(`Đã sao chép ${result.count} cookie (${detail}) — dán vào Cài đặt app.`, "ok");
+  } else {
+    showFeedback("Không thể sao chép cookie vào clipboard.", "err");
+  }
+}
+
 function renderActiveTab(tab) {
   const url = typeof tab?.url === "string" ? tab.url : "";
   const isHttp = isHttpUrl(url);
@@ -174,6 +238,7 @@ function renderActiveTab(tab) {
   const canOpen = isHttp && !isOwn;
   els.btnOpenPage.disabled = !canOpen;
   els.btnCopyPage.disabled = !canOpen;
+  els.btnCopyCookies.disabled = !ext.cookies?.getAll;
   if (isOwn) {
     showFeedback("Bạn đang ở trang social-media-flexible.", "info");
   } else if (!isHttp && url) {
@@ -271,6 +336,10 @@ async function init() {
 
   els.btnCopyPage.addEventListener("click", () => {
     void copyCaptureCode([], els.btnCopyPage);
+  });
+
+  els.btnCopyCookies.addEventListener("click", () => {
+    void copyVideoCookies(els.btnCopyCookies);
   });
 
   els.btnOpenAllImages.addEventListener("click", () => {

@@ -90,15 +90,13 @@ impl AppConfig {
             non_empty("FFMPEG_PATH").unwrap_or_else(|| DEFAULT_FFMPEG_PATH.to_owned());
         let deno_path = non_empty("DENO_PATH").unwrap_or_else(|| DEFAULT_DENO_PATH.to_owned());
 
-        let cookies_file = non_empty("YTDLP_COOKIES_FILE").map(PathBuf::from);
         let pot_provider_url = match non_empty("YTDLP_POT_PROVIDER_URL") {
             Some(raw) => Some(validate_http_url("YTDLP_POT_PROVIDER_URL", &raw)?),
             None => None,
         };
         let youtube_player_clients = non_empty("YOUTUBE_PLAYER_CLIENTS");
         let ytdlp = YtdlpConfig {
-            cookies_file,
-            cookies_from_browser: None,
+            cookies: None,
             pot_provider_url,
             ytdlp_plugin_dirs: None,
             youtube_player_clients,

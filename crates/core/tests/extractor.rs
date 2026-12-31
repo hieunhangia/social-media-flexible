@@ -17,9 +17,7 @@ use smf_core::extractors::cookies::format_netscape_cookies;
 use smf_core::extractors::download_with_ytdlp_native;
 use smf_core::extractors::extract_direct;
 use smf_core::extractors::extract_with_ytdlp;
-use smf_core::extractors::gallery_dl::GalleryDlArgOptions;
 use smf_core::extractors::gallery_dl::build_gallery_dl_args;
-use smf_core::extractors::gallery_dl::build_gallery_dl_args_with_options;
 use smf_core::extractors::parse_gallery_dl_json;
 use smf_core::extractors::parse_ytdlp_cookies;
 use smf_core::extractors::parse_ytdlp_json;
@@ -941,8 +939,7 @@ fn build_ytdlp_args_youtube_options_and_no_impersonate() {
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
         &YtdlpArgOptions {
             deno_path: "deno",
-            cookie_file: None,
-            cookies_from_browser: Some("firefox"),
+            cookie_file: Some(Path::new("/tmp/ephemeral.txt")),
             impersonate: true, // MUST be ignored for YouTube
             force_ipv4: true,
             pot_provider_url: Some("http://bgutil-provider:4416"),
@@ -968,23 +965,7 @@ fn build_ytdlp_args_youtube_options_and_no_impersonate() {
         args.windows(2)
             .any(|w| w == ["--extractor-args", "youtube:player_client=tv_downgraded,web"])
     );
-    assert!(args.windows(2).any(|w| w == ["--cookies-from-browser", "firefox"]));
-
-    // cookie_file takes precedence over cookies_from_browser
-    let with_file: Vec<String> = build_ytdlp_args(
-        "https://youtu.be/dQw4w9WgXcQ",
-        &YtdlpArgOptions {
-            deno_path: "deno",
-            cookie_file: Some(Path::new("/tmp/ephemeral.txt")),
-            cookies_from_browser: Some("chrome"),
-            ..Default::default()
-        },
-    )
-    .into_iter()
-    .map(|s| s.to_string_lossy().into_owned())
-    .collect();
-    assert!(with_file.windows(2).any(|w| w == ["--cookies", "/tmp/ephemeral.txt"]));
-    assert!(!with_file.contains(&"--cookies-from-browser".to_owned()));
+    assert!(args.windows(2).any(|w| w == ["--cookies", "/tmp/ephemeral.txt"]));
 }
 
 #[test]
@@ -1188,41 +1169,6 @@ fn parse_ytdlp_json_available_at_split_hls_mixed_and_json_fragments() {
         smf_res.items[0].audio.as_ref().map(|a| a.delivery),
         Some(TrackDelivery::ManifestFfmpeg)
     );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn ephemeral_cookie_file_copy_from_path_is_isolated_and_cleaned() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = std::env::temp_dir().join(format!("smf-cookie-copy-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("dir");
-    let src = dir.join("readonly_cookies.txt");
-    let content = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n";
-    std::fs::write(&src, content).expect("write src");
-    let mut perms = std::fs::metadata(&src).expect("meta").permissions();
-    perms.set_mode(0o444);
-    std::fs::set_permissions(&src, perms).expect("chmod");
-
-    let copied_path = {
-        let eph = EphemeralCookieFile::copy_from_path(&src).expect("copy cookie file");
-        let p = eph.path().to_path_buf();
-        assert_ne!(p, src);
-        assert_eq!(std::fs::read_to_string(&p).expect("read copy"), content);
-        let mode = std::fs::metadata(&p).expect("meta").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        p
-    };
-    assert!(!copied_path.exists());
-    assert!(src.exists());
-    assert_eq!(std::fs::read_to_string(&src).expect("src intact"), content);
-
-    let missing_err = EphemeralCookieFile::copy_from_path(&dir.join("missing.txt"))
-        .err()
-        .expect("missing must fail");
-    assert!(matches!(missing_err, AppError::BadRequest(_)));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -1753,13 +1699,10 @@ fn build_ytdlp_download_args_impersonates_tiktok_but_not_youtube() {
 }
 
 #[test]
-fn build_gallery_dl_args_with_options_supports_cookies_browser() {
-    let args: Vec<String> = build_gallery_dl_args_with_options(
+fn build_gallery_dl_args_supports_ephemeral_cookie_file() {
+    let args: Vec<String> = build_gallery_dl_args(
         "https://www.tiktok.com/@u/photo/123",
-        &GalleryDlArgOptions {
-            cookie_file: None,
-            cookies_from_browser: Some("firefox"),
-        },
+        Some(Path::new("/tmp/ephemeral.txt")),
     )
     .into_iter()
     .map(|s| s.to_string_lossy().into_owned())
@@ -1769,8 +1712,8 @@ fn build_gallery_dl_args_with_options_supports_cookies_browser() {
         vec![
             "--dump-json",
             "--no-download",
-            "--cookies-from-browser",
-            "firefox",
+            "--cookies",
+            "/tmp/ephemeral.txt",
             "--",
             "https://www.tiktok.com/@u/photo/123",
         ]
@@ -2206,4 +2149,137 @@ fn parse_ytdlp_inspect_json_lists_dedups_and_sorts_video_and_audio_options() {
         ),
         "140"
     );
+}
+
+#[test]
+fn decode_cookie_code_parses_valid_smfc1_and_rejects_invalid() {
+    let valid = "smfc1:eyJ2IjoxLCJkb21haW4iOiJ5b3V0dWJlLmNvbSIsImNvb2tpZXMiOlt7ImRvbWFpbiI6Ii55b3V0dWJlLmNvbSIsIm5hbWUiOiJTSUQiLCJ2YWx1ZSI6ImFiYzEyMyIsInBhdGgiOiIvIiwic2VjdXJlIjp0cnVlLCJleHBpcmVzIjoxOTAwMDAwMDAwLCJodHRwX29ubHkiOnRydWV9XX0";
+    assert!(smf_core::extractors::is_cookie_code(valid));
+    assert!(!smf_core::extractors::is_cookie_code("smf1:abc"));
+
+    let cookies = smf_core::extractors::decode_cookie_code(valid).expect("decode valid smfc1");
+    assert_eq!(cookies.len(), 1);
+    assert_eq!(cookies[0].domain, ".youtube.com");
+    assert_eq!(cookies[0].name, "SID");
+    assert_eq!(cookies[0].value, "abc123");
+    assert_eq!(cookies[0].path.as_deref(), Some("/"));
+    assert_eq!(cookies[0].secure, Some(true));
+    assert_eq!(cookies[0].expires, Some(1_900_000_000));
+    assert_eq!(cookies[0].http_only, Some(true));
+
+    // Reject missing prefix, empty payload, bad base64, empty cookies list.
+    assert!(smf_core::extractors::decode_cookie_code("not-a-code").is_err());
+    assert!(smf_core::extractors::decode_cookie_code("smfc1:").is_err());
+    assert!(smf_core::extractors::decode_cookie_code("smfc1:!!!").is_err());
+    // {"cookies":[]}
+    assert!(smf_core::extractors::decode_cookie_code("smfc1:eyJjb29raWVzIjpbXX0").is_err());
+
+    let multi = vec![
+        CookieItem {
+            domain: ".youtube.com".to_owned(),
+            name: "SID".to_owned(),
+            value: "1".to_owned(),
+            path: Some("/".to_owned()),
+            secure: Some(true),
+            expires: None,
+            http_only: Some(true),
+        },
+        CookieItem {
+            domain: "www.youtube.com".to_owned(),
+            name: "YSC".to_owned(),
+            value: "2".to_owned(),
+            path: Some("/".to_owned()),
+            secure: Some(true),
+            expires: None,
+            http_only: Some(true),
+        },
+        CookieItem {
+            domain: ".tiktok.com".to_owned(),
+            name: "ttwid".to_owned(),
+            value: "3".to_owned(),
+            path: Some("/".to_owned()),
+            secure: Some(true),
+            expires: None,
+            http_only: Some(true),
+        },
+        CookieItem {
+            domain: "www.vimeo.com".to_owned(),
+            name: "vuid".to_owned(),
+            value: "4".to_owned(),
+            path: Some("/".to_owned()),
+            secure: Some(true),
+            expires: None,
+            http_only: Some(false),
+        },
+    ];
+    assert_eq!(
+        smf_core::extractors::summarize_cookies_by_domain(&multi),
+        vec![
+            ("youtube.com".to_owned(), 2),
+            ("tiktok.com".to_owned(), 1),
+            ("vimeo.com".to_owned(), 1),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn ytdlp_config_cookies_are_passed_via_ephemeral_cookie_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir().join(format!("smf-cfg-cookie-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let script = dir.join("fake-ytdlp.sh");
+    let captured_cookie = dir.join("captured-cookie.txt");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             prev=\"\"\n\
+             for arg in \"$@\"; do\n\
+               if [[ \"$prev\" == \"--cookies\" ]]; then\n\
+                 cp \"$arg\" \"{}\"\n\
+               fi\n\
+               prev=\"$arg\"\n\
+             done\n\
+             printf '%s\\n' '{{\"id\":\"v1\",\"title\":\"ok\",\"url\":\"https://cdn.example.com/v.mp4\",\"ext\":\"mp4\"}}'\n",
+            captured_cookie.display()
+        ),
+    )
+    .expect("write script");
+    let mut perms = std::fs::metadata(&script).expect("stat").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let cfg = YtdlpConfig {
+        cookies: Some(vec![CookieItem {
+            domain: ".youtube.com".to_owned(),
+            name: "SID".to_owned(),
+            value: "secret-sid".to_owned(),
+            path: Some("/".to_owned()),
+            secure: Some(true),
+            expires: Some(1_900_000_000),
+            http_only: Some(true),
+        }]),
+        ..Default::default()
+    };
+
+    let (_, cancel) = smf_core::core::cancel::cancel_pair();
+    let res = smf_core::extractors::extract_with_ytdlp(
+        &script.to_string_lossy(),
+        "deno",
+        "https://www.youtube.com/watch?v=abc",
+        None,
+        &cfg,
+        None,
+        cancel,
+    )
+    .await
+    .expect("extract with cfg cookies");
+
+    assert_eq!(res.items.len(), 1);
+    let dumped = std::fs::read_to_string(&captured_cookie).expect("read captured cookie");
+    assert!(dumped.contains("# Netscape HTTP Cookie File"));
+    assert!(dumped.contains(".youtube.com\tTRUE\t/\tTRUE\t1900000000\tSID\tsecret-sid"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

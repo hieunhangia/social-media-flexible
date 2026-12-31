@@ -203,6 +203,23 @@ export function friendlyFileType(contentType, filename = "") {
   return "Tệp tin";
 }
 
+export const LOGIN_REQUIRED_ERROR_CODES = Object.freeze([
+  "private_or_login_required",
+  "facebook_private_or_login",
+  "tiktok_private_or_login",
+  "instagram_login_or_rate_limit",
+  "youtube_private",
+  "youtube_age_restricted",
+  "youtube_bot_check",
+  "age_restricted",
+]);
+
+const LOGIN_REQUIRED_ERROR_SET = new Set(LOGIN_REQUIRED_ERROR_CODES);
+
+export function isLoginRequiredErrorCode(code) {
+  return typeof code === "string" && LOGIN_REQUIRED_ERROR_SET.has(code);
+}
+
 export function formatJobError(job) {
   if (typeof job?.user_error_message === "string" && job.user_error_message.trim()) {
     return job.user_error_message.trim();

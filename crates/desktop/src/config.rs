@@ -6,6 +6,7 @@ use serde::Serialize;
 use smf_core::EngineConfig;
 use smf_core::StorageLayout;
 use smf_core::YtdlpConfig;
+use smf_core::extractors::decode_cookie_code;
 use smf_core::tools::BGUTIL_POT_PLUGIN_FILENAME;
 use smf_core::tools::resolve_bundled_tool_path;
 use smf_core::tools::resolve_bundled_ytdlp_plugins_dir;
@@ -21,16 +22,14 @@ pub const WORK_SUBDIR: &str = ".smf-work";
 #[serde(default)]
 pub struct DesktopSettings {
     pub download_dir: PathBuf,
-    pub cookies_from_browser: String,
-    pub cookies_file: String,
+    pub cookie_string: String,
 }
 
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
             download_dir: default_download_dir(),
-            cookies_from_browser: String::new(),
-            cookies_file: String::new(),
+            cookie_string: String::new(),
         }
     }
 }
@@ -119,6 +118,8 @@ impl DesktopSettings {
             None
         };
 
+        let cookies = non_empty(&self.cookie_string).and_then(|raw| decode_cookie_code(raw).ok());
+
         EngineConfig {
             temp_dir: self.temp_dir(),
             ytdlp_path: Self::resolved_ytdlp(),
@@ -126,8 +127,7 @@ impl DesktopSettings {
             ffmpeg_path: Self::resolved_ffmpeg(),
             deno_path: Self::resolved_deno(),
             ytdlp: YtdlpConfig {
-                cookies_file: non_empty(&self.cookies_file).map(PathBuf::from),
-                cookies_from_browser: non_empty(&self.cookies_from_browser).map(ToOwned::to_owned),
+                cookies,
                 pot_provider_url: effective_pot,
                 ytdlp_plugin_dirs,
                 youtube_player_clients: None,
@@ -159,10 +159,11 @@ mod tests {
         let settings_file = base.join("settings.json");
         let dl_dir = base.join("downloads");
 
+        let cookie_code = "smfc1:eyJ2IjoxLCJkb21haW4iOiJ5b3V0dWJlLmNvbSIsImNvb2tpZXMiOlt7ImRvbWFpbiI6Ii55b3V0dWJlLmNvbSIsIm5hbWUiOiJTSUQiLCJ2YWx1ZSI6ImFiYzEyMyIsInBhdGgiOiIvIiwic2VjdXJlIjp0cnVlLCJleHBpcmVzIjoxOTAwMDAwMDAwLCJodHRwX29ubHkiOnRydWV9XX0".to_owned();
+
         let cfg = DesktopSettings {
             download_dir: dl_dir.clone(),
-            cookies_from_browser: "firefox".to_owned(),
-            cookies_file: "/tmp/yt-cookies.txt".to_owned(),
+            cookie_string: cookie_code,
         };
         cfg.save_to(&settings_file).expect("save settings");
 
@@ -178,14 +179,11 @@ mod tests {
         );
         assert_eq!(engine.ffmpeg_path, DesktopSettings::resolved_ffmpeg());
         assert_eq!(engine.deno_path, DesktopSettings::resolved_deno());
-        assert_eq!(
-            engine.ytdlp.cookies_from_browser.as_deref(),
-            Some("firefox")
-        );
-        assert_eq!(
-            engine.ytdlp.cookies_file.as_deref(),
-            Some(Path::new("/tmp/yt-cookies.txt"))
-        );
+        let decoded = engine.ytdlp.cookies.as_deref().expect("decoded cookies");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].domain, ".youtube.com");
+        assert_eq!(decoded[0].name, "SID");
+        assert_eq!(decoded[0].value, "abc123");
         assert_eq!(
             engine.ytdlp.pot_provider_url.as_deref(),
             Some("http://127.0.0.1:49999")
