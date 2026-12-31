@@ -80,11 +80,12 @@ impl DesktopSettings {
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Không tạo được thư mục cấu hình: {e}"))?;
+                .map_err(|e| crate::format::format_io_error("Không tạo được thư mục cấu hình", &e))?;
         }
         let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Không tuần tự hóa được cấu hình: {e}"))?;
-        std::fs::write(path, json).map_err(|e| format!("Không lưu được cấu hình: {e}"))
+            .map_err(|_| "Không lưu được cấu hình ứng dụng. Vui lòng thử lại.".to_owned())?;
+        std::fs::write(path, json)
+            .map_err(|e| crate::format::format_io_error("Không lưu được tệp cấu hình", &e))
     }
 
     pub fn resolved_ytdlp(&self) -> String {

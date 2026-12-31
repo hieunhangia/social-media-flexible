@@ -31,6 +31,7 @@ use smf_core::core::manager::cleanup_temp_dir;
 use smf_core::core::models::Job;
 use smf_core::core::models::JobLane;
 use smf_core::core::models::JobStatus;
+use smf_core::core::models::detect_platform;
 use smf_core::downloaders::DownloadConfig;
 use smf_core::downloaders::SegmentedDownloader;
 use smf_core::storage::FileStorage;
@@ -44,7 +45,10 @@ use uuid::Uuid;
 
 use crate::config::DesktopSettings;
 use crate::format::detect_input_badge;
+use crate::format::format_app_error;
 use crate::format::format_bytes;
+use crate::format::format_io_error;
+use crate::format::format_job_error;
 use crate::format::format_speed;
 use crate::format::is_active_status;
 use crate::format::status_label;
@@ -202,7 +206,10 @@ fn boot() -> (DesktopApp, Task<Message>) {
         Ok(store) => (store, None),
         Err(err) => (
             SqliteStore::open_in_memory().expect("in-memory sqlite fallback"),
-            Some(format!("Không mở được cơ sở dữ liệu cục bộ: {err}")),
+            Some(format!(
+                "Không mở được cơ sở dữ liệu cục bộ: {}",
+                format_app_error(&err, None)
+            )),
         ),
     };
 
@@ -222,7 +229,7 @@ fn boot() -> (DesktopApp, Task<Message>) {
                 startup_store
                     .list_jobs(150, 0)
                     .await
-                    .map_err(|e| format!("Không tải được lịch sử: {e}"))
+                    .map_err(|e| format!("Không tải được lịch sử: {}", format_app_error(&e, None)))
             },
             Message::JobsRefreshed,
         ),
@@ -339,12 +346,13 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                     Some(t.to_owned())
                 }
             };
+            let platform = detect_platform(&url);
             let input = match build_job_input_from_url(&url, title) {
                 Ok(input) => input,
                 Err(err) => {
                     state.notice = Some(Notice {
                         kind: NoticeKind::Error,
-                        text: format!("Nội dung không hợp lệ: {err}"),
+                        text: format_app_error(&err, Some(platform)),
                     });
                     return Task::none();
                 }
@@ -355,7 +363,7 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                     manager
                         .submit_job(input)
                         .await
-                        .map_err(|e| format!("Không thể bắt đầu tải: {e}"))
+                        .map_err(|e| format_app_error(&e, Some(platform)))
                 },
                 Message::JobSubmitted,
             )
@@ -421,7 +429,12 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                     manager
                         .list_jobs(150, 0)
                         .await
-                        .map_err(|e| format!("Không làm mới được danh sách: {e}"))
+                        .map_err(|e| {
+                            format!(
+                                "Không làm mới được danh sách: {}",
+                                format_app_error(&e, None)
+                            )
+                        })
                 },
                 Message::JobsRefreshed,
             )
@@ -438,7 +451,9 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                         .cancel_job(id)
                         .await
                         .map(|_| Some("Đã hủy tác vụ.".to_owned()))
-                        .map_err(|e| format!("Không hủy được tác vụ: {e}"))
+                        .map_err(|e| {
+                            format!("Không hủy được tác vụ: {}", format_app_error(&e, None))
+                        })
                 },
                 Message::ActionFinished,
             )
@@ -451,7 +466,9 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                         .retry_job(id)
                         .await
                         .map(|_| Some("Đã đưa tác vụ vào hàng đợi tải lại.".to_owned()))
-                        .map_err(|e| format!("Không thử lại được tác vụ: {e}"))
+                        .map_err(|e| {
+                            format!("Không thử lại được tác vụ: {}", format_app_error(&e, None))
+                        })
                 },
                 Message::ActionFinished,
             )
@@ -464,7 +481,9 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                         .remove_job_record(id)
                         .await
                         .map(|_| Some("Đã xóa khỏi danh sách (giữ nguyên file trên máy).".to_owned()))
-                        .map_err(|e| format!("Không xóa được bản ghi: {e}"))
+                        .map_err(|e| {
+                            format!("Không xóa được bản ghi: {}", format_app_error(&e, None))
+                        })
                 },
                 Message::ActionFinished,
             )
@@ -477,7 +496,9 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                         .delete_job(id)
                         .await
                         .map(|_| Some("Đã xóa tác vụ và file trên máy.".to_owned()))
-                        .map_err(|e| format!("Không xóa được tác vụ: {e}"))
+                        .map_err(|e| {
+                            format!("Không xóa được tác vụ: {}", format_app_error(&e, None))
+                        })
                 },
                 Message::ActionFinished,
             )
@@ -638,7 +659,7 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             if let Err(err) = std::fs::create_dir_all(&new_settings.download_dir) {
                 state.notice = Some(Notice {
                     kind: NoticeKind::Error,
-                    text: format!("Không tạo được thư mục tải: {err}"),
+                    text: format_io_error("Không tạo được thư mục tải", &err),
                 });
                 return Task::none();
             }
@@ -701,7 +722,9 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                     update_ytdlp(&ytdlp_path)
                         .await
                         .map(|r| r.output)
-                        .map_err(|e| format!("Cập nhật yt-dlp thất bại: {e}"))
+                        .map_err(|e| {
+                            format!("Cập nhật yt-dlp thất bại: {}", format_app_error(&e, None))
+                        })
                 },
                 Message::YtdlpUpdated,
             )
@@ -1138,8 +1161,8 @@ fn view_job_card<'a>(state: &'a DesktopApp, job: &'a Job) -> Element<'a, Message
 
     let mut body = column![top_row, bar, text(stats_text).size(12).color(TEXT_MUTED)].spacing(6);
 
-    if let Some(err) = &job.error_message {
-        body = body.push(text(err).size(12).color(TEXT_ERR));
+    if job.status == JobStatus::Failed {
+        body = body.push(text(format_job_error(job)).size(12).color(TEXT_ERR));
     }
 
     if !job.output_files.is_empty() {

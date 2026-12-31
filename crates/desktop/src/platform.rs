@@ -100,7 +100,7 @@ pub fn default_data_dir() -> PathBuf {
 
 pub fn open_path_in_os(path: &Path) -> Result<(), String> {
     if !path.exists() {
-        return Err(format!("Đường dẫn không tồn tại: {}", path.display()));
+        return Err(format!("Không tìm thấy tệp hoặc thư mục: {}", path.display()));
     }
 
     #[cfg(target_os = "linux")]
@@ -112,7 +112,7 @@ pub fn open_path_in_os(path: &Path) -> Result<(), String> {
             .stderr(Stdio::null())
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("Không mở được bằng xdg-open: {e}"))
+            .map_err(|e| crate::format::format_io_error("Không mở được tệp hoặc thư mục", &e))
     }
 
     #[cfg(target_os = "windows")]
@@ -126,7 +126,7 @@ pub fn open_path_in_os(path: &Path) -> Result<(), String> {
                 .stderr(Stdio::null())
                 .spawn()
                 .map(|_| ())
-                .map_err(|e| format!("Không mở được thư mục: {e}"))
+                .map_err(|e| crate::format::format_io_error("Không mở được thư mục", &e))
         } else {
             Command::new("cmd")
                 .args(["/C", "start", ""])
@@ -137,7 +137,7 @@ pub fn open_path_in_os(path: &Path) -> Result<(), String> {
                 .stderr(Stdio::null())
                 .spawn()
                 .map(|_| ())
-                .map_err(|e| format!("Không mở được tệp: {e}"))
+                .map_err(|e| crate::format::format_io_error("Không mở được tệp", &e))
         }
     }
 
@@ -150,7 +150,7 @@ pub fn open_path_in_os(path: &Path) -> Result<(), String> {
             .stderr(Stdio::null())
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("Không mở được bằng open: {e}"))
+            .map_err(|e| crate::format::format_io_error("Không mở được tệp hoặc thư mục", &e))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
