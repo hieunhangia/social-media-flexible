@@ -15,10 +15,11 @@ import {
   detectPlatformClient,
   displayUrl,
   formatBytes,
+  formatClientError,
   formatExpiryCountdown,
+  formatJobError,
   formatRelativeTime,
   formatSpeed,
-  friendlyErrorMessage,
   friendlyFileType,
   isSafeHttpUrl,
   platformLabel,
@@ -260,13 +261,16 @@ async function loadJobs() {
     return true;
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
-      handleAuthFailure();
+      handleAuthFailure(formatClientError(err));
       return false;
     }
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
       setConnectionStatus("Mất kết nối", "err");
     }
-    showToast("Không tải được danh sách. Vui lòng thử lại sau.", "err");
+    showToast(
+      formatClientError(err, "Không tải được danh sách. Vui lòng thử lại sau."),
+      "err",
+    );
     renderJobs();
     return false;
   }
@@ -340,15 +344,21 @@ async function triggerTempDownload(fetchLinkFn, fallbackFilename) {
     showToast(`Đang tải về máy (liên kết có hiệu lực ~${mins} phút).`, "ok");
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
-      handleAuthFailure();
+      handleAuthFailure(formatClientError(err));
       return;
     }
     if (err instanceof ApiError && err.status === 410) {
-      showToast("Tệp này đã hết thời gian lưu và được dọn dẹp.", "warn");
+      showToast(
+        formatClientError(err, "Tệp này đã hết thời gian lưu và được dọn dẹp."),
+        "warn",
+      );
       void loadJobs();
       return;
     }
-    showToast("Không thể tải tệp lúc này. Vui lòng thử lại.", "err");
+    showToast(
+      formatClientError(err, "Không thể tải tệp lúc này. Vui lòng thử lại."),
+      "err",
+    );
   }
 }
 
@@ -376,15 +386,21 @@ async function copyTempLink(fetchLinkFn) {
     showToast(`Đã sao chép liên kết (có hiệu lực ~${mins} phút).`, "ok");
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
-      handleAuthFailure();
+      handleAuthFailure(formatClientError(err));
       return;
     }
     if (err instanceof ApiError && err.status === 410) {
-      showToast("Tệp này đã hết thời gian lưu và được dọn dẹp.", "warn");
+      showToast(
+        formatClientError(err, "Tệp này đã hết thời gian lưu và được dọn dẹp."),
+        "warn",
+      );
       void loadJobs();
       return;
     }
-    showToast("Không thể sao chép liên kết. Vui lòng thử lại.", "err");
+    showToast(
+      formatClientError(err, "Không thể sao chép liên kết. Vui lòng thử lại."),
+      "err",
+    );
   }
 }
 
@@ -513,7 +529,7 @@ function buildJobCard(job) {
   if (status === "failed") {
     const errEl = document.createElement("div");
     errEl.className = "job-error";
-    errEl.textContent = friendlyErrorMessage(job.error_message);
+    errEl.textContent = formatJobError(job);
     card.appendChild(errEl);
   }
 
@@ -642,10 +658,13 @@ function buildJobCard(job) {
           showToast("Đã hủy.", "info");
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) {
-            handleAuthFailure();
+            handleAuthFailure(formatClientError(err));
             return;
           }
-          showToast("Không thể hủy lúc này. Vui lòng thử lại.", "err");
+          showToast(
+            formatClientError(err, "Không thể hủy lúc này. Vui lòng thử lại."),
+            "err",
+          );
         }
       }),
     );
@@ -660,10 +679,13 @@ function buildJobCard(job) {
           showToast("Đã thêm lại vào hàng chờ.", "ok");
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) {
-            handleAuthFailure();
+            handleAuthFailure(formatClientError(err));
             return;
           }
-          showToast("Không thể thử lại lúc này. Vui lòng thử lại.", "err");
+          showToast(
+            formatClientError(err, "Không thể thử lại lúc này. Vui lòng thử lại."),
+            "err",
+          );
         }
       }),
     );
@@ -684,10 +706,13 @@ function buildJobCard(job) {
         showToast("Đã xóa.", "ok");
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
-          handleAuthFailure();
+          handleAuthFailure(formatClientError(err));
           return;
         }
-        showToast("Không thể xóa lúc này. Vui lòng thử lại.", "err");
+        showToast(
+          formatClientError(err, "Không thể xóa lúc này. Vui lòng thử lại."),
+          "err",
+        );
       }
     }),
   );
@@ -807,10 +832,12 @@ function bindEvents() {
       showToast("Đã thêm vào danh sách tải.", "ok");
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        handleAuthFailure();
+        handleAuthFailure(formatClientError(err));
         return;
       }
-      showFormError(friendlyErrorMessage(err?.message));
+      showFormError(
+        formatClientError(err, "Không thể gửi yêu cầu tải lúc này. Vui lòng thử lại."),
+      );
     } finally {
       els.btnSubmit.disabled = false;
       els.btnSubmit.textContent = originalLabel;

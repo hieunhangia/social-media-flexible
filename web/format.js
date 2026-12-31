@@ -203,50 +203,42 @@ export function friendlyFileType(contentType, filename = "") {
   return "Tệp tin";
 }
 
-export function friendlyErrorMessage(rawMessage) {
-  if (typeof rawMessage !== "string" || !rawMessage.trim()) {
-    return "Không thể tải nội dung này. Vui lòng thử lại.";
-  }
-  const lower = rawMessage.toLowerCase();
-
-  if (
-    lower.includes("not a bot") ||
-    lower.includes("confirm you're not a bot") ||
-    lower.includes("confirm you’re not a bot") ||
-    lower.includes("po token") ||
-    lower.includes("sabr")
-  ) {
-    return "YouTube đang chặn IP máy chủ (yêu cầu xác minh không phải bot). Hãy cấu hình PO Token hoặc cookies YouTube trên máy chủ, hoặc tải trực tiếp bằng ứng dụng trên máy.";
-  }
-  if (
-    lower.includes("tiktok") &&
-    (lower.includes("ip address is blocked") || lower.includes("10204"))
-  ) {
-    return "TikTok đang chặn IP hoặc giới hạn vùng máy chủ với video này. Hãy cấu hình Proxy trên máy chủ hoặc tải trực tiếp bằng ứng dụng trên máy.";
-  }
-  if (lower.includes("private") || lower.includes("login") || lower.includes("cookie") || lower.includes("sign in") || lower.includes("authentication")) {
-    return "Nội dung này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập nên chưa thể tải.";
-  }
-  if (lower.includes("not found") || lower.includes("404") || lower.includes("deleted") || lower.includes("removed") || lower.includes("unavailable")) {
-    return "Không tìm thấy nội dung. Có thể bài viết đã bị xóa hoặc đường dẫn không còn tồn tại.";
-  }
-  if (lower.includes("unsupported") || lower.includes("invalid url") || lower.includes("bad url")) {
-    return "Đường dẫn này chưa được hỗ trợ. Hãy thử đường dẫn khác.";
-  }
-  if (lower.includes("403") || lower.includes("forbidden") || lower.includes("blocked") || lower.includes("captcha")) {
-    return "Trang nguồn tạm thời từ chối yêu cầu. Vui lòng thử lại sau ít phút.";
-  }
-  if (lower.includes("429") || lower.includes("rate limit") || lower.includes("too many requests")) {
-    return "Bạn thao tác hơi nhanh. Vui lòng đợi một lát rồi thử lại.";
-  }
-  if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("network") || lower.includes("connection") || lower.includes("dns")) {
-    return "Kết nối tạm thời gián đoạn. Vui lòng thử lại sau ít phút.";
-  }
-  if (lower.includes("too large") || lower.includes("size limit") || lower.includes("quota") || lower.includes("space") || lower.includes("storage")) {
-    return "Dung lượng tệp vượt quá giới hạn lưu trữ tạm. Vui lòng xóa bớt mục cũ hoặc chọn nội dung nhỏ hơn.";
-  }
-  if (lower.includes("canceled") || lower.includes("cancelled")) {
-    return "Đã hủy tải xuống.";
+export function formatJobError(job) {
+  if (typeof job?.user_error_message === "string" && job.user_error_message.trim()) {
+    return job.user_error_message.trim();
   }
   return "Chưa thể tải nội dung này lúc này. Bạn hãy thử lại hoặc kiểm tra lại đường dẫn.";
+}
+
+export function formatClientError(err, fallbackMessage = "Đã xảy ra lỗi. Vui lòng thử lại.") {
+  if (typeof err?.userMessage === "string" && err.userMessage.trim()) {
+    return err.userMessage.trim();
+  }
+  if (err && typeof err === "object") {
+    if (err.status === 0 || err.code === "network_error") {
+      return "Không thể kết nối tới máy chủ. Vui lòng kiểm tra mạng và thử lại.";
+    }
+    if (err.status === 401) {
+      return "Mã truy cập chưa đúng. Vui lòng kiểm tra và nhập lại.";
+    }
+    if (err.status === 404) {
+      return "Không tìm thấy nội dung hoặc tác vụ yêu cầu.";
+    }
+    if (err.status === 410) {
+      return "Tệp này đã hết thời gian lưu và được dọn dẹp.";
+    }
+    if (err.status === 413) {
+      return "Yêu cầu gửi lên quá lớn. Vui lòng chọn ít mục hơn rồi thử lại.";
+    }
+    if (err.status === 429) {
+      return "Bạn thao tác hơi nhanh. Vui lòng đợi một lát rồi thử lại.";
+    }
+    if (err.status === 502 || err.status === 503 || err.status === 504) {
+      return "Máy chủ đang quá tải hoặc gặp sự cố tạm thời. Vui lòng thử lại sau ít phút.";
+    }
+    if (typeof err.status === "number" && err.status >= 500) {
+      return "Máy chủ đang gặp sự cố. Vui lòng thử lại sau.";
+    }
+  }
+  return fallbackMessage;
 }

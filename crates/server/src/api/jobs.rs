@@ -23,6 +23,7 @@ use crate::zip_stream::stream_zip_archive_from_storage;
 use smf_core::core::error::AppError;
 use smf_core::core::manager::CreateJobInput;
 use smf_core::core::models::Job;
+use smf_core::core::models::JobStatus;
 use smf_core::core::models::now_epoch_ms;
 use smf_core::core::zip_store::prepare_zip_entries_from_stored_files;
 use smf_core::storage::build_content_disposition_string;
@@ -33,9 +34,37 @@ pub struct ListJobsQuery {
     pub offset: Option<usize>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiJob {
+    #[serde(flatten)]
+    pub job: Job,
+    pub error_code: Option<&'static str>,
+    pub user_error_message: Option<String>,
+}
+
+impl From<Job> for ApiJob {
+    fn from(job: Job) -> Self {
+        let (error_code, user_error_message) = if job.status == JobStatus::Failed {
+            let user_err = smf_core::format_job_error(
+                job.platform,
+                job.error_message.as_deref(),
+                smf_core::ClientSurface::Web,
+            );
+            (Some(user_err.code), Some(user_err.message))
+        } else {
+            (None, None)
+        };
+        Self {
+            job,
+            error_code,
+            user_error_message,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct ListJobsResponse {
-    pub jobs: Vec<Job>,
+    pub jobs: Vec<ApiJob>,
 }
 
 #[derive(Debug, Serialize)]
@@ -64,9 +93,9 @@ pub struct DownloadLinkResponse {
 pub async fn create_job(
     State(state): State<AppState>,
     Json(input): Json<CreateJobInput>,
-) -> Result<(StatusCode, Json<Job>), ApiError> {
+) -> Result<(StatusCode, Json<ApiJob>), ApiError> {
     let job = state.manager.submit_job(input).await?;
-    Ok((StatusCode::CREATED, Json(job)))
+    Ok((StatusCode::CREATED, Json(ApiJob::from(job))))
 }
 
 pub async fn list_jobs(
@@ -75,32 +104,38 @@ pub async fn list_jobs(
 ) -> Result<Json<ListJobsResponse>, ApiError> {
     let limit = query.limit.unwrap_or(50);
     let offset = query.offset.unwrap_or(0);
-    let jobs = state.manager.list_jobs(limit, offset).await?;
+    let jobs = state
+        .manager
+        .list_jobs(limit, offset)
+        .await?
+        .into_iter()
+        .map(ApiJob::from)
+        .collect();
     Ok(Json(ListJobsResponse { jobs }))
 }
 
 pub async fn get_job(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<Json<Job>, ApiError> {
+) -> Result<Json<ApiJob>, ApiError> {
     let job = state.manager.get_job(id).await?;
-    Ok(Json(job))
+    Ok(Json(ApiJob::from(job)))
 }
 
 pub async fn cancel_job(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<Json<Job>, ApiError> {
+) -> Result<Json<ApiJob>, ApiError> {
     let job = state.manager.cancel_job(id).await?;
-    Ok(Json(job))
+    Ok(Json(ApiJob::from(job)))
 }
 
 pub async fn retry_job(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<Json<Job>, ApiError> {
+) -> Result<Json<ApiJob>, ApiError> {
     let job = state.manager.retry_job(id).await?;
-    Ok(Json(job))
+    Ok(Json(ApiJob::from(job)))
 }
 
 pub async fn delete_job(

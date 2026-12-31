@@ -649,6 +649,20 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
         .await
         .expect("res");
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let err_bytes = res.into_body().collect().await.expect("body").to_bytes();
+    let unauth_json: Value = serde_json::from_slice(&err_bytes).expect("parse 401 json");
+    assert_eq!(unauth_json["error"]["code"], "unauthorized");
+    assert_eq!(unauth_json["error"]["detail_code"], "unauthorized");
+    assert!(
+        unauth_json["error"]["message"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        unauth_json["error"]["user_message"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && !s.is_ascii())
+    );
 
     // Expire the job -> both /link and /dl/file return 410 Gone
     env.state
@@ -672,6 +686,17 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
     .await;
     assert_eq!(status, StatusCode::GONE);
     assert_eq!(err_json["error"]["code"], "gone");
+    assert_eq!(err_json["error"]["detail_code"], "file_expired");
+    assert!(
+        err_json["error"]["message"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        err_json["error"]["user_message"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && !s.is_ascii())
+    );
 
     let res = env
         .app
@@ -786,6 +811,17 @@ async fn create_job_validation_errors_do_not_insert_rows() {
         let (status, json) = send_json(&env.app, Method::POST, "/api/jobs", Some(payload)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json["error"]["code"], "bad_request");
+        assert_eq!(json["error"]["detail_code"], "invalid_url");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(
+            json["error"]["user_message"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && !s.is_ascii())
+        );
     }
 
     let jobs = env.state.store.list_jobs(10, 0).await.expect("list jobs");
@@ -990,6 +1026,245 @@ async fn update_ytdlp_missing_binary_returns_502() {
     let (status, json) = send_json(&env.app, Method::POST, "/api/system/update-ytdlp", None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(json["error"]["code"], "external_tool");
+    assert_eq!(json["error"]["detail_code"], "tool_missing");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        json["error"]["user_message"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && !s.is_ascii())
+    );
+}
+
+#[tokio::test]
+async fn failed_job_exposes_user_error_on_rest_and_ws() {
+    async fn read_ws_text_frame(stream: &mut TcpStream) -> String {
+        loop {
+            let mut hdr = [0u8; 2];
+            stream.read_exact(&mut hdr).await.expect("read ws hdr");
+            let opcode = hdr[0] & 0x0f;
+            let len_code = hdr[1] & 0x7f;
+            let masked = (hdr[1] & 0x80) != 0;
+            let len = match len_code {
+                0..=125 => len_code as usize,
+                126 => {
+                    let mut ext = [0u8; 2];
+                    stream.read_exact(&mut ext).await.expect("read ws len16");
+                    u16::from_be_bytes(ext) as usize
+                }
+                _ => {
+                    let mut ext = [0u8; 8];
+                    stream.read_exact(&mut ext).await.expect("read ws len64");
+                    u64::from_be_bytes(ext) as usize
+                }
+            };
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                stream.read_exact(&mut m).await.expect("read ws mask");
+                Some(m)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; len];
+            stream.read_exact(&mut payload).await.expect("read ws payload");
+            if let Some(m) = mask {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i % 4];
+                }
+            }
+            if opcode == 0x01 {
+                return String::from_utf8(payload).expect("ws utf8 text");
+            }
+        }
+    }
+
+    let env = TestEnv::new();
+
+    let failed_id = Uuid::new_v4();
+    env.state
+        .store
+        .insert_job(NewJobRecord {
+            id: failed_id,
+            source_url: "https://www.tiktok.com/@user/video/10231".to_string(),
+            platform: Platform::Tiktok,
+            lane: JobLane::Server,
+            media_kind: MediaKind::Video,
+            title: Some("TikTok Locked".to_string()),
+        })
+        .await
+        .expect("insert failed");
+    env.state
+        .store
+        .update_job(
+            failed_id,
+            JobPatch {
+                status: Some(JobStatus::Failed),
+                error_message: Some(Some(
+                    "ERROR: [TikTok] 10231: status == 10231: Region locked".to_string(),
+                )),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("mark failed");
+
+    let queued_id = Uuid::new_v4();
+    env.state
+        .store
+        .insert_job(NewJobRecord {
+            id: queued_id,
+            source_url: "https://www.instagram.com/p/ok/".to_string(),
+            platform: Platform::Instagram,
+            lane: JobLane::Direct,
+            media_kind: MediaKind::Image,
+            title: Some("Still Queued".to_string()),
+        })
+        .await
+        .expect("insert queued");
+
+    // 1. GET /api/jobs/:id for failed and non-failed jobs
+    let (status, failed_json) =
+        send_json(&env.app, Method::GET, &format!("/api/jobs/{failed_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(failed_json["error_code"], "tiktok_region_locked");
+    let failed_user_msg = failed_json["user_error_message"]
+        .as_str()
+        .expect("failed user_error_message");
+    assert!(!failed_user_msg.is_empty() && !failed_user_msg.is_ascii());
+
+    let (status, queued_json) =
+        send_json(&env.app, Method::GET, &format!("/api/jobs/{queued_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(queued_json["error_code"].is_null());
+    assert!(queued_json["user_error_message"].is_null());
+
+    // 2. GET /api/jobs list
+    let (status, list_json) = send_json(&env.app, Method::GET, "/api/jobs", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let jobs = list_json["jobs"].as_array().expect("jobs array");
+    let list_failed = jobs
+        .iter()
+        .find(|j| j["id"] == failed_id.to_string())
+        .expect("failed job in list");
+    assert_eq!(list_failed["error_code"], "tiktok_region_locked");
+    assert_eq!(list_failed["user_error_message"], failed_user_msg);
+    let list_queued = jobs
+        .iter()
+        .find(|j| j["id"] == queued_id.to_string())
+        .expect("queued job in list");
+    assert!(list_queued["error_code"].is_null());
+    assert!(list_queued["user_error_message"].is_null());
+
+    // 3. WebSocket snapshot + job_updated
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let app = env.app.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let upgrade_req = format!(
+        "GET /api/ws?token={TEST_TOKEN} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream
+        .write_all(upgrade_req.as_bytes())
+        .await
+        .expect("write upgrade");
+
+    // Read HTTP 101 header cleanly byte-by-byte up to \r\n\r\n so we don't consume the first WS frame.
+    let mut header_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !header_buf.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).await.expect("read hdr byte");
+        header_buf.push(byte[0]);
+    }
+    assert!(String::from_utf8_lossy(&header_buf).starts_with("HTTP/1.1 101"));
+
+    let snap_raw = tokio::time::timeout(Duration::from_secs(2), read_ws_text_frame(&mut stream))
+        .await
+        .expect("snapshot timeout");
+    let snap: Value = serde_json::from_str(&snap_raw).expect("parse snapshot");
+    assert_eq!(snap["type"], "snapshot");
+    let snap_jobs = snap["jobs"].as_array().expect("snapshot jobs");
+    let snap_failed = snap_jobs
+        .iter()
+        .find(|j| j["id"] == failed_id.to_string())
+        .expect("failed job in snapshot");
+    assert_eq!(snap_failed["error_code"], "tiktok_region_locked");
+    assert_eq!(snap_failed["user_error_message"], failed_user_msg);
+    let snap_queued = snap_jobs
+        .iter()
+        .find(|j| j["id"] == queued_id.to_string())
+        .expect("queued job in snapshot");
+    assert!(snap_queued["error_code"].is_null());
+    assert!(snap_queued["user_error_message"].is_null());
+
+    // Emit a job_updated event by canceling the queued job, verifying non-failed stays null,
+    // and verify a failed JobUpdated event carries error_code + user_error_message.
+    let (status, canceled_json) = send_json(
+        &env.app,
+        Method::POST,
+        &format!("/api/jobs/{queued_id}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(canceled_json["error_code"].is_null());
+    assert!(canceled_json["user_error_message"].is_null());
+
+    let updated_raw = tokio::time::timeout(Duration::from_secs(2), read_ws_text_frame(&mut stream))
+        .await
+        .expect("job_updated timeout");
+    let updated_evt: Value = serde_json::from_str(&updated_raw).expect("parse job_updated");
+    assert_eq!(updated_evt["type"], "job_updated");
+    assert_eq!(updated_evt["job"]["id"], queued_id.to_string());
+    assert!(updated_evt["job"]["error_code"].is_null());
+    assert!(updated_evt["job"]["user_error_message"].is_null());
+
+    // Emit a failed job_updated via WS by running a direct job with a failing target? Even simpler:
+    // use a bad local URL? Wait: we only need a failed job_updated via WS, so submit a server job
+    // against our missing yt-dlp binary!
+    let (status, srv_json) = send_json(
+        &env.app,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({ "source_url": "https://www.tiktok.com/@u/video/missingbin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let srv_id = srv_json["id"].as_str().expect("srv id").to_string();
+
+    let failed_evt = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let raw = read_ws_text_frame(&mut stream).await;
+            let evt: Value = serde_json::from_str(&raw).expect("parse evt");
+            if evt["type"] == "job_updated"
+                && evt["job"]["id"] == srv_id
+                && evt["job"]["status"] == "failed"
+            {
+                break evt;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for failed job_updated ws event");
+    assert_eq!(failed_evt["job"]["error_code"], "tool_missing");
+    assert!(
+        failed_evt["job"]["user_error_message"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && !s.is_ascii())
+    );
+
+    server.abort();
 }
 
 #[tokio::test]

@@ -19,9 +19,10 @@ import {
 import {
   displayUrl,
   formatBytes,
+  formatClientError,
   formatExpiryCountdown,
+  formatJobError,
   formatSpeed,
-  friendlyErrorMessage,
   friendlyFileType,
   platformLabel,
   statusLabel,
@@ -213,14 +214,20 @@ async function triggerTempDownload(fetchLinkFn, fallbackFilename) {
     showToast(`Đang tải về máy (liên kết có hiệu lực ~${mins} phút).`, "ok");
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
-      handleAuthFailure();
+      handleAuthFailure(formatClientError(err));
       return;
     }
     if (err instanceof ApiError && err.status === 410) {
-      showToast("Tệp này đã hết thời gian lưu và được dọn dẹp.", "warn");
+      showToast(
+        formatClientError(err, "Tệp này đã hết thời gian lưu và được dọn dẹp."),
+        "warn",
+      );
       return;
     }
-    showToast("Không thể tải tệp lúc này. Vui lòng thử lại.", "err");
+    showToast(
+      formatClientError(err, "Không thể tải tệp lúc này. Vui lòng thử lại."),
+      "err",
+    );
   }
 }
 
@@ -248,14 +255,20 @@ async function copyTempLink(fetchLinkFn) {
     showToast(`Đã sao chép liên kết (có hiệu lực ~${mins} phút).`, "ok");
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
-      handleAuthFailure();
+      handleAuthFailure(formatClientError(err));
       return;
     }
     if (err instanceof ApiError && err.status === 410) {
-      showToast("Tệp này đã hết thời gian lưu và được dọn dẹp.", "warn");
+      showToast(
+        formatClientError(err, "Tệp này đã hết thời gian lưu và được dọn dẹp."),
+        "warn",
+      );
       return;
     }
-    showToast("Không thể sao chép liên kết. Vui lòng thử lại.", "err");
+    showToast(
+      formatClientError(err, "Không thể sao chép liên kết. Vui lòng thử lại."),
+      "err",
+    );
   }
 }
 
@@ -502,7 +515,7 @@ function renderJobPanel() {
   if (status === "failed") {
     const errEl = document.createElement("div");
     errEl.className = "job-error";
-    errEl.textContent = friendlyErrorMessage(job.error_message);
+    errEl.textContent = formatJobError(job);
     card.appendChild(errEl);
   }
 
@@ -615,8 +628,15 @@ function renderJobPanel() {
       try {
         const updated = await cancelJob(getStoredToken(), job.id);
         applyJobUpdate(updated);
-      } catch {
-        showToast("Không thể hủy lúc này. Vui lòng thử lại.", "err");
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          handleAuthFailure(formatClientError(err));
+          return;
+        }
+        showToast(
+          formatClientError(err, "Không thể hủy lúc này. Vui lòng thử lại."),
+          "err",
+        );
       } finally {
         cancelBtn.disabled = false;
       }
@@ -635,8 +655,15 @@ function renderJobPanel() {
         const updated = await retryJob(getStoredToken(), job.id);
         applyJobUpdate(updated);
         startTrackingJob(updated.id);
-      } catch {
-        showToast("Không thể thử lại lúc này. Vui lòng thử lại.", "err");
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          handleAuthFailure(formatClientError(err));
+          return;
+        }
+        showToast(
+          formatClientError(err, "Không thể thử lại lúc này. Vui lòng thử lại."),
+          "err",
+        );
       } finally {
         retryBtn.disabled = false;
       }
@@ -720,7 +747,7 @@ function startTrackingJob(jobId) {
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         stopTracking();
-        handleAuthFailure();
+        handleAuthFailure(formatClientError(err));
       }
     }
   }, FALLBACK_POLL_MS);
@@ -768,9 +795,11 @@ async function onDownloadNow() {
     els.jobPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
-      handleAuthFailure();
+      handleAuthFailure(formatClientError(err));
     } else {
-      showCaptureError(friendlyErrorMessage(err?.message));
+      showCaptureError(
+        formatClientError(err, "Không thể bắt đầu tải lúc này. Vui lòng thử lại."),
+      );
     }
   } finally {
     state.inFlight = false;

@@ -10,7 +10,11 @@ import {
   decodeCaptureHash,
   summarizeCaptureMedia,
 } from "../web/capture-payload.js";
-import { detectPlatformClient, friendlyErrorMessage } from "../web/format.js";
+import {
+  detectPlatformClient,
+  formatClientError,
+  formatJobError,
+} from "../web/format.js";
 import {
   CAPTURE_BASE_URL,
   DESKTOP_CODE_PREFIX,
@@ -313,34 +317,104 @@ test("build-extension.mjs outputs clean Chromium and Firefox MV3 packages withou
   }
 });
 
-test("web/format.js detects YouTube and distinguishes bot-check errors from private/login errors", () => {
+test("web/format.js detects platforms and formats server-provided Vietnamese errors safely", () => {
   assert.equal(detectPlatformClient("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "youtube");
   assert.equal(detectPlatformClient("https://youtu.be/dQw4w9WgXcQ"), "youtube");
   assert.equal(detectPlatformClient("https://music.youtube.com/watch?v=abc"), "youtube");
   assert.equal(detectPlatformClient("https://www.youtube-nocookie.com/embed/abc"), "youtube");
   assert.equal(detectPlatformClient("https://notyoutube.com/watch?v=abc"), "unknown");
 
-  const botMsg = friendlyErrorMessage(
-    "yt-dlp exited with status 1: ERROR: [youtube] Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies",
-  );
-  assert.ok(botMsg.includes("bot"));
-  assert.ok(botMsg.includes("PO Token"));
-  assert.ok(!botMsg.includes("riêng tư"));
-
-  const curlyBotMsg = friendlyErrorMessage(
-    "Sign in to confirm you’re not a bot",
-  );
-  assert.ok(curlyBotMsg.includes("PO Token"));
-
-  const privMsg = friendlyErrorMessage("ERROR: Private video. Sign in if you've been granted access");
-  assert.ok(privMsg.includes("riêng tư"));
-
   assert.equal(detectPlatform("https://www.tiktokv.com/share/video/123"), "tiktok");
   assert.equal(detectPlatformClient("https://www.tiktokv.com/share/video/123"), "tiktok");
 
-  const ttBlocked = friendlyErrorMessage(
-    "yt-dlp exited with status 1: ERROR: [TikTok] 7206382937372134662: Your IP address is blocked from accessing this post",
+  // formatJobError prefers server user_error_message and falls back safely.
+  assert.equal(
+    formatJobError({
+      user_error_message: "  Video TikTok này bị giới hạn khu vực.  ",
+      error_message: "status == 10231: Region locked",
+    }),
+    "Video TikTok này bị giới hạn khu vực.",
   );
-  assert.ok(ttBlocked.includes("TikTok"));
-  assert.ok(ttBlocked.includes("Proxy"));
+  assert.equal(
+    formatJobError({ error_message: "ERROR: raw english stderr" }),
+    "Chưa thể tải nội dung này lúc này. Bạn hãy thử lại hoặc kiểm tra lại đường dẫn.",
+  );
+  assert.equal(
+    formatJobError({ user_error_message: "   " }),
+    "Chưa thể tải nội dung này lúc này. Bạn hãy thử lại hoặc kiểm tra lại đường dẫn.",
+  );
+  assert.equal(
+    formatJobError(null),
+    "Chưa thể tải nội dung này lúc này. Bạn hãy thử lại hoặc kiểm tra lại đường dẫn.",
+  );
+
+  // formatClientError prefers userMessage from server ApiError.
+  assert.equal(
+    formatClientError({
+      status: 400,
+      code: "bad_request",
+      message: "invalid source URL",
+      userMessage: "  Đường dẫn không hợp lệ từ máy chủ.  ",
+    }),
+    "Đường dẫn không hợp lệ từ máy chủ.",
+  );
+  assert.equal(
+    formatClientError({
+      status: 401,
+      code: "unauthorized",
+      message: "server API token is not configured",
+      userMessage: "Máy chủ chưa cấu hình mã truy cập.",
+    }),
+    "Máy chủ chưa cấu hình mã truy cập.",
+  );
+
+  // Local HTTP / network status fallbacks (never leak raw English message / HTML).
+  assert.equal(
+    formatClientError({ status: 0, code: "network_error", message: "TypeError: Failed to fetch" }),
+    "Không thể kết nối tới máy chủ. Vui lòng kiểm tra mạng và thử lại.",
+  );
+  assert.equal(
+    formatClientError({ status: 401, message: "invalid API token" }),
+    "Mã truy cập chưa đúng. Vui lòng kiểm tra và nhập lại.",
+  );
+  assert.equal(
+    formatClientError({ status: 404, message: "Not found" }),
+    "Không tìm thấy nội dung hoặc tác vụ yêu cầu.",
+  );
+  assert.equal(
+    formatClientError({ status: 410, message: "file expired" }),
+    "Tệp này đã hết thời gian lưu và được dọn dẹp.",
+  );
+  assert.equal(
+    formatClientError({ status: 413, message: "Payload Too Large" }),
+    "Yêu cầu gửi lên quá lớn. Vui lòng chọn ít mục hơn rồi thử lại.",
+  );
+  assert.equal(
+    formatClientError({ status: 429, message: "Too Many Requests" }),
+    "Bạn thao tác hơi nhanh. Vui lòng đợi một lát rồi thử lại.",
+  );
+  assert.equal(
+    formatClientError({ status: 502, message: "<html>502 Bad Gateway</html>" }),
+    "Máy chủ đang quá tải hoặc gặp sự cố tạm thời. Vui lòng thử lại sau ít phút.",
+  );
+  assert.equal(
+    formatClientError({ status: 503, message: "Service Unavailable" }),
+    "Máy chủ đang quá tải hoặc gặp sự cố tạm thời. Vui lòng thử lại sau ít phút.",
+  );
+  assert.equal(
+    formatClientError({ status: 504, message: "Gateway Timeout" }),
+    "Máy chủ đang quá tải hoặc gặp sự cố tạm thời. Vui lòng thử lại sau ít phút.",
+  );
+  assert.equal(
+    formatClientError({ status: 500, message: "Internal Server Error" }),
+    "Máy chủ đang gặp sự cố. Vui lòng thử lại sau.",
+  );
+
+  // Unknown errors use contextual fallback and never leak err.message.
+  const rawErr = new Error("Some raw English error");
+  assert.equal(
+    formatClientError(rawErr, "Không thể thực hiện thao tác."),
+    "Không thể thực hiện thao tác.",
+  );
+  assert.equal(formatClientError(null), "Đã xảy ra lỗi. Vui lòng thử lại.");
 });

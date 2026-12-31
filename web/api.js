@@ -1,11 +1,13 @@
 const TOKEN_STORAGE_KEY = "smf_api_token";
 
 export class ApiError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, { detailCode = null, userMessage = null } = {}) {
     super(message || `HTTP ${status}`);
     this.name = "ApiError";
     this.status = status;
     this.code = code || "http_error";
+    this.detailCode = detailCode;
+    this.userMessage = userMessage;
   }
 }
 
@@ -54,7 +56,10 @@ export async function apiRequest(path, { method = "GET", body, token } = {}) {
       body: serializedBody,
     });
   } catch (err) {
-    throw new ApiError(0, "network_error", err?.message || "Không thể kết nối tới máy chủ");
+    throw new ApiError(0, "network_error", err?.message || "Network error", {
+      detailCode: "network_error",
+      userMessage: "Không thể kết nối tới máy chủ. Vui lòng kiểm tra mạng và thử lại.",
+    });
   }
 
   let data = null;
@@ -70,7 +75,12 @@ export async function apiRequest(path, { method = "GET", body, token } = {}) {
   if (!res.ok) {
     const code = data?.error?.code || "http_error";
     const message = data?.error?.message || text || `HTTP ${res.status}`;
-    throw new ApiError(res.status, code, message);
+    const detailCode = data?.error?.detail_code || null;
+    const userMessage =
+      typeof data?.error?.user_message === "string" && data.error.user_message.trim()
+        ? data.error.user_message.trim()
+        : null;
+    throw new ApiError(res.status, code, message, { detailCode, userMessage });
   }
 
   return data;
