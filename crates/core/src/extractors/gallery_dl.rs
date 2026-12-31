@@ -26,20 +26,53 @@ use crate::extractors::types::is_http_url;
 use crate::extractors::types::is_image_ext;
 use crate::extractors::types::is_known_media_ext;
 use crate::extractors::types::sanitize_filename;
+use crate::extractors::ytdlp::YtdlpConfig;
 
 const MAX_STEM_LEN: usize = 80;
 const GALLERY_DL_TIMEOUT: Duration = Duration::from_secs(60);
 const STDERR_EXCERPT_CHARS: usize = 500;
 
+#[derive(Debug, Clone, Default)]
+pub struct GalleryDlArgOptions<'a> {
+    pub cookie_file: Option<&'a Path>,
+    pub cookies_from_browser: Option<&'a str>,
+    pub proxy: Option<&'a str>,
+}
+
 pub fn build_gallery_dl_args(source_url: &str, cookie_file: Option<&Path>) -> Vec<OsString> {
+    build_gallery_dl_args_with_options(
+        source_url,
+        &GalleryDlArgOptions {
+            cookie_file,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn build_gallery_dl_args_with_options(
+    source_url: &str,
+    opts: &GalleryDlArgOptions<'_>,
+) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("--dump-json"),
         OsString::from("--no-download"),
     ];
 
-    if let Some(path) = cookie_file {
+    if let Some(path) = opts.cookie_file {
         args.push(OsString::from("--cookies"));
         args.push(path.as_os_str().to_os_string());
+    } else if let Some(browser) = opts
+        .cookies_from_browser
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push(OsString::from("--cookies-from-browser"));
+        args.push(OsString::from(browser));
+    }
+
+    if let Some(proxy) = opts.proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(OsString::from("--proxy"));
+        args.push(OsString::from(proxy));
     }
 
     args.push(OsString::from("--"));
@@ -123,6 +156,7 @@ pub fn parse_gallery_dl_json(
                         ext: ext.clone(),
                         headers,
                         delivery: TrackDelivery::DirectHttp,
+                        mirrors: Vec::new(),
                     },
                     audio: None,
                     output_ext: ext,
@@ -170,6 +204,7 @@ pub async fn extract_with_gallery_dl(
     gallery_dl_path: &str,
     source_url: &str,
     cookies: Option<&[CookieItem]>,
+    ytdlp_cfg: &YtdlpConfig,
     cancel: CancelToken,
 ) -> Result<ExtractionResult, AppError> {
     if !is_http_url(source_url) {
@@ -184,14 +219,34 @@ pub async fn extract_with_gallery_dl(
         ));
     }
 
-    let cookie_file = match cookies {
-        Some(list) if !list.is_empty() => Some(EphemeralCookieFile::create(list)?),
-        _ => None,
+    let (cookie_file, cookies_from_browser) = if let Some(list) = cookies
+        && !list.is_empty()
+    {
+        (Some(EphemeralCookieFile::create(list)?), None)
+    } else if let Some(path) = ytdlp_cfg
+        .cookies_file
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        (Some(EphemeralCookieFile::copy_from_path(path)?), None)
+    } else {
+        (
+            None,
+            ytdlp_cfg
+                .cookies_from_browser
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
     };
 
-    let args = build_gallery_dl_args(
+    let args = build_gallery_dl_args_with_options(
         source_url,
-        cookie_file.as_ref().map(EphemeralCookieFile::path),
+        &GalleryDlArgOptions {
+            cookie_file: cookie_file.as_ref().map(EphemeralCookieFile::path),
+            cookies_from_browser,
+            proxy: ytdlp_cfg.proxy.as_deref(),
+        },
     );
 
     let mut command = crate::tools::new_background_command(gallery_dl_path);

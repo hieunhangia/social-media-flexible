@@ -272,7 +272,9 @@ pub fn detect_platform(url: &str) -> Platform {
         || matches_domain(&normalized, "instagr.am")
     {
         Platform::Instagram
-    } else if matches_domain(&normalized, "tiktok.com") {
+    } else if matches_domain(&normalized, "tiktok.com")
+        || matches_domain(&normalized, "tiktokv.com")
+    {
         Platform::Tiktok
     } else if matches_domain(&normalized, "youtube.com")
         || matches_domain(&normalized, "youtu.be")

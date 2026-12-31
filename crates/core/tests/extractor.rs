@@ -17,8 +17,11 @@ use smf_core::extractors::cookies::format_netscape_cookies;
 use smf_core::extractors::download_with_ytdlp_native;
 use smf_core::extractors::extract_direct;
 use smf_core::extractors::extract_with_ytdlp;
+use smf_core::extractors::gallery_dl::GalleryDlArgOptions;
 use smf_core::extractors::gallery_dl::build_gallery_dl_args;
+use smf_core::extractors::gallery_dl::build_gallery_dl_args_with_options;
 use smf_core::extractors::parse_gallery_dl_json;
+use smf_core::extractors::parse_ytdlp_cookies;
 use smf_core::extractors::parse_ytdlp_json;
 use smf_core::extractors::sanitize_filename;
 use smf_core::extractors::types::choose_remux_container;
@@ -1467,4 +1470,600 @@ async fn extract_with_ytdlp_http_proxy_stays_tier1_while_socks_uses_native_ytdlp
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_ytdlp_cookies_unquotes_tiktok_tokens_and_enforces_rfc6265() {
+    let raw = r#"ttwid=1%7Cabc; Domain=.tiktok.com; Path=/; Secure; Expires=4102444800; Version=1; tt_csrf_token=xyz123; Domain=.tiktok.com; Path=/; Secure; HttpOnly; SameSite=None; tt_chain_token="n5Xnf1HlxcrpCWhjr+M4Ow=="; Domain=.tiktok.com; Path=/; Secure; Expires=Thu, 01 Jan 2099 00:00:00 GMT; escaped="a\054b\"c\\d;e"; Domain=.tiktok.com; Path=/; Secure; old_ck=gone; Domain=.tiktok.com; Path=/; Expires=1577836800"#;
+
+    let parsed = parse_ytdlp_cookies(raw);
+    let names: Vec<&str> = parsed.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["ttwid", "tt_csrf_token", "tt_chain_token", "escaped", "old_ck"]
+    );
+
+    let chain = parsed
+        .iter()
+        .find(|c| c.name == "tt_chain_token")
+        .expect("tt_chain_token");
+    assert_eq!(chain.value, "n5Xnf1HlxcrpCWhjr+M4Ow==");
+    assert_eq!(chain.domain, ".tiktok.com");
+    assert_eq!(chain.secure, Some(true));
+    assert!(chain.expires.is_some_and(|e| e > 4_000_000_000));
+
+    let escaped = parsed
+        .iter()
+        .find(|c| c.name == "escaped")
+        .expect("escaped");
+    assert_eq!(escaped.value, "a,b\"c\\d;e");
+
+    let csrf = parsed
+        .iter()
+        .find(|c| c.name == "tt_csrf_token")
+        .expect("tt_csrf_token");
+    assert_eq!(csrf.http_only, Some(true));
+
+    let header = build_cookie_header_for_url(
+        &parsed,
+        "https://v19-webapp-prime.tiktok.com/video/tos/alisg/clip.mp4",
+    )
+    .expect("matching cookie header");
+    assert_eq!(
+        header,
+        "ttwid=1%7Cabc; tt_csrf_token=xyz123; tt_chain_token=n5Xnf1HlxcrpCWhjr+M4Ow==; escaped=a,b\"c\\de"
+    );
+
+    assert!(build_cookie_header_for_url(&parsed, "https://evil.example.com/clip.mp4").is_none());
+}
+
+#[test]
+fn parse_ytdlp_json_attaches_scoped_cookies_for_tiktok_and_prevents_leakage() {
+    let tt_cookie = r#"ttwid=1%7Ctok; Domain=.tiktok.com; Path=/; Secure; Expires=4102444800; tt_chain_token="n5Xnf1HlxcrpCWhjr+M4Ow=="; Domain=.tiktok.com; Path=/; Secure; Expires=4102444800"#;
+
+    // 1. entry.url path
+    let single_raw = serde_json::json!({
+        "id": "tt1",
+        "title": "TT Single",
+        "url": "https://v19-webapp-prime.tiktok.com/video/clip.mp4",
+        "ext": "mp4",
+        "vcodec": "h264",
+        "acodec": "aac",
+        "cookies": tt_cookie,
+        "http_headers": { "Referer": "https://www.tiktok.com/@u/video/1" }
+    })
+    .to_string();
+    let single = parse_ytdlp_json("https://www.tiktok.com/@u/video/1", &single_raw)
+        .expect("parse single");
+    assert_eq!(
+        single.items[0]
+            .primary
+            .headers
+            .get("Cookie")
+            .map(String::as_str),
+        Some("ttwid=1%7Ctok; tt_chain_token=n5Xnf1HlxcrpCWhjr+M4Ow==")
+    );
+
+    // 2. requested_formats path: does NOT leak .tiktok.com cookies to v77.tiktokcdn.com
+    let req_raw = serde_json::json!({
+        "id": "tt2",
+        "title": "TT Split",
+        "cookies": tt_cookie,
+        "requested_formats": [
+            {
+                "url": "https://v16-webapp-prime.tiktok.com/v.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "vcodec": "h264",
+                "acodec": "none"
+            },
+            {
+                "url": "https://v77.tiktokcdn.com/a.mp3",
+                "ext": "mp3",
+                "protocol": "https",
+                "vcodec": "none",
+                "acodec": "mp3"
+            }
+        ]
+    })
+    .to_string();
+    let req_res =
+        parse_ytdlp_json("https://www.tiktok.com/@u/video/2", &req_raw).expect("parse split");
+    assert!(req_res.items[0].primary.headers.contains_key("Cookie"));
+    assert!(
+        !req_res.items[0]
+            .audio
+            .as_ref()
+            .expect("audio")
+            .headers
+            .contains_key("Cookie")
+    );
+
+    // 3. formats fallback path: does NOT leak .tiktok.com cookies to evil.example.com
+    let fb_raw = serde_json::json!({
+        "id": "tt3",
+        "title": "TT Fallback",
+        "cookies": tt_cookie,
+        "formats": [
+            {
+                "url": "https://evil.example.com/v.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "height": 720,
+                "vcodec": "h264",
+                "acodec": "aac"
+            }
+        ]
+    })
+    .to_string();
+    let fb_res =
+        parse_ytdlp_json("https://www.tiktok.com/@u/video/3", &fb_raw).expect("parse fb");
+    assert!(!fb_res.items[0].primary.headers.contains_key("Cookie"));
+
+    // 4. manifest fallback path attaches scoped cookies
+    let man_raw = serde_json::json!({
+        "id": "tt4",
+        "title": "TT Manifest",
+        "formats": [
+            {
+                "url": "https://v16-webapp-prime.tiktok.com/playlist.m3u8",
+                "ext": "mp4",
+                "protocol": "m3u8_native",
+                "height": 720,
+                "vcodec": "h264",
+                "acodec": "aac",
+                "cookies": tt_cookie
+            }
+        ]
+    })
+    .to_string();
+    let man_res =
+        parse_ytdlp_json("https://www.tiktok.com/@u/video/4", &man_raw).expect("parse manifest");
+    assert!(man_res.items[0].primary.headers.contains_key("Cookie"));
+}
+
+#[test]
+fn parse_ytdlp_json_deprioritizes_tiktok_unplayable_and_watermarked_formats() {
+    let raw = r#"{
+        "id": "tt_health",
+        "title": "TikTok Health",
+        "formats": [
+            {
+                "url": "https://v16-webapp-prime.tiktok.com/bytevc2.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "height": 1920,
+                "tbr": 5000.0,
+                "vcodec": "bytevc2",
+                "acodec": "aac",
+                "format_note": "UNPLAYABLE"
+            },
+            {
+                "url": "https://v16-webapp-prime.tiktok.com/download.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "height": 1920,
+                "tbr": 4000.0,
+                "vcodec": "h264",
+                "acodec": "aac",
+                "format_note": "watermarked"
+            },
+            {
+                "url": "https://v16-webapp-prime.tiktok.com/play.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "height": 1024,
+                "tbr": 1500.0,
+                "vcodec": "h264",
+                "acodec": "aac"
+            }
+        ]
+    }"#;
+
+    let res = parse_ytdlp_json("https://www.tiktok.com/@u/video/99", raw).expect("parse");
+    assert_eq!(
+        res.items[0].primary.url,
+        "https://v16-webapp-prime.tiktok.com/play.mp4"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn extract_with_ytdlp_handles_missing_impersonate_target_gracefully() {
+    use smf_core::downloaders::{TransportConfig, TransportPool};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("smf-no-cffi-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("dir");
+
+    // 1. Non-TikTok 403 preserves Attempt 1's real error instead of curl_cffi traceback
+    let fb_script = dir.join("mock-no-cffi-fb.sh");
+    std::fs::write(
+        &fb_script,
+        "#!/usr/bin/env bash\n\
+         if [[ \"$*\" == *\"--impersonate\"* ]]; then\n\
+           echo 'yt_dlp.utils.YoutubeDLError: Impersonate target \"chrome\" is not available. Missing dependencies required to support this target.' >&2\n\
+           exit 1\n\
+         fi\n\
+         echo 'ERROR: HTTP Error 403: Forbidden' >&2\n\
+         exit 1\n",
+    )
+    .expect("write fb script");
+    let mut perms = std::fs::metadata(&fb_script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fb_script, perms).expect("chmod");
+
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport");
+    let (_h1, t1) = cancel_pair();
+    let fb_err = extract_with_ytdlp(
+        fb_script.to_str().expect("utf8"),
+        "deno",
+        "https://www.facebook.com/reel/403",
+        None,
+        &YtdlpConfig::default(),
+        Some(&transport),
+        t1,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        fb_err.to_string().contains("403: Forbidden"),
+        "expected Attempt 1 error preserved, got: {fb_err}"
+    );
+    assert!(!fb_err.to_string().contains("not available"));
+    assert!(!transport.host_needs_impersonate("www.facebook.com"));
+
+    // 2. TikTok with cookies retries cookie-less WITHOUT --impersonate chrome and succeeds
+    let tt_log = dir.join("tt_calls.log");
+    let tt_script = dir.join("mock-no-cffi-tt.sh");
+    std::fs::write(
+        &tt_script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             echo \"$*\" >> '{log}'\n\
+             if [[ \"$*\" == *\"--impersonate\"* ]]; then\n\
+               echo 'YoutubeDLError: Impersonate target \"chrome\" is not available' >&2\n\
+               exit 1\n\
+             fi\n\
+             if [[ \"$*\" == *\"--cookies\"* ]]; then\n\
+               echo 'ERROR: HTTP Error 403: Forbidden' >&2\n\
+               exit 1\n\
+             fi\n\
+             printf '%s' '{{\"title\":\"tt_no_cffi\",\"ext\":\"mp4\",\"url\":\"https://v16.tiktokcdn.com/ok.mp4\"}}'\n",
+            log = tt_log.display(),
+        ),
+    )
+    .expect("write tt script");
+    let mut tperms = std::fs::metadata(&tt_script).expect("meta").permissions();
+    tperms.set_mode(0o755);
+    std::fs::set_permissions(&tt_script, tperms).expect("chmod");
+
+    let cookies = vec![CookieItem {
+        domain: ".tiktok.com".to_owned(),
+        name: "sid".to_owned(),
+        value: "val".to_owned(),
+        path: Some("/".to_owned()),
+        secure: Some(true),
+        expires: Some(4_102_444_800),
+        http_only: Some(true),
+    }];
+    let (_h2, t2) = cancel_pair();
+    let tt_res = extract_with_ytdlp(
+        tt_script.to_str().expect("utf8"),
+        "deno",
+        "https://www.tiktok.com/@u/video/123",
+        Some(&cookies),
+        &YtdlpConfig::default(),
+        Some(&transport),
+        t2,
+    )
+    .await
+    .expect("tiktok cookieless without impersonate should succeed");
+    assert_eq!(tt_res.items[0].filename_stem, "tt_no_cffi");
+    assert!(!transport.host_needs_impersonate("www.tiktok.com"));
+
+    let calls: Vec<String> = std::fs::read_to_string(&tt_log)
+        .expect("log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls.len(), 3, "expected 3 calls, got: {calls:?}");
+    assert!(!calls[0].contains("--impersonate") && calls[0].contains("--cookies"));
+    assert!(calls[1].contains("--impersonate chrome") && calls[1].contains("--cookies"));
+    assert!(!calls[2].contains("--impersonate") && !calls[2].contains("--cookies"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn extract_with_ytdlp_tiktok_proxy_routing_and_native_impersonate_args() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let out_dir = std::env::temp_dir().join("smf-tt-dl-args");
+    let tt_dl_args: Vec<String> = build_ytdlp_download_args(
+        "https://www.tiktok.com/@u/video/1",
+        &out_dir,
+        "ffmpeg",
+        &YtdlpArgOptions {
+            deno_path: "deno",
+            impersonate: true,
+            ..Default::default()
+        },
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    assert!(tt_dl_args.windows(2).any(|w| w == ["--impersonate", "chrome"]));
+
+    let yt_dl_args: Vec<String> = build_ytdlp_download_args(
+        "https://www.youtube.com/watch?v=abc",
+        &out_dir,
+        "ffmpeg",
+        &YtdlpArgOptions {
+            deno_path: "deno",
+            impersonate: true,
+            ..Default::default()
+        },
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    assert!(!yt_dl_args.contains(&"--impersonate".to_owned()));
+
+    let dir = std::env::temp_dir().join(format!("smf-tt-proxy-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let script = dir.join("mock-tt-proxy.sh");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env bash\nprintf '%s' '{\"title\":\"tt_proxy\",\"ext\":\"mp4\",\"url\":\"https://v19-webapp-prime.tiktok.com/ok.mp4\"}'\n",
+    )
+    .expect("write script");
+    let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let (_h1, t1) = cancel_pair();
+    let http_res = extract_with_ytdlp(
+        script.to_str().expect("utf8"),
+        "deno",
+        "https://www.tiktok.com/@u/video/1",
+        None,
+        &YtdlpConfig {
+            proxy: Some("http://127.0.0.1:8080".to_owned()),
+            ..Default::default()
+        },
+        None,
+        t1,
+    )
+    .await
+    .expect("tiktok http proxy");
+    assert!(!http_res.items[0].requires_ytdlp_downloader);
+
+    let (_h2, t2) = cancel_pair();
+    let socks_res = extract_with_ytdlp(
+        script.to_str().expect("utf8"),
+        "deno",
+        "https://www.tiktok.com/@u/video/1",
+        None,
+        &YtdlpConfig {
+            proxy: Some("socks5h://127.0.0.1:1080".to_owned()),
+            ..Default::default()
+        },
+        None,
+        t2,
+    )
+    .await
+    .expect("tiktok socks proxy");
+    assert!(socks_res.items[0].requires_ytdlp_downloader);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_gallery_dl_args_with_options_supports_cookies_browser_and_proxy() {
+    let args: Vec<String> = build_gallery_dl_args_with_options(
+        "https://www.tiktok.com/@u/photo/123",
+        &GalleryDlArgOptions {
+            cookie_file: None,
+            cookies_from_browser: Some("firefox"),
+            proxy: Some("http://127.0.0.1:8080"),
+        },
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    assert_eq!(
+        args,
+        vec![
+            "--dump-json",
+            "--no-download",
+            "--cookies-from-browser",
+            "firefox",
+            "--proxy",
+            "http://127.0.0.1:8080",
+            "--",
+            "https://www.tiktok.com/@u/photo/123",
+        ]
+    );
+}
+
+#[test]
+fn parse_ytdlp_json_collects_identical_tiktok_cdn_mirrors_and_skips_mismatched() {
+    let tt_cookie = r#"ttwid=1%7Ctok; Domain=.tiktok.com; Path=/; Secure; Expires=4102444800; tt_chain_token="n5Xnf1HlxcrpCWhjr+M4Ow=="; Domain=.tiktok.com; Path=/; Secure; Expires=4102444800"#;
+    let raw = serde_json::json!({
+        "id": "tt_mirrors",
+        "title": "TikTok Mirrors",
+        "format_id": "bytevc1_540p_668450-1",
+        "url": "https://v19-webapp-prime.tiktok.com/video/tos/clip.mp4",
+        "ext": "mp4",
+        "protocol": "https",
+        "vcodec": "h265",
+        "acodec": "aac",
+        "height": 1024,
+        "width": 576,
+        "filesize": 1_790_611,
+        "tbr": 668.4,
+        "cookies": tt_cookie,
+        "formats": [
+            {
+                "format_id": "bytevc1_540p_668450-1",
+                "url": "https://v19-webapp-prime.tiktok.com/video/tos/clip.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "vcodec": "h265",
+                "acodec": "aac",
+                "height": 1024,
+                "width": 576,
+                "filesize": 1_790_611
+            },
+            {
+                "format_id": "bytevc1_540p_668450-0",
+                "url": "https://v16-webapp-prime.tiktok.com/video/tos/clip.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "vcodec": "h265",
+                "acodec": "aac",
+                "height": 1024,
+                "width": 576,
+                "filesize": 1_790_611,
+                "cookies": tt_cookie
+            },
+            {
+                "format_id": "bytevc1_540p_668450-2",
+                "url": "https://v16-webapp-prime.tiktok.com/video/tos/dup_host.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "vcodec": "h265",
+                "acodec": "aac",
+                "height": 1024,
+                "width": 576,
+                "filesize": 1_790_611
+            },
+            {
+                "format_id": "bytevc1_540p_668450-3",
+                "url": "https://v21-webapp-prime.tiktok.com/video/tos/clip.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "vcodec": "h265",
+                "acodec": "aac",
+                "height": 1024,
+                "width": 576,
+                "filesize": 1_790_611
+            },
+            {
+                "format_id": "bytevc1_540p_668450-4",
+                "url": "https://v23-webapp-prime.tiktok.com/video/tos/clip.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "vcodec": "h265",
+                "acodec": "aac",
+                "height": 1024,
+                "width": 576,
+                "filesize": 1_790_611
+            },
+            {
+                "format_id": "download",
+                "url": "https://v16m-webapp-prime.tiktok.com/video/tos/wm.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "vcodec": "h265",
+                "acodec": "aac",
+                "height": 1024,
+                "width": 576,
+                "filesize": 1_790_611,
+                "format_note": "watermarked"
+            },
+            {
+                "format_id": "h264_540p_815015-0",
+                "url": "https://v15-webapp-prime.tiktok.com/video/tos/h264.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "vcodec": "h264",
+                "acodec": "aac",
+                "height": 1024,
+                "width": 576,
+                "filesize": 1_790_611
+            },
+            {
+                "format_id": "audio",
+                "url": "https://v77.tiktokcdn.com/audio.mp3",
+                "ext": "mp3",
+                "protocol": "https",
+                "vcodec": "none",
+                "acodec": "mp3"
+            }
+        ]
+    })
+    .to_string();
+
+    let res = parse_ytdlp_json("https://www.tiktok.com/@u/video/123", &raw).expect("parse");
+    let mirrors = &res.items[0].primary.mirrors;
+    assert_eq!(mirrors.len(), 2, "must cap mirrors at 2, got: {mirrors:?}");
+    assert_eq!(
+        mirrors[0].url,
+        "https://v16-webapp-prime.tiktok.com/video/tos/clip.mp4"
+    );
+    assert_eq!(
+        mirrors[0].headers.get("Cookie").map(String::as_str),
+        Some("ttwid=1%7Ctok; tt_chain_token=n5Xnf1HlxcrpCWhjr+M4Ow==")
+    );
+    assert_eq!(
+        mirrors[1].url,
+        "https://v21-webapp-prime.tiktok.com/video/tos/clip.mp4"
+    );
+    assert_eq!(
+        mirrors[1].headers.get("Cookie").map(String::as_str),
+        Some("ttwid=1%7Ctok; tt_chain_token=n5Xnf1HlxcrpCWhjr+M4Ow==")
+    );
+}
+
+#[test]
+fn build_ytdlp_args_uses_muxed_first_format_selector_for_tiktok() {
+    let tt_args: Vec<String> = build_ytdlp_args(
+        "https://www.tiktok.com/@u/video/1",
+        &YtdlpArgOptions {
+            deno_path: "deno",
+            ..Default::default()
+        },
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    let f_idx = tt_args.iter().position(|s| s == "-f").expect("-f flag");
+    assert_eq!(
+        tt_args[f_idx + 1],
+        "b[protocol=https]/bv*[protocol=https]+ba[protocol=https]/b"
+    );
+
+    let tt_dl_args: Vec<String> = build_ytdlp_download_args(
+        "https://www.tiktok.com/@u/video/1",
+        Path::new("/tmp/tt"),
+        "ffmpeg",
+        &YtdlpArgOptions {
+            deno_path: "deno",
+            ..Default::default()
+        },
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    let df_idx = tt_dl_args.iter().position(|s| s == "-f").expect("-f flag");
+    assert_eq!(tt_dl_args[df_idx + 1], "b/bv*+ba");
+
+    let yt_args: Vec<String> = build_ytdlp_args(
+        "https://www.youtube.com/watch?v=abc",
+        &YtdlpArgOptions {
+            deno_path: "deno",
+            ..Default::default()
+        },
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    let yf_idx = yt_args.iter().position(|s| s == "-f").expect("-f flag");
+    assert_eq!(
+        yt_args[yf_idx + 1],
+        "bv*[protocol=https]+ba[protocol=https]/b[protocol=https]/bv*+ba/b"
+    );
 }

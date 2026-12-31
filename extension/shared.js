@@ -75,7 +75,7 @@ export function detectPlatform(url) {
   if (matchesDomain(normalized, "instagram.com") || matchesDomain(normalized, "instagr.am")) {
     return "instagram";
   }
-  if (matchesDomain(normalized, "tiktok.com")) {
+  if (matchesDomain(normalized, "tiktok.com") || matchesDomain(normalized, "tiktokv.com")) {
     return "tiktok";
   }
   return "unknown";

@@ -27,6 +27,8 @@ use crate::downloaders::{DEFAULT_USER_AGENT, safe_url_host};
 
 const INITIAL_PROBE_CAP: u64 = 512 * 1024;
 const COLD_START_MAX_BLOCK: u64 = 2 * 1024 * 1024;
+const H2_SMALL_FILE_THRESHOLD: u64 = 16 * 1024 * 1024;
+const MAX_DOWNLOAD_MIRRORS: usize = 2;
 const MIN_SPLIT_CAP: u64 = 256 * 1024;
 const ALIGN_BOUNDARY: u64 = 64 * 1024;
 const CHECKPOINT_SAVE_INTERVAL: Duration = Duration::from_secs(2);
@@ -71,6 +73,12 @@ impl Default for DownloadConfig {
             progress_interval: Duration::from_millis(200),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadMirror {
+    pub url: String,
+    pub headers: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,12 +162,45 @@ impl SegmentedDownloader {
         cancel: CancelToken,
         on_progress: Option<ProgressCallback>,
     ) -> Result<DownloadResult, AppError> {
+        self.download_with_mirrors(req, Vec::new(), cancel, on_progress)
+            .await
+    }
+
+    pub async fn download_with_mirrors(
+        &self,
+        req: DownloadRequest,
+        mirrors: Vec<DownloadMirror>,
+        cancel: CancelToken,
+        on_progress: Option<ProgressCallback>,
+    ) -> Result<DownloadResult, AppError> {
         validate_url(&req.url)?;
         if cancel.is_canceled() {
             return Err(AppError::Canceled("download canceled before start".into()));
         }
 
         let headers = build_headers(&req.headers)?;
+        let mut prepared_mirrors: Vec<(String, HeaderMap)> = Vec::new();
+        for mirror in mirrors {
+            if prepared_mirrors.len() >= MAX_DOWNLOAD_MIRRORS {
+                break;
+            }
+            if mirror.url == req.url
+                || prepared_mirrors.iter().any(|(u, _)| u == &mirror.url)
+            {
+                continue;
+            }
+            if let Err(err) = validate_url(&mirror.url) {
+                tracing::debug!(%err, url = %mirror.url, "Skipping invalid download mirror URL");
+                continue;
+            }
+            match build_headers(&mirror.headers) {
+                Ok(h) => prepared_mirrors.push((mirror.url, h)),
+                Err(err) => {
+                    tracing::debug!(%err, host = safe_url_host(&mirror.url), "Skipping download mirror with invalid headers");
+                }
+            }
+        }
+
         if let Some(parent) = req.dest_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -179,6 +220,7 @@ impl SegmentedDownloader {
                 &req.url,
                 &part_path,
                 headers,
+                prepared_mirrors,
                 req.compute_crc32,
                 req.resume,
                 cancel.clone(),
@@ -235,6 +277,7 @@ impl SegmentedDownloader {
         url: &str,
         part_path: &Path,
         headers: HeaderMap,
+        mirrors: Vec<(String, HeaderMap)>,
         compute_crc32: bool,
         resume: bool,
         cancel: CancelToken,
@@ -320,15 +363,24 @@ impl SegmentedDownloader {
             }
         }
 
-        // Fresh 0-RTT Probe-and-Stream: GET Range: bytes=0-(initial_block_len - 1).
-        let probe = self
-            .probe_and_open(url, &headers, 0, initial_block_len - 1, &cancel)
-            .await?;
+        // Fresh 0-RTT Probe-and-Stream: race identical CDN mirrors when available.
+        let (winning_url, winning_headers, probe) = if mirrors.is_empty() {
+            let probe = self
+                .probe_and_open(url, &headers, 0, initial_block_len - 1, &cancel)
+                .await?;
+            (url.to_owned(), headers, probe)
+        } else {
+            let mut candidates = Vec::with_capacity(1 + mirrors.len());
+            candidates.push((url.to_owned(), headers));
+            candidates.extend(mirrors);
+            self.probe_and_open_racing(candidates, 0, initial_block_len - 1, &cancel)
+                .await?
+        };
 
         self.handle_initial_probe_response(
-            url,
+            &winning_url,
             part_path,
-            &headers,
+            &winning_headers,
             probe,
             compute_crc32,
             resume,
@@ -336,6 +388,81 @@ impl SegmentedDownloader {
             on_progress,
         )
         .await
+    }
+
+    async fn probe_and_open_racing(
+        &self,
+        candidates: Vec<(String, HeaderMap)>,
+        start: u64,
+        end: u64,
+        cancel: &CancelToken,
+    ) -> Result<(String, HeaderMap, InitialProbeOutcome), AppError> {
+        let primary_host = safe_url_host(&candidates[0].0).to_owned();
+        let (race_cancel_handle, race_cancel_token) = cancel_pair();
+        let mut join_set: JoinSet<(usize, Result<InitialProbeOutcome, AppError>)> = JoinSet::new();
+
+        for (idx, (cand_url, cand_headers)) in candidates.iter().enumerate() {
+            let this = self.clone();
+            let u = cand_url.clone();
+            let h = cand_headers.clone();
+            let tok = race_cancel_token.clone();
+            join_set.spawn(async move {
+                let res = this.probe_and_open(&u, &h, start, end, &tok).await;
+                (idx, res)
+            });
+        }
+
+        let mut primary_err: Option<AppError> = None;
+        let mut fallback_err: Option<AppError> = None;
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    race_cancel_handle.cancel();
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    return Err(AppError::Canceled("download canceled".into()));
+                }
+                joined = join_set.join_next() => {
+                    let Some(joined) = joined else {
+                        break;
+                    };
+                    match joined {
+                        Ok((idx, Ok(outcome))) => {
+                            race_cancel_handle.cancel();
+                            join_set.abort_all();
+                            let (win_url, win_headers) = candidates[idx].clone();
+                            if idx > 0 {
+                                tracing::info!(
+                                    primary_host = %primary_host,
+                                    winning_host = safe_url_host(&win_url),
+                                    "CDN mirror beat primary in 0-RTT probe race"
+                                );
+                            }
+                            return Ok((win_url, win_headers, outcome));
+                        }
+                        Ok((idx, Err(err))) => {
+                            if idx == 0 {
+                                primary_err = Some(err);
+                            } else if fallback_err.is_none() {
+                                fallback_err = Some(err);
+                            }
+                        }
+                        Err(join_err) => {
+                            if fallback_err.is_none() {
+                                fallback_err = Some(AppError::Download(format!(
+                                    "mirror probe task failed: {join_err}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(primary_err
+            .or(fallback_err)
+            .unwrap_or_else(|| AppError::Download("all download mirrors failed".into())))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -410,6 +537,7 @@ impl SegmentedDownloader {
         cancel: &CancelToken,
     ) -> Result<InitialProbeOutcome, AppError> {
         let host = safe_url_host(url);
+        let is_https = url.starts_with("https://");
         let mut use_retry = false;
         let mut send_range = true;
         let mut pending_retry_after: Option<Duration> = None;
@@ -433,6 +561,8 @@ impl SegmentedDownloader {
 
             let client = if use_retry {
                 self.transport.retry_client()
+            } else if is_https {
+                self.transport.manifest_client_for(host, 0)
             } else {
                 self.transport.bulk_client()
             };
@@ -442,14 +572,25 @@ impl SegmentedDownloader {
                 _ = cancel.cancelled() => return Err(AppError::Canceled("download canceled".into())),
                 res = tokio::time::timeout(self.config.read_timeout, send_fut) => res,
             } {
-                Ok(Ok(resp)) => resp,
+                Ok(Ok(resp)) => {
+                    if !use_retry && is_https {
+                        self.transport.record_h2_success(host);
+                    }
+                    resp
+                }
                 Ok(Err(err)) => {
+                    if !use_retry && is_https {
+                        self.transport.record_h2_failure(host);
+                    }
                     last_err = format!("request error: {err}");
                     use_retry = true;
                     tracing::warn!(host, attempt = attempt + 1, "HTTP probe error: {err}");
                     continue;
                 }
                 Err(_) => {
+                    if !use_retry && is_https {
+                        self.transport.record_h2_failure(host);
+                    }
                     last_err = "request timed out".into();
                     use_retry = true;
                     tracing::warn!(host, attempt = attempt + 1, "HTTP probe timed out");
@@ -867,6 +1008,8 @@ impl SegmentedDownloader {
         }
 
         let mut join_set: JoinSet<WorkerOutcome> = JoinSet::new();
+        let use_h2_shards = total_bytes <= H2_SMALL_FILE_THRESHOLD && url.starts_with("https://");
+        let mut next_shard: usize = 1;
 
         // Worker 0 streams the already-open probe response (0 wasted RTTs!).
         {
@@ -894,6 +1037,8 @@ impl SegmentedDownloader {
                         max_retries,
                         epoch,
                         use_retry_client: false,
+                        use_h2_shards,
+                        shard_hint: 0,
                         _permit: None,
                     },
                     Some((slot, slot0_cancel_token, Some(probe.resp))),
@@ -916,15 +1061,17 @@ impl SegmentedDownloader {
 
         // Pre-spawn initial workers up to init_conns.
         let mut spawn_needed = init_conns.saturating_sub(active_workers);
-        for _ in 0..spawn_needed {
+        for i in 0..spawn_needed {
             let permit = match self.acquire_extra_permit(active_workers) {
                 Some(p) => p,
                 None => break,
             };
+            let remaining_slots = spawn_needed - i;
             let Some(slot_spec) = claim_next_task(
                 &scheduler,
                 speed_est.speed_bps(),
                 active_workers,
+                remaining_slots,
                 min_seg,
                 self.config.max_block_size,
                 min_split,
@@ -934,6 +1081,8 @@ impl SegmentedDownloader {
             };
             active_workers += 1;
             update_peak(&peak_conns, active_workers);
+            let shard_hint = next_shard;
+            next_shard = next_shard.wrapping_add(1);
             spawn_claimed_worker(
                 &mut join_set,
                 &self.transport,
@@ -946,6 +1095,8 @@ impl SegmentedDownloader {
                 self.config.read_timeout,
                 self.config.max_retries,
                 epoch,
+                use_h2_shards,
+                shard_hint,
                 slot_spec,
                 permit,
             );
@@ -1049,15 +1200,17 @@ impl SegmentedDownloader {
             if !paused {
                 let desired = aimd.target();
                 spawn_needed = desired.saturating_sub(active_workers);
-                for _ in 0..spawn_needed {
+                for i in 0..spawn_needed {
                     let permit = match self.acquire_extra_permit(active_workers) {
                         Some(p) => p,
                         None => break,
                     };
+                    let remaining_slots = spawn_needed - i;
                     let Some(slot_spec) = claim_next_task(
                         &scheduler,
                         speed_est.speed_bps(),
                         active_workers,
+                        remaining_slots,
                         min_seg,
                         self.config.max_block_size,
                         min_split,
@@ -1067,6 +1220,8 @@ impl SegmentedDownloader {
                     };
                     active_workers += 1;
                     update_peak(&peak_conns, active_workers);
+                    let shard_hint = next_shard;
+                    next_shard = next_shard.wrapping_add(1);
                     spawn_claimed_worker(
                         &mut join_set,
                         &self.transport,
@@ -1079,6 +1234,8 @@ impl SegmentedDownloader {
                         self.config.read_timeout,
                         self.config.max_retries,
                         epoch,
+                        use_h2_shards,
+                        shard_hint,
                         slot_spec,
                         permit,
                     );
@@ -1198,6 +1355,8 @@ struct WorkerCtx {
     max_retries: usize,
     epoch: Instant,
     use_retry_client: bool,
+    use_h2_shards: bool,
+    shard_hint: usize,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -1290,6 +1449,7 @@ impl AimdController {
 fn adaptive_block_size(
     total_bps: u64,
     active_workers: usize,
+    remaining_slots: usize,
     min_seg: u64,
     max_block: u64,
     remaining_bytes: u64,
@@ -1297,7 +1457,7 @@ fn adaptive_block_size(
     let max_b = max_block.max(min_seg);
     let raw = if total_bps == 0 {
         let cold_cap = max_b.min(COLD_START_MAX_BLOCK);
-        let divisor = (active_workers.max(4) as u64).saturating_mul(4);
+        let divisor = remaining_slots.max(1) as u64;
         (remaining_bytes / divisor).clamp(min_seg, cold_cap.max(min_seg))
     } else {
         let per_worker = total_bps / (active_workers.max(1) as u64);
@@ -1311,10 +1471,12 @@ fn adaptive_block_size(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn claim_next_task(
     scheduler: &Arc<Mutex<SchedulerState>>,
     total_bps: u64,
     active_workers: usize,
+    remaining_slots: usize,
     min_seg: u64,
     max_block: u64,
     min_split: u64,
@@ -1326,7 +1488,14 @@ fn claim_next_task(
     // 1. Prefer pulling an adaptive-sized block from the pending queue (100% Keep-Alive reuse).
     if let Some((p_start, p_end)) = st.pending.pop_front() {
         let p_len = p_end.saturating_sub(p_start).saturating_add(1);
-        let block_size = adaptive_block_size(total_bps, active_workers, min_seg, max_block, p_len);
+        let block_size = adaptive_block_size(
+            total_bps,
+            active_workers,
+            remaining_slots,
+            min_seg,
+            max_block,
+            p_len,
+        );
         let assign_end = if p_len > block_size.saturating_add(min_seg / 2) {
             let e = p_start + block_size - 1;
             st.pending.push_front((e + 1, p_end));
@@ -1516,6 +1685,8 @@ fn spawn_claimed_worker(
     read_timeout: Duration,
     max_retries: usize,
     epoch: Instant,
+    use_h2_shards: bool,
+    shard_hint: usize,
     claimed: ClaimedSlot,
     permit: Option<OwnedSemaphorePermit>,
 ) {
@@ -1531,6 +1702,8 @@ fn spawn_claimed_worker(
         max_retries,
         epoch,
         use_retry_client: claimed.use_retry_client,
+        use_h2_shards,
+        shard_hint,
         _permit: permit,
     };
     join_set.spawn(async move {
@@ -1688,6 +1861,8 @@ async fn fetch_slot_with_retry(
 
                 let client = if use_retry_client {
                     ctx.transport.retry_client()
+                } else if ctx.use_h2_shards {
+                    ctx.transport.manifest_client_for(host, ctx.shard_hint)
                 } else {
                     ctx.transport.bulk_client()
                 };
@@ -1698,14 +1873,25 @@ async fn fetch_slot_with_retry(
                     _ = slot_cancel.cancelled() => return Err(SlotError::Preempted),
                     res = tokio::time::timeout(ctx.read_timeout, send_fut) => res,
                 } {
-                    Ok(Ok(r)) => r,
+                    Ok(Ok(r)) => {
+                        if !use_retry_client && ctx.use_h2_shards {
+                            ctx.transport.record_h2_success(host);
+                        }
+                        r
+                    }
                     Ok(Err(err)) => {
+                        if !use_retry_client && ctx.use_h2_shards {
+                            ctx.transport.record_h2_failure(host);
+                        }
                         last_err = format!("segment request error: {err}");
                         use_retry_client = true;
                         tracing::warn!(host, attempt = attempt + 1, range = %rv, "{last_err}");
                         continue;
                     }
                     Err(_) => {
+                        if !use_retry_client && ctx.use_h2_shards {
+                            ctx.transport.record_h2_failure(host);
+                        }
                         last_err = "segment request timed out".into();
                         use_retry_client = true;
                         tracing::warn!(host, attempt = attempt + 1, range = %rv, "{last_err}");
@@ -2030,21 +2216,34 @@ mod tests {
         let min_seg = 256 * 1024;
         let max_block = 8 * 1024 * 1024;
 
-        // Cold start on 200 MiB file jumps straight to 2 MiB blocks
+        // Cold start on 4.84 MiB TikTok video with 5 remaining slots dispatches 1 balanced wave
+        let tiktok_rem = 5_076_682u64 - 262_144;
         assert_eq!(
-            adaptive_block_size(0, 1, min_seg, max_block, 200 * 1024 * 1024),
+            adaptive_block_size(0, 1, 5, min_seg, max_block, tiktok_rem),
+            917_504
+        );
+        // Cold start on 200 MiB YouTube file caps cleanly at 2 MiB
+        assert_eq!(
+            adaptive_block_size(0, 1, 5, min_seg, max_block, 200 * 1024 * 1024),
             2 * 1024 * 1024
         );
-        // Cold start on small 16 KiB unit-test file preserves min_seg (1024)
-        assert_eq!(adaptive_block_size(0, 1, 1024, 4096, 16 * 1024), 1024);
+        // Cold start on small 16 KiB unit-test file honors remaining slots and bounds
+        assert_eq!(
+            adaptive_block_size(0, 1, 16, 1024, 4096, 16 * 1024),
+            1024
+        );
+        assert_eq!(
+            adaptive_block_size(0, 1, 4, 1024, 4096, 16 * 1024),
+            4096
+        );
 
         // Warm scaling targets ~2s per request and caps at 8 MiB (below YouTube's 10 MiB cliff)
         assert_eq!(
-            adaptive_block_size(12 * 1024 * 1024, 6, min_seg, max_block, 200 * 1024 * 1024),
+            adaptive_block_size(12 * 1024 * 1024, 6, 1, min_seg, max_block, 200 * 1024 * 1024),
             4 * 1024 * 1024
         );
         assert_eq!(
-            adaptive_block_size(60 * 1024 * 1024, 6, min_seg, max_block, 200 * 1024 * 1024),
+            adaptive_block_size(60 * 1024 * 1024, 6, 1, min_seg, max_block, 200 * 1024 * 1024),
             8 * 1024 * 1024
         );
     }

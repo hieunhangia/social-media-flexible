@@ -334,4 +334,13 @@ test("web/format.js detects YouTube and distinguishes bot-check errors from priv
 
   const privMsg = friendlyErrorMessage("ERROR: Private video. Sign in if you've been granted access");
   assert.ok(privMsg.includes("riêng tư"));
+
+  assert.equal(detectPlatform("https://www.tiktokv.com/share/video/123"), "tiktok");
+  assert.equal(detectPlatformClient("https://www.tiktokv.com/share/video/123"), "tiktok");
+
+  const ttBlocked = friendlyErrorMessage(
+    "yt-dlp exited with status 1: ERROR: [TikTok] 7206382937372134662: Your IP address is blocked from accessing this post",
+  );
+  assert.ok(ttBlocked.includes("TikTok"));
+  assert.ok(ttBlocked.includes("Proxy"));
 });

@@ -110,6 +110,10 @@ fn detect_platform_handles_valid_and_spoofed_urls() {
         Platform::Tiktok
     );
     assert_eq!(
+        detect_platform("https://www.tiktokv.com/share/video/123"),
+        Platform::Tiktok
+    );
+    assert_eq!(
         detect_platform("https://evilfacebook.com/a"),
         Platform::Unknown
     );

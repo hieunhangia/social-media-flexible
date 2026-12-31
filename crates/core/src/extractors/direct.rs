@@ -80,6 +80,7 @@ pub fn extract_direct(
                 ext: a_ext,
                 headers: item.headers.clone(),
                 delivery: TrackDelivery::DirectHttp,
+                mirrors: Vec::new(),
             };
             (
                 v_ext,
@@ -121,6 +122,7 @@ pub fn extract_direct(
             ext: primary_ext,
             headers: item.headers,
             delivery,
+            mirrors: Vec::new(),
         };
 
         extracted.push(ExtractedMedia {

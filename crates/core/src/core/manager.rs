@@ -32,6 +32,7 @@ use crate::core::models::detect_platform;
 use crate::core::models::now_epoch_ms;
 use crate::core::zip_store::compute_file_size_and_crc32;
 use crate::downloaders::DownloadConfig;
+use crate::downloaders::DownloadMirror;
 use crate::downloaders::DownloadRequest;
 use crate::downloaders::ManifestDownloadRequest;
 use crate::downloaders::ManifestRunnerConfig;
@@ -43,6 +44,7 @@ use crate::downloaders::download_manifest;
 use crate::downloaders::download_split_manifests;
 use crate::downloaders::is_http_proxy_url;
 use crate::downloaders::remux_lossless;
+use crate::downloaders::safe_url_host;
 use crate::extractors::CookieItem;
 use crate::extractors::ExtractedMedia;
 use crate::extractors::ExtractedTrack;
@@ -63,7 +65,7 @@ const PERSIST_INTERVAL: Duration = Duration::from_secs(1);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const GLOBAL_CONNECTION_BUDGET: usize = 32;
-const ALBUM_ITEM_CONCURRENCY: usize = 4;
+const ALBUM_ITEM_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -675,16 +677,16 @@ async fn run_job(
         return;
     }
 
-    let is_youtube_server = job.platform == Platform::Youtube && job.lane == JobLane::Server;
-    let (extracted_res, fallback_cookies) = match pre_extracted {
+    let (extracted_res, fallback_cookies, extracted_by_ytdlp) = match pre_extracted {
         Some(mut res) => {
             if let Some(cookie_list) = cookies.as_deref() {
                 attach_cookies_to_extraction(&mut res, cookie_list);
             }
             drop(cookies);
-            (Ok(res), None)
+            (Ok(res), None, false)
         }
         None => {
+            let mut used_ytdlp = false;
             let res = match extract_with_ytdlp(
                 &inner.config.ytdlp_path,
                 &inner.config.deno_path,
@@ -696,7 +698,38 @@ async fn run_job(
             )
             .await
             {
-                Ok(res) => Ok(res),
+                Ok(res) => {
+                    // TikTok photo slideshows shared via /video/ return audio-only from yt-dlp;
+                    // try gallery-dl opportunistically to recover the full image album.
+                    if job.platform == Platform::Tiktok
+                        && res.media_kind == MediaKind::Audio
+                        && !cancel.is_canceled()
+                    {
+                        match extract_with_gallery_dl(
+                            &inner.config.gallery_dl_path,
+                            &job.source_url,
+                            cookies.as_deref(),
+                            &inner.config.ytdlp,
+                            cancel.clone(),
+                        )
+                        .await
+                        {
+                            Ok(gdl_res)
+                                if gdl_res.items.len() > 1
+                                    || gdl_res.items.iter().any(|i| i.kind == MediaKind::Image) =>
+                            {
+                                Ok(gdl_res)
+                            }
+                            _ => {
+                                used_ytdlp = true;
+                                Ok(res)
+                            }
+                        }
+                    } else {
+                        used_ytdlp = true;
+                        Ok(res)
+                    }
+                }
                 Err(err)
                     if !cancel.is_canceled()
                         && job.platform != Platform::Youtube
@@ -706,6 +739,7 @@ async fn run_job(
                         &inner.config.gallery_dl_path,
                         &job.source_url,
                         cookies.as_deref(),
+                        &inner.config.ytdlp,
                         cancel.clone(),
                     )
                     .await
@@ -724,13 +758,16 @@ async fn run_job(
                 }
                 Err(err) => Err(err),
             };
-            let kept = if is_youtube_server {
+            let kept = if job.lane == JobLane::Server
+                && used_ytdlp
+                && matches!(job.platform, Platform::Youtube | Platform::Tiktok)
+            {
                 cookies
             } else {
                 drop(cookies);
                 None
             };
-            (res, kept)
+            (res, kept, used_ytdlp)
         }
     };
 
@@ -843,6 +880,7 @@ async fn run_job(
                 total_items,
                 item,
                 fallback_cookies,
+                extracted_by_ytdlp,
                 want_inline_crc,
                 resumable,
                 Arc::clone(&progress_slots[idx]),
@@ -893,6 +931,7 @@ async fn run_job(
                         total_items,
                         item,
                         None,
+                        extracted_by_ytdlp,
                         want_inline_crc,
                         resumable,
                         slot_c,
@@ -1013,6 +1052,7 @@ async fn process_and_commit_item(
     total_items: usize,
     item: ExtractedMedia,
     fallback_cookies: Option<Vec<CookieItem>>,
+    extracted_by_ytdlp: bool,
     want_inline_crc: bool,
     resumable: bool,
     atomics: Arc<TrackProgressAtomics>,
@@ -1027,10 +1067,12 @@ async fn process_and_commit_item(
     let filename_stem = item.filename_stem.clone();
     let mut display_filename = build_display_filename(&filename_stem, &item.output_ext);
     let mut local_path = work_dir.join(format!("item_{idx:03}_{display_filename}"));
+    let supports_ytdlp_native = matches!(platform, Platform::Youtube | Platform::Tiktok);
     let can_use_ytdlp_native =
-        platform == Platform::Youtube && lane == JobLane::Server && total_items == 1;
-    let proxy_missing_for_http = platform == Platform::Youtube
+        supports_ytdlp_native && lane == JobLane::Server && extracted_by_ytdlp && total_items == 1;
+    let proxy_missing_for_http = supports_ytdlp_native
         && lane == JobLane::Server
+        && extracted_by_ytdlp
         && inner
             .config
             .ytdlp
@@ -1104,8 +1146,9 @@ async fn process_and_commit_item(
             {
                 tracing::warn!(
                     job_id = %job_id,
+                    platform = platform.as_str(),
                     %err,
-                    "Tier-1 YouTube download returned HTTP 403; falling back to native yt-dlp"
+                    "Tier-1 download returned HTTP 403; falling back to native yt-dlp"
                 );
                 cleanup_item_partials(&work_dir, &short_id, idx, &local_path, &item).await;
                 atomics.downloaded.store(0, Ordering::Relaxed);
@@ -1129,6 +1172,148 @@ async fn process_and_commit_item(
                 display_filename = new_name;
                 local_path = new_path;
                 None
+            }
+            Err(err)
+                if lane == JobLane::Direct
+                    && platform == Platform::Tiktok
+                    && total_items == 1
+                    && !cancel.is_canceled()
+                    && is_http_403_error(&err)
+                    && !is_tiktok_media_cdn_url(&source_url) =>
+            {
+                tracing::warn!(
+                    job_id = %job_id,
+                    %err,
+                    "Direct-lane TikTok URL returned HTTP 403 (missing session cookie); re-extracting via yt-dlp"
+                );
+                cleanup_item_partials(&work_dir, &short_id, idx, &local_path, &item).await;
+                atomics.downloaded.store(0, Ordering::Relaxed);
+                atomics.total.store(0, Ordering::Relaxed);
+                atomics.speed.store(0, Ordering::Relaxed);
+
+                let re_extracted = extract_with_ytdlp(
+                    &inner.config.ytdlp_path,
+                    &inner.config.deno_path,
+                    &source_url,
+                    None,
+                    &inner.config.ytdlp,
+                    Some(inner.downloader_for_lane(JobLane::Server).transport()),
+                    cancel.clone(),
+                )
+                .await;
+
+                let mut fresh = match re_extracted {
+                    Ok(res) => res,
+                    Err(re_err) => {
+                        if matches!(re_err, AppError::Canceled(_)) {
+                            return Err((re_err, false));
+                        }
+                        if re_err.to_string().contains("failed to spawn") {
+                            return Err((err, false));
+                        }
+                        return Err((re_err, false));
+                    }
+                };
+
+                let Some(fresh_item) = fresh.items.drain(..).next() else {
+                    return Err((err, false));
+                };
+
+                display_filename = build_display_filename(&filename_stem, &fresh_item.output_ext);
+                local_path = work_dir.join(format!("item_{idx:03}_{display_filename}"));
+
+                let http_proxy_missing = inner
+                    .config
+                    .ytdlp
+                    .proxy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .is_some_and(is_http_proxy_url)
+                    && inner.proxied_downloader.is_none();
+
+                if fresh_item.requires_ytdlp_downloader || http_proxy_missing {
+                    let (new_name, new_path) = run_ytdlp_native_for_item(
+                        &inner,
+                        &source_url,
+                        &work_dir,
+                        idx,
+                        &filename_stem,
+                        &fresh_item.output_ext,
+                        None,
+                        Arc::clone(&atomics),
+                        Arc::clone(&remux_notify),
+                        &cancel,
+                    )
+                    .await
+                    .map_err(|e| (e, false))?;
+                    display_filename = new_name;
+                    local_path = new_path;
+                    None
+                } else {
+                    let retry_res = if fresh_item.audio.is_some() {
+                        download_and_remux_item(
+                            &inner,
+                            JobLane::Server,
+                            &work_dir,
+                            &short_id,
+                            idx,
+                            fresh_item.clone(),
+                            &local_path,
+                            resumable,
+                            Arc::clone(&atomics),
+                            Arc::clone(&remux_notify),
+                            &cancel,
+                        )
+                        .await
+                        .map(|()| None)
+                    } else {
+                        download_single_item(
+                            &inner,
+                            JobLane::Server,
+                            fresh_item.clone(),
+                            &local_path,
+                            want_inline_crc,
+                            resumable,
+                            Arc::clone(&atomics),
+                            Arc::clone(&remux_notify),
+                            &cancel,
+                        )
+                        .await
+                    };
+
+                    match retry_res {
+                        Ok(crc) => crc,
+                        Err(retry_err)
+                            if !cancel.is_canceled() && is_http_403_error(&retry_err) =>
+                        {
+                            cleanup_item_partials(&work_dir, &short_id, idx, &local_path, &fresh_item)
+                                .await;
+                            atomics.downloaded.store(0, Ordering::Relaxed);
+                            atomics.total.store(0, Ordering::Relaxed);
+                            atomics.speed.store(0, Ordering::Relaxed);
+
+                            let (new_name, new_path) = run_ytdlp_native_for_item(
+                                &inner,
+                                &source_url,
+                                &work_dir,
+                                idx,
+                                &filename_stem,
+                                &fresh_item.output_ext,
+                                None,
+                                Arc::clone(&atomics),
+                                Arc::clone(&remux_notify),
+                                &cancel,
+                            )
+                            .await
+                            .map_err(|e| (e, false))?;
+                            display_filename = new_name;
+                            local_path = new_path;
+                            None
+                        }
+                        Err(retry_err) => return Err((retry_err, false)),
+                    }
+                }
             }
             Err(err) => return Err((err, false)),
         }
@@ -1400,6 +1585,14 @@ async fn download_track_to_path(
         .await
         .map(|_| ())
     } else {
+        let mirrors = track
+            .mirrors
+            .into_iter()
+            .map(|m| DownloadMirror {
+                url: m.url,
+                headers: m.headers,
+            })
+            .collect();
         let req = DownloadRequest {
             url: track.url,
             dest_path: dest_path.to_path_buf(),
@@ -1407,7 +1600,7 @@ async fn download_track_to_path(
             compute_crc32: false,
             resume: resumable,
         };
-        dl.download(req, cancel.clone(), Some(on_progress))
+        dl.download_with_mirrors(req, mirrors, cancel.clone(), Some(on_progress))
             .await
             .map(|_| ())
     }
@@ -1506,6 +1699,14 @@ fn is_http_403_error(err: &AppError) -> bool {
     lower.contains("403") || lower.contains("forbidden")
 }
 
+fn is_tiktok_media_cdn_url(url: &str) -> bool {
+    let host = safe_url_host(url).to_ascii_lowercase();
+    host.contains("webapp-prime")
+        || host.contains("tiktokcdn")
+        || host.contains("muscdn")
+        || host.contains("byteoversea")
+}
+
 async fn cleanup_item_partials(
     work_dir: &Path,
     short_id: &str,
@@ -1559,6 +1760,15 @@ async fn download_single_item(
         .await
         .map(|_| None)
     } else {
+        let mirrors = item
+            .primary
+            .mirrors
+            .into_iter()
+            .map(|m| DownloadMirror {
+                url: m.url,
+                headers: m.headers,
+            })
+            .collect();
         let req = DownloadRequest {
             url: item.primary.url,
             dest_path: final_path.to_path_buf(),
@@ -1567,7 +1777,7 @@ async fn download_single_item(
             resume: resumable,
         };
 
-        dl.download(req, cancel.clone(), Some(atomics.callback()))
+        dl.download_with_mirrors(req, mirrors, cancel.clone(), Some(atomics.callback()))
             .await
             .map(|res| res.crc32)
     }
@@ -1590,11 +1800,21 @@ fn attach_cookie_header_to_track(track: &mut ExtractedTrack, cookies: &[CookieIt
         .headers
         .keys()
         .any(|k| k.eq_ignore_ascii_case("cookie"));
-    if has_cookie {
-        return;
-    }
-    if let Some(cookie_header) = build_cookie_header_for_url(cookies, &track.url) {
+    if !has_cookie
+        && let Some(cookie_header) = build_cookie_header_for_url(cookies, &track.url)
+    {
         track.headers.insert("Cookie".to_owned(), cookie_header);
+    }
+    for mirror in &mut track.mirrors {
+        let mirror_has_cookie = mirror
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("cookie"));
+        if !mirror_has_cookie
+            && let Some(cookie_header) = build_cookie_header_for_url(cookies, &mirror.url)
+        {
+            mirror.headers.insert("Cookie".to_owned(), cookie_header);
+        }
     }
 }
 

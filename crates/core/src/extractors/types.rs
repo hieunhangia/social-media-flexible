@@ -32,12 +32,20 @@ pub struct CookieItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackMirror {
+    pub url: String,
+    pub headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedTrack {
     pub url: String,
     pub ext: String,
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub delivery: TrackDelivery,
+    #[serde(default)]
+    pub mirrors: Vec<TrackMirror>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

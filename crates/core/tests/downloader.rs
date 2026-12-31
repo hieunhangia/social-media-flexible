@@ -2773,3 +2773,148 @@ async fn transport_pool_with_http_proxy_routes_requests_and_disables_http3() {
     .expect("socks proxy must be rejected by TransportPool");
     assert!(matches!(err, AppError::BadRequest(_)));
 }
+
+#[tokio::test]
+async fn download_with_mirrors_races_faster_mirror_and_fails_over_on_403() {
+    use smf_core::downloaders::DownloadMirror;
+
+    let total = 32 * 1024usize;
+    let payload = Arc::new(deterministic_payload(total));
+    let mirror_hits = Arc::new(AtomicUsize::new(0));
+
+    let p_slow = Arc::clone(&payload);
+    let slow_router = Router::new()
+        .route(
+            "/slow.mp4",
+            axum::routing::get(move |headers: HeaderMap| {
+                let data = Arc::clone(&p_slow);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    if let Some((start, end)) = parse_range_header(&headers, data.len()) {
+                        let slice = data[start..=end].to_vec();
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{}", data.len()),
+                            )
+                            .header(header::CONTENT_LENGTH, slice.len().to_string())
+                            .body(Body::from(slice))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from((*data).clone()))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/forbid.mp4",
+            axum::routing::get(|| async { StatusCode::FORBIDDEN }),
+        );
+
+    let p_fast = Arc::clone(&payload);
+    let hits_c = Arc::clone(&mirror_hits);
+    let fast_router = Router::new().route(
+        "/fast.mp4",
+        axum::routing::get(move |headers: HeaderMap| {
+            let data = Arc::clone(&p_fast);
+            let hits = Arc::clone(&hits_c);
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                if let Some((start, end)) = parse_range_header(&headers, data.len()) {
+                    let slice = data[start..=end].to_vec();
+                    return Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{}", data.len()),
+                        )
+                        .header(header::CONTENT_LENGTH, slice.len().to_string())
+                        .body(Body::from(slice))
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::from((*data).clone()))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let slow_base = spawn_server(slow_router).await;
+    let fast_base = spawn_server(fast_router).await;
+
+    let downloader = SegmentedDownloader::new(DownloadConfig {
+        initial_connections: 4,
+        max_connections: 4,
+        min_segment_size: 4 * 1024,
+        max_block_size: 16 * 1024,
+        max_retries: 1,
+        connect_timeout: Duration::from_secs(5),
+        read_timeout: Duration::from_secs(5),
+        stall_timeout: Duration::from_secs(5),
+        progress_interval: Duration::from_millis(20),
+    })
+    .expect("downloader");
+    let dir = TempDirGuard::new("dl-mirrors");
+
+    // 1. Speed race: fast mirror beats 450ms slow primary
+    let dest1 = dir.path().join("raced.mp4");
+    let (_h1, tok1) = cancel_pair();
+    let started = std::time::Instant::now();
+    let res1 = downloader
+        .download_with_mirrors(
+            DownloadRequest {
+                url: format!("{slow_base}/slow.mp4"),
+                dest_path: dest1.clone(),
+                headers: HashMap::new(),
+                compute_crc32: false,
+                resume: false,
+            },
+            vec![DownloadMirror {
+                url: format!("{fast_base}/fast.mp4"),
+                headers: HashMap::new(),
+            }],
+            tok1,
+            None,
+        )
+        .await
+        .expect("mirror race succeeds");
+    let elapsed = started.elapsed();
+    assert_eq!(res1.bytes_written, total as u64);
+    assert_eq!(std::fs::read(&dest1).expect("read raced"), *payload);
+    assert!(
+        elapsed < Duration::from_millis(350),
+        "expected fast mirror to win before 450ms primary, took {elapsed:?}"
+    );
+    assert!(
+        mirror_hits.load(Ordering::Relaxed) >= 2,
+        "expected winning mirror to serve subsequent Range requests"
+    );
+
+    // 2. 403 failover: primary returns 403, mirror succeeds seamlessly
+    let dest2 = dir.path().join("failover.mp4");
+    let (_h2, tok2) = cancel_pair();
+    let res2 = downloader
+        .download_with_mirrors(
+            DownloadRequest {
+                url: format!("{slow_base}/forbid.mp4"),
+                dest_path: dest2.clone(),
+                headers: HashMap::new(),
+                compute_crc32: false,
+                resume: false,
+            },
+            vec![DownloadMirror {
+                url: format!("{fast_base}/fast.mp4"),
+                headers: HashMap::new(),
+            }],
+            tok2,
+            None,
+        )
+        .await
+        .expect("403 failover succeeds");
+    assert_eq!(res2.bytes_written, total as u64);
+    assert_eq!(std::fs::read(&dest2).expect("read failover"), *payload);
+}

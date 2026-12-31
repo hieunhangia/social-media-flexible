@@ -29,11 +29,15 @@ use crate::downloaders::safe_url_host;
 use crate::downloaders::transport::TransportPool;
 use crate::downloaders::transport::is_http_proxy_url;
 use crate::extractors::cookies::EphemeralCookieFile;
+use crate::extractors::cookies::build_cookie_header_for_url;
+use crate::extractors::cookies::extract_url_host;
+use crate::extractors::cookies::parse_ytdlp_cookies;
 use crate::extractors::types::CookieItem;
 use crate::extractors::types::ExtractedMedia;
 use crate::extractors::types::ExtractedTrack;
 use crate::extractors::types::ExtractionResult;
 use crate::extractors::types::TrackDelivery;
+use crate::extractors::types::TrackMirror;
 use crate::extractors::types::choose_remux_container;
 use crate::extractors::types::infer_extension_from_url;
 use crate::extractors::types::is_http_url;
@@ -47,7 +51,10 @@ const YTDLP_TIMEOUT: Duration = Duration::from_secs(90);
 const YTDLP_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 const STDERR_EXCERPT_CHARS: usize = 500;
 const FORMAT_SELECTOR: &str = "bv*[protocol=https]+ba[protocol=https]/b[protocol=https]/bv*+ba/b";
+const TIKTOK_FORMAT_SELECTOR: &str = "b[protocol=https]/bv*[protocol=https]+ba[protocol=https]/b";
 const NATIVE_FORMAT_SELECTOR: &str = "bv*+ba/b";
+const TIKTOK_NATIVE_FORMAT_SELECTOR: &str = "b/bv*+ba";
+const MAX_TRACK_MIRRORS: usize = 2;
 
 const PROG_PREFIX: &str = "SMF_PROG|";
 const POST_PREFIX: &str = "SMF_POST|";
@@ -75,7 +82,13 @@ pub struct YtdlpArgOptions<'a> {
 }
 
 pub fn build_ytdlp_args(source_url: &str, opts: &YtdlpArgOptions<'_>) -> Vec<OsString> {
-    let is_youtube = detect_platform(source_url) == Platform::Youtube;
+    let platform = detect_platform(source_url);
+    let is_youtube = platform == Platform::Youtube;
+    let format_selector = if platform == Platform::Tiktok {
+        TIKTOK_FORMAT_SELECTOR
+    } else {
+        FORMAT_SELECTOR
+    };
     let js_runtime = format_js_runtime(opts.deno_path);
 
     let mut args = vec![
@@ -88,7 +101,7 @@ pub fn build_ytdlp_args(source_url: &str, opts: &YtdlpArgOptions<'_>) -> Vec<OsS
         OsString::from("--remote-components"),
         OsString::from("ejs:github"),
         OsString::from("-f"),
-        OsString::from(FORMAT_SELECTOR),
+        OsString::from(format_selector),
     ];
 
     if opts.force_ipv4 {
@@ -122,7 +135,13 @@ pub fn build_ytdlp_download_args(
     ffmpeg_path: &str,
     opts: &YtdlpArgOptions<'_>,
 ) -> Vec<OsString> {
-    let is_youtube = detect_platform(source_url) == Platform::Youtube;
+    let platform = detect_platform(source_url);
+    let is_youtube = platform == Platform::Youtube;
+    let native_format_selector = if platform == Platform::Tiktok {
+        TIKTOK_NATIVE_FORMAT_SELECTOR
+    } else {
+        NATIVE_FORMAT_SELECTOR
+    };
     let js_runtime = format_js_runtime(opts.deno_path);
     let output_template = output_dir.join("media.%(ext)s");
 
@@ -153,7 +172,7 @@ pub fn build_ytdlp_download_args(
         OsString::from("--buffer-size"),
         OsString::from("64K"),
         OsString::from("-f"),
-        OsString::from(NATIVE_FORMAT_SELECTOR),
+        OsString::from(native_format_selector),
         OsString::from("--progress-template"),
         OsString::from(
             "download:SMF_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
@@ -177,6 +196,11 @@ pub fn build_ytdlp_download_args(
     if let Some(proxy) = trimmed_non_empty(opts.proxy) {
         args.push(OsString::from("--proxy"));
         args.push(OsString::from(proxy));
+    }
+
+    if opts.impersonate && !is_youtube {
+        args.push(OsString::from("--impersonate"));
+        args.push(OsString::from("chrome"));
     }
 
     push_cookie_args(&mut args, opts.cookie_file, opts.cookies_from_browser);
@@ -216,6 +240,7 @@ pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionRe
 
     let root_title = non_empty_str(root_obj.get("title"));
     let root_headers = extract_headers(root_obj.get("http_headers"));
+    let root_cookies = parse_cookies_field(root_obj.get("cookies"));
     let root_available_at = extract_available_at(root_obj);
 
     let entries: Vec<&Map<String, Value>> = match root_obj.get("entries").and_then(Value::as_array)
@@ -236,7 +261,7 @@ pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionRe
             .or_else(|| root_title.clone())
             .or_else(|| non_empty_str(entry.get("id")));
         let entry_headers = merge_headers(&root_headers, entry.get("http_headers"));
-        let mut item = resolve_entry(entry, entry_title, &entry_headers)?;
+        let mut item = resolve_entry(entry, entry_title, &entry_headers, &root_cookies)?;
         if item.available_at_epoch_secs.is_none() {
             item.available_at_epoch_secs = root_available_at;
         }
@@ -325,14 +350,36 @@ pub async fn extract_with_ytdlp(
         proxy: ytdlp_cfg.proxy.as_deref(),
     };
 
+    let mut impersonate_available = true;
+
     // Attempt 1: run with configured options (force IPv4 for direct YouTube; cached impersonate for others).
     let mut last_err = match run_ytdlp_once(ytdlp_path, source_url, &base_opts, &cancel).await {
         Ok(mut res) => {
-            mark_proxied_youtube_items(&mut res, is_youtube, has_non_http_proxy);
+            mark_proxied_ip_bound_items(&mut res, platform, has_non_http_proxy);
             return Ok(res);
         }
         Err(err) => err,
     };
+
+    // If a cached impersonate hint failed because curl_cffi is unavailable, retry cleanly without it.
+    if hint_impersonate
+        && let AppError::ExternalTool(ref msg) = last_err
+        && !cancel.is_canceled()
+        && is_impersonate_unavailable_error(msg)
+    {
+        impersonate_available = false;
+        let plain_opts = YtdlpArgOptions {
+            impersonate: false,
+            ..base_opts.clone()
+        };
+        match run_ytdlp_once(ytdlp_path, source_url, &plain_opts, &cancel).await {
+            Ok(mut res) => {
+                mark_proxied_ip_bound_items(&mut res, platform, has_non_http_proxy);
+                return Ok(res);
+            }
+            Err(err) => last_err = err,
+        }
+    }
 
     // Attempt 2 (YouTube IPv6-only fallback): retry without --force-ipv4 on IPv4 network errors.
     if force_ipv4
@@ -346,7 +393,7 @@ pub async fn extract_with_ytdlp(
         };
         match run_ytdlp_once(ytdlp_path, source_url, &retry_opts, &cancel).await {
             Ok(mut res) => {
-                mark_proxied_youtube_items(&mut res, is_youtube, has_non_http_proxy);
+                mark_proxied_ip_bound_items(&mut res, platform, has_non_http_proxy);
                 return Ok(res);
             }
             Err(err) => last_err = err,
@@ -356,6 +403,7 @@ pub async fn extract_with_ytdlp(
     // Attempt 2 (non-YouTube): retry with --impersonate chrome on bot-block / 403 / 429 style errors.
     if !is_youtube
         && !hint_impersonate
+        && impersonate_available
         && let AppError::ExternalTool(ref msg) = last_err
         && !cancel.is_canceled()
         && should_retry_with_impersonate(msg)
@@ -365,17 +413,24 @@ pub async fn extract_with_ytdlp(
             ..base_opts.clone()
         };
         match run_ytdlp_once(ytdlp_path, source_url, &imp_opts, &cancel).await {
-            Ok(res) => {
+            Ok(mut res) => {
                 if let Some(t) = transport {
                     t.mark_host_needs_impersonate(host);
                 }
+                mark_proxied_ip_bound_items(&mut res, platform, has_non_http_proxy);
                 return Ok(res);
+            }
+            Err(AppError::ExternalTool(ref imp_msg))
+                if is_impersonate_unavailable_error(imp_msg) =>
+            {
+                // Preserve Attempt 1's real error instead of overwriting with curl_cffi traceback.
+                impersonate_available = false;
             }
             Err(err) => last_err = err,
         }
     }
 
-    // Attempt 3: TikTok cookie-less retry with --impersonate chrome.
+    // Attempt 3: TikTok cookie-less retry (with --impersonate chrome only if available).
     if let AppError::ExternalTool(ref msg) = last_err
         && !cancel.is_canceled()
         && platform == Platform::Tiktok
@@ -385,14 +440,38 @@ pub async fn extract_with_ytdlp(
         let cookieless_opts = YtdlpArgOptions {
             cookie_file: None,
             cookies_from_browser: None,
-            impersonate: true,
-            ..base_opts
+            impersonate: impersonate_available,
+            ..base_opts.clone()
         };
-        let res = run_ytdlp_once(ytdlp_path, source_url, &cookieless_opts, &cancel).await?;
-        if let Some(t) = transport {
-            t.mark_host_needs_impersonate(host);
+        match run_ytdlp_once(ytdlp_path, source_url, &cookieless_opts, &cancel).await {
+            Ok(mut res) => {
+                if impersonate_available
+                    && let Some(t) = transport
+                {
+                    t.mark_host_needs_impersonate(host);
+                }
+                mark_proxied_ip_bound_items(&mut res, platform, has_non_http_proxy);
+                return Ok(res);
+            }
+            Err(AppError::ExternalTool(ref imp_msg))
+                if impersonate_available
+                    && !cancel.is_canceled()
+                    && is_impersonate_unavailable_error(imp_msg) =>
+            {
+                let plain_cookieless_opts = YtdlpArgOptions {
+                    cookie_file: None,
+                    cookies_from_browser: None,
+                    impersonate: false,
+                    ..base_opts
+                };
+                let mut res =
+                    run_ytdlp_once(ytdlp_path, source_url, &plain_cookieless_opts, &cancel)
+                        .await?;
+                mark_proxied_ip_bound_items(&mut res, platform, has_non_http_proxy);
+                return Ok(res);
+            }
+            Err(err) => return Err(err),
         }
-        return Ok(res);
     }
 
     Err(last_err)
@@ -481,6 +560,35 @@ pub async fn download_with_ytdlp_native(
                 on_remux_start,
             )
             .await
+        }
+        Err(AppError::ExternalTool(ref msg))
+            if !is_youtube && !cancel.is_canceled() && should_retry_with_impersonate(msg) =>
+        {
+            clear_dir_contents(output_dir).await;
+            let imp_opts = YtdlpArgOptions {
+                impersonate: true,
+                ..base_opts
+            };
+            match run_ytdlp_download_once(
+                ytdlp_path,
+                ffmpeg_path,
+                source_url,
+                output_dir,
+                &imp_opts,
+                &cancel,
+                on_progress,
+                on_remux_start,
+            )
+            .await
+            {
+                Ok(path) => Ok(path),
+                Err(AppError::ExternalTool(ref imp_msg))
+                    if is_impersonate_unavailable_error(imp_msg) =>
+                {
+                    Err(AppError::ExternalTool(msg.clone()))
+                }
+                Err(err) => Err(err),
+            }
         }
         Err(err) => Err(err),
     }
@@ -796,14 +904,14 @@ fn resolve_cookie_source<'a>(
     Ok((None, trimmed_non_empty(ytdlp_cfg.cookies_from_browser.as_deref())))
 }
 
-fn mark_proxied_youtube_items(
+fn mark_proxied_ip_bound_items(
     res: &mut ExtractionResult,
-    is_youtube: bool,
+    platform: Platform,
     has_non_http_proxy: bool,
 ) {
     // Only force native yt-dlp when using a non-HTTP (e.g. SOCKS) proxy; HTTP/HTTPS proxies
     // are executed directly by the multi-connection Rust downloader in JobManager.
-    if is_youtube && has_non_http_proxy {
+    if matches!(platform, Platform::Youtube | Platform::Tiktok) && has_non_http_proxy {
         for item in &mut res.items {
             item.requires_ytdlp_downloader = true;
         }
@@ -884,8 +992,18 @@ fn is_ipv4_network_error(msg: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+fn is_impersonate_unavailable_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    (lower.contains("impersonate") && lower.contains("not available"))
+        || lower.contains("missing dependencies required to support this target")
+        || lower.contains("curl_cffi")
+}
+
 fn should_retry_with_impersonate(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
+    if lower.contains("your ip address is blocked") {
+        return false;
+    }
     [
         "403",
         "forbidden",
@@ -930,20 +1048,40 @@ fn resolve_entry(
     entry: &Map<String, Value>,
     title: Option<String>,
     entry_headers: &HashMap<String, String>,
+    root_cookies: &[CookieItem],
 ) -> Result<ExtractedMedia, AppError> {
-    if let Some(item) = resolve_from_requested_formats(entry, &title, entry_headers) {
+    let mut entry_inherited_cookies: Vec<CookieItem> = root_cookies
+        .iter()
+        .filter(|c| !c.domain.trim().is_empty())
+        .cloned()
+        .collect();
+    entry_inherited_cookies.extend(
+        parse_cookies_field(entry.get("cookies"))
+            .into_iter()
+            .filter(|c| !c.domain.trim().is_empty()),
+    );
+
+    if let Some(item) =
+        resolve_from_requested_formats(entry, &title, entry_headers, &entry_inherited_cookies)
+    {
         return Ok(item);
     }
 
-    if let Some(item) = resolve_from_entry_url(entry, &title, entry_headers) {
+    if let Some(item) =
+        resolve_from_entry_url(entry, &title, entry_headers, &entry_inherited_cookies)
+    {
         return Ok(item);
     }
 
-    if let Some(item) = resolve_from_formats_fallback(entry, &title, entry_headers) {
+    if let Some(item) =
+        resolve_from_formats_fallback(entry, &title, entry_headers, &entry_inherited_cookies)
+    {
         return Ok(item);
     }
 
-    if let Some(item) = resolve_manifest_fallback(entry, &title, entry_headers) {
+    if let Some(item) =
+        resolve_manifest_fallback(entry, &title, entry_headers, &entry_inherited_cookies)
+    {
         return Ok(item);
     }
 
@@ -956,6 +1094,7 @@ fn resolve_from_requested_formats(
     entry: &Map<String, Value>,
     title: &Option<String>,
     entry_headers: &HashMap<String, String>,
+    inherited_cookies: &[CookieItem],
 ) -> Option<ExtractedMedia> {
     let formats = entry.get("requested_formats").and_then(Value::as_array)?;
     let objs: Vec<&Map<String, Value>> = formats.iter().filter_map(Value::as_object).collect();
@@ -974,7 +1113,13 @@ fn resolve_from_requested_formats(
     // track without dropping audio/video), hand the job off to yt-dlp's native downloader.
     let any_json_fragments = objs.iter().any(|fmt| is_json_fragments_format(fmt));
     if any_json_fragments {
-        return Some(build_ytdlp_native_item(objs[0], title, entry_headers, max_avail));
+        return Some(build_ytdlp_native_item(
+            objs[0],
+            title,
+            entry_headers,
+            inherited_cookies,
+            max_avail,
+        ));
     }
 
     let video_fmt = objs
@@ -987,11 +1132,27 @@ fn resolve_from_requested_formats(
         .find(|fmt| is_present_codec(fmt.get("acodec")) && is_none_codec(fmt.get("vcodec")));
 
     if let (Some(v), Some(a)) = (video_fmt, audio_fmt) {
-        let Some(primary) = build_any_track(v, MediaKind::Video, entry_headers) else {
-            return Some(build_ytdlp_native_item(v, title, entry_headers, max_avail));
+        let Some(primary) =
+            build_any_track(entry, v, MediaKind::Video, entry_headers, inherited_cookies)
+        else {
+            return Some(build_ytdlp_native_item(
+                v,
+                title,
+                entry_headers,
+                inherited_cookies,
+                max_avail,
+            ));
         };
-        let Some(audio) = build_any_track(a, MediaKind::Audio, entry_headers) else {
-            return Some(build_ytdlp_native_item(v, title, entry_headers, max_avail));
+        let Some(audio) =
+            build_any_track(entry, a, MediaKind::Audio, entry_headers, inherited_cookies)
+        else {
+            return Some(build_ytdlp_native_item(
+                v,
+                title,
+                entry_headers,
+                inherited_cookies,
+                max_avail,
+            ));
         };
         let output_ext = choose_remux_container(&primary.ext, &audio.ext);
         let avail = extract_available_at(v)
@@ -1013,8 +1174,15 @@ fn resolve_from_requested_formats(
 
     let single = objs[0];
     let kind = detect_format_kind(single);
-    let Some(primary) = build_any_track(single, kind, entry_headers) else {
-        return Some(build_ytdlp_native_item(single, title, entry_headers, max_avail));
+    let Some(primary) = build_any_track(entry, single, kind, entry_headers, inherited_cookies)
+    else {
+        return Some(build_ytdlp_native_item(
+            single,
+            title,
+            entry_headers,
+            inherited_cookies,
+            max_avail,
+        ));
     };
     let output_ext = primary.ext.clone();
     Some(ExtractedMedia {
@@ -1033,6 +1201,7 @@ fn build_ytdlp_native_item(
     fmt: &Map<String, Value>,
     title: &Option<String>,
     entry_headers: &HashMap<String, String>,
+    inherited_cookies: &[CookieItem],
     available_at_epoch_secs: Option<i64>,
 ) -> ExtractedMedia {
     let url = fmt
@@ -1042,7 +1211,10 @@ fn build_ytdlp_native_item(
         .to_owned();
     let kind = detect_format_kind(fmt);
     let ext = resolve_ext(fmt, &url, kind);
-    let headers = merge_headers(entry_headers, fmt.get("http_headers"));
+    let mut headers = merge_headers(entry_headers, fmt.get("http_headers"));
+    if !url.is_empty() {
+        apply_ytdlp_cookies_to_headers(&mut headers, &url, inherited_cookies, fmt.get("cookies"));
+    }
     ExtractedMedia {
         kind,
         title: title.clone(),
@@ -1052,6 +1224,7 @@ fn build_ytdlp_native_item(
             ext: ext.clone(),
             headers,
             delivery: TrackDelivery::DirectHttp,
+            mirrors: Vec::new(),
         },
         audio: None,
         output_ext: ext,
@@ -1064,10 +1237,17 @@ fn resolve_from_entry_url(
     entry: &Map<String, Value>,
     title: &Option<String>,
     entry_headers: &HashMap<String, String>,
+    inherited_cookies: &[CookieItem],
 ) -> Option<ExtractedMedia> {
     if is_json_fragments_format(entry) {
         let avail = extract_available_at(entry);
-        return Some(build_ytdlp_native_item(entry, title, entry_headers, avail));
+        return Some(build_ytdlp_native_item(
+            entry,
+            title,
+            entry_headers,
+            inherited_cookies,
+            avail,
+        ));
     }
 
     if !is_direct_format(entry) {
@@ -1090,11 +1270,25 @@ fn resolve_from_entry_url(
         infer_extension_from_url(url, kind)
     };
 
+    let mut headers = entry_headers.clone();
+    apply_ytdlp_cookies_to_headers(&mut headers, url, inherited_cookies, entry.get("cookies"));
+
+    let mirrors = collect_identical_mirrors(
+        entry,
+        entry,
+        url,
+        &final_ext,
+        kind,
+        entry_headers,
+        inherited_cookies,
+    );
+
     let primary = ExtractedTrack {
         url: url.to_owned(),
         ext: final_ext.clone(),
-        headers: entry_headers.clone(),
+        headers,
         delivery: TrackDelivery::DirectHttp,
+        mirrors,
     };
 
     Some(ExtractedMedia {
@@ -1113,6 +1307,7 @@ fn resolve_from_formats_fallback(
     entry: &Map<String, Value>,
     title: &Option<String>,
     entry_headers: &HashMap<String, String>,
+    inherited_cookies: &[CookieItem],
 ) -> Option<ExtractedMedia> {
     let formats = entry.get("formats").and_then(Value::as_array)?;
     let candidates: Vec<&Map<String, Value>> = formats
@@ -1151,8 +1346,10 @@ fn resolve_from_formats_fallback(
             None => true,
         };
         if use_split {
-            let primary = build_direct_track(v, MediaKind::Video, entry_headers)?;
-            let audio = build_direct_track(a, MediaKind::Audio, entry_headers)?;
+            let primary =
+                build_direct_track(entry, v, MediaKind::Video, entry_headers, inherited_cookies)?;
+            let audio =
+                build_direct_track(entry, a, MediaKind::Audio, entry_headers, inherited_cookies)?;
             let output_ext = choose_remux_container(&primary.ext, &audio.ext);
             let avail = extract_available_at(v)
                 .into_iter()
@@ -1173,7 +1370,8 @@ fn resolve_from_formats_fallback(
     }
 
     if let Some(prog) = best_progressive {
-        let primary = build_direct_track(prog, MediaKind::Video, entry_headers)?;
+        let primary =
+            build_direct_track(entry, prog, MediaKind::Video, entry_headers, inherited_cookies)?;
         let output_ext = primary.ext.clone();
         return Some(ExtractedMedia {
             kind: MediaKind::Video,
@@ -1188,7 +1386,8 @@ fn resolve_from_formats_fallback(
     }
 
     if let Some(v) = best_video_only {
-        let primary = build_direct_track(v, MediaKind::Video, entry_headers)?;
+        let primary =
+            build_direct_track(entry, v, MediaKind::Video, entry_headers, inherited_cookies)?;
         let output_ext = primary.ext.clone();
         return Some(ExtractedMedia {
             kind: MediaKind::Video,
@@ -1203,7 +1402,8 @@ fn resolve_from_formats_fallback(
     }
 
     if let Some(a) = best_audio_only {
-        let primary = build_direct_track(a, MediaKind::Audio, entry_headers)?;
+        let primary =
+            build_direct_track(entry, a, MediaKind::Audio, entry_headers, inherited_cookies)?;
         let output_ext = primary.ext.clone();
         return Some(ExtractedMedia {
             kind: MediaKind::Audio,
@@ -1224,6 +1424,7 @@ fn resolve_manifest_fallback(
     entry: &Map<String, Value>,
     title: &Option<String>,
     entry_headers: &HashMap<String, String>,
+    inherited_cookies: &[CookieItem],
 ) -> Option<ExtractedMedia> {
     let mut candidates: Vec<&Map<String, Value>> = Vec::new();
 
@@ -1279,8 +1480,10 @@ fn resolve_manifest_fallback(
             None => true,
         };
         if use_split {
-            let primary = build_manifest_track(v, MediaKind::Video, entry_headers)?;
-            let audio = build_manifest_track(a, MediaKind::Audio, entry_headers)?;
+            let primary =
+                build_manifest_track(v, MediaKind::Video, entry_headers, inherited_cookies)?;
+            let audio =
+                build_manifest_track(a, MediaKind::Audio, entry_headers, inherited_cookies)?;
             let avail = extract_available_at(v)
                 .into_iter()
                 .chain(extract_available_at(a))
@@ -1313,7 +1516,7 @@ fn resolve_manifest_fallback(
     } else {
         MediaKind::Video
     };
-    let primary = build_manifest_track(best, kind, entry_headers)?;
+    let primary = build_manifest_track(best, kind, entry_headers, inherited_cookies)?;
     let output_ext = primary.ext.clone();
 
     Some(ExtractedMedia {
@@ -1329,35 +1532,50 @@ fn resolve_manifest_fallback(
 }
 
 fn build_any_track(
+    entry: &Map<String, Value>,
     fmt: &Map<String, Value>,
     kind: MediaKind,
     entry_headers: &HashMap<String, String>,
+    inherited_cookies: &[CookieItem],
 ) -> Option<ExtractedTrack> {
     if is_direct_format(fmt) {
-        build_direct_track(fmt, kind, entry_headers)
+        build_direct_track(entry, fmt, kind, entry_headers, inherited_cookies)
     } else if is_manifest_format(fmt) {
-        build_manifest_track(fmt, kind, entry_headers)
+        build_manifest_track(fmt, kind, entry_headers, inherited_cookies)
     } else {
         None
     }
 }
 
 fn build_direct_track(
+    entry: &Map<String, Value>,
     fmt: &Map<String, Value>,
     kind: MediaKind,
     entry_headers: &HashMap<String, String>,
+    inherited_cookies: &[CookieItem],
 ) -> Option<ExtractedTrack> {
     let url = fmt.get("url").and_then(Value::as_str)?;
     if !is_http_url(url) {
         return None;
     }
     let ext = resolve_ext(fmt, url, kind);
-    let headers = merge_headers(entry_headers, fmt.get("http_headers"));
+    let mut headers = merge_headers(entry_headers, fmt.get("http_headers"));
+    apply_ytdlp_cookies_to_headers(&mut headers, url, inherited_cookies, fmt.get("cookies"));
+    let mirrors = collect_identical_mirrors(
+        entry,
+        fmt,
+        url,
+        &ext,
+        kind,
+        entry_headers,
+        inherited_cookies,
+    );
     Some(ExtractedTrack {
         url: url.to_owned(),
         ext,
         headers,
         delivery: TrackDelivery::DirectHttp,
+        mirrors,
     })
 }
 
@@ -1365,6 +1583,7 @@ fn build_manifest_track(
     fmt: &Map<String, Value>,
     kind: MediaKind,
     entry_headers: &HashMap<String, String>,
+    inherited_cookies: &[CookieItem],
 ) -> Option<ExtractedTrack> {
     let url = fmt.get("url").and_then(Value::as_str)?;
     if !is_http_url(url) {
@@ -1375,13 +1594,195 @@ fn build_manifest_track(
     } else {
         "mp4".to_owned()
     };
-    let headers = merge_headers(entry_headers, fmt.get("http_headers"));
+    let mut headers = merge_headers(entry_headers, fmt.get("http_headers"));
+    apply_ytdlp_cookies_to_headers(&mut headers, url, inherited_cookies, fmt.get("cookies"));
     Some(ExtractedTrack {
         url: url.to_owned(),
         ext,
         headers,
         delivery: TrackDelivery::ManifestFfmpeg,
+        mirrors: Vec::new(),
     })
+}
+
+fn collect_identical_mirrors(
+    entry: &Map<String, Value>,
+    selected_fmt: &Map<String, Value>,
+    selected_url: &str,
+    primary_ext: &str,
+    kind: MediaKind,
+    entry_headers: &HashMap<String, String>,
+    inherited_cookies: &[CookieItem],
+) -> Vec<TrackMirror> {
+    let Some(formats) = entry.get("formats").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let selected_host = extract_url_host(selected_url).unwrap_or_default();
+    let selected_filesize = selected_fmt
+        .get("filesize")
+        .and_then(Value::as_u64)
+        .filter(|&sz| sz > 0);
+    let selected_stem = selected_fmt
+        .get("format_id")
+        .and_then(Value::as_str)
+        .and_then(mirror_format_stem);
+    let selected_height = format_height(selected_fmt);
+    let selected_width = selected_fmt
+        .get("width")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let selected_tbr = selected_fmt
+        .get("tbr")
+        .and_then(Value::as_f64)
+        .map(|v| v.max(0.0).round() as u64);
+
+    let mut seen_hosts = Vec::new();
+    if !selected_host.is_empty() {
+        seen_hosts.push(selected_host);
+    }
+
+    let mut mirrors = Vec::new();
+    for cand in formats.iter().filter_map(Value::as_object) {
+        if mirrors.len() >= MAX_TRACK_MIRRORS {
+            break;
+        }
+        if !is_direct_format(cand) || !format_is_healthy(cand) {
+            continue;
+        }
+        let Some(cand_url) = cand.get("url").and_then(Value::as_str) else {
+            continue;
+        };
+        if cand_url == selected_url {
+            continue;
+        }
+        let Some(cand_host) = extract_url_host(cand_url) else {
+            continue;
+        };
+        if seen_hosts.iter().any(|h| h == &cand_host) {
+            continue;
+        }
+
+        if resolve_ext(cand, cand_url, kind) != primary_ext {
+            continue;
+        }
+        if !codec_matches(selected_fmt.get("vcodec"), cand.get("vcodec"))
+            || !codec_matches(selected_fmt.get("acodec"), cand.get("acodec"))
+        {
+            continue;
+        }
+
+        let cand_height = format_height(cand);
+        if selected_height > 0 && cand_height != selected_height {
+            continue;
+        }
+        let cand_width = cand.get("width").and_then(Value::as_u64).unwrap_or(0);
+        if selected_width > 0 && cand_width > 0 && cand_width != selected_width {
+            continue;
+        }
+
+        let filesize_matches = selected_filesize.is_some()
+            && cand
+                .get("filesize")
+                .and_then(Value::as_u64)
+                .filter(|&sz| sz > 0)
+                == selected_filesize;
+        let cand_tbr = cand
+            .get("tbr")
+            .and_then(Value::as_f64)
+            .map(|v| v.max(0.0).round() as u64);
+        let tbr_close = match (selected_tbr, cand_tbr) {
+            (Some(a), Some(b)) => a.abs_diff(b) <= 1,
+            _ => true,
+        };
+        let stem_matches = selected_stem.is_some()
+            && cand
+                .get("format_id")
+                .and_then(Value::as_str)
+                .and_then(mirror_format_stem)
+                == selected_stem
+            && tbr_close;
+
+        if !filesize_matches && !stem_matches {
+            continue;
+        }
+
+        let mut headers = merge_headers(entry_headers, cand.get("http_headers"));
+        apply_ytdlp_cookies_to_headers(
+            &mut headers,
+            cand_url,
+            inherited_cookies,
+            cand.get("cookies"),
+        );
+        seen_hosts.push(cand_host);
+        mirrors.push(TrackMirror {
+            url: cand_url.to_owned(),
+            headers,
+        });
+    }
+
+    mirrors
+}
+
+fn codec_matches(a: Option<&Value>, b: Option<&Value>) -> bool {
+    let norm = |v: Option<&Value>| -> Option<String> {
+        let s = v.and_then(Value::as_str)?.trim().to_ascii_lowercase();
+        if s.is_empty() || s == "none" {
+            None
+        } else {
+            Some(s)
+        }
+    };
+    norm(a) == norm(b)
+}
+
+fn mirror_format_stem(format_id: &str) -> Option<&str> {
+    let trimmed = format_id.trim();
+    let (prefix, suffix) = trimmed.rsplit_once('-')?;
+    if !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+fn parse_cookies_field(val: Option<&Value>) -> Vec<CookieItem> {
+    val.and_then(Value::as_str)
+        .map(parse_ytdlp_cookies)
+        .unwrap_or_default()
+}
+
+fn apply_ytdlp_cookies_to_headers(
+    headers: &mut HashMap<String, String>,
+    track_url: &str,
+    inherited_cookies: &[CookieItem],
+    own_cookies_val: Option<&Value>,
+) {
+    if headers.keys().any(|k| k.eq_ignore_ascii_case("cookie")) {
+        return;
+    }
+
+    let mut candidates: Vec<CookieItem> = inherited_cookies
+        .iter()
+        .filter(|c| !c.domain.trim().is_empty())
+        .cloned()
+        .collect();
+
+    let host_fallback = extract_url_host(track_url).unwrap_or_default();
+    for mut cookie in parse_cookies_field(own_cookies_val) {
+        if cookie.domain.trim().is_empty() {
+            cookie.domain = host_fallback.clone();
+        }
+        if !cookie.domain.trim().is_empty() {
+            candidates.push(cookie);
+        }
+    }
+
+    if let Some(cookie_header) = build_cookie_header_for_url(&candidates, track_url) {
+        headers.insert("Cookie".to_owned(), cookie_header);
+    }
 }
 
 fn resolve_ext(obj: &Map<String, Value>, url: &str, kind: MediaKind) -> String {
@@ -1533,7 +1934,10 @@ fn format_is_healthy(fmt: &Map<String, Value>) -> bool {
         return true;
     };
     let upper = note.to_ascii_uppercase();
-    !upper.contains("MISSING POT") && !upper.contains("DAMAGED")
+    !upper.contains("MISSING POT")
+        && !upper.contains("DAMAGED")
+        && !upper.contains("UNPLAYABLE")
+        && !upper.contains("WATERMARK")
 }
 
 fn format_rank(fmt: &Map<String, Value>) -> (bool, u64, u64, u64) {

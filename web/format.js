@@ -118,7 +118,7 @@ export function detectPlatformClient(url) {
   if (matchesDomain(normalized, "instagram.com") || matchesDomain(normalized, "instagr.am")) {
     return "instagram";
   }
-  if (matchesDomain(normalized, "tiktok.com")) {
+  if (matchesDomain(normalized, "tiktok.com") || matchesDomain(normalized, "tiktokv.com")) {
     return "tiktok";
   }
   if (
@@ -217,6 +217,12 @@ export function friendlyErrorMessage(rawMessage) {
     lower.includes("sabr")
   ) {
     return "YouTube đang chặn IP máy chủ (yêu cầu xác minh không phải bot). Hãy cấu hình PO Token hoặc cookies YouTube trên máy chủ, hoặc tải trực tiếp bằng ứng dụng trên máy.";
+  }
+  if (
+    lower.includes("tiktok") &&
+    (lower.includes("ip address is blocked") || lower.includes("10204"))
+  ) {
+    return "TikTok đang chặn IP hoặc giới hạn vùng máy chủ với video này. Hãy cấu hình Proxy trên máy chủ hoặc tải trực tiếp bằng ứng dụng trên máy.";
   }
   if (lower.includes("private") || lower.includes("login") || lower.includes("cookie") || lower.includes("sign in") || lower.includes("authentication")) {
     return "Nội dung này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập nên chưa thể tải.";

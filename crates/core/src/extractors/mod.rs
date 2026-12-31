@@ -6,6 +6,7 @@ pub mod ytdlp;
 
 pub use cookies::EphemeralCookieFile;
 pub use cookies::build_cookie_header_for_url;
+pub use cookies::parse_ytdlp_cookies;
 pub use direct::extract_direct;
 pub use gallery_dl::extract_with_gallery_dl;
 pub use gallery_dl::parse_gallery_dl_json;
@@ -14,6 +15,7 @@ pub use types::ExtractedMedia;
 pub use types::ExtractedTrack;
 pub use types::ExtractionResult;
 pub use types::TrackDelivery;
+pub use types::TrackMirror;
 pub use types::sanitize_filename;
 pub use ytdlp::YtdlpArgOptions;
 pub use ytdlp::YtdlpConfig;

@@ -36,8 +36,8 @@ pub use hls::{
     download_split_manifests, parse_media_playlist, strip_disguised_ts_prefix,
 };
 pub use http::{
-    DownloadConfig, DownloadProgress, DownloadRequest, DownloadResult, ProgressCallback,
-    SegmentedDownloader,
+    DownloadConfig, DownloadMirror, DownloadProgress, DownloadRequest, DownloadResult,
+    ProgressCallback, SegmentedDownloader,
 };
 pub use http3::{AltSvcDirective, Http3Pool, parse_alt_svc_h3};
 pub use manifest_runner::{

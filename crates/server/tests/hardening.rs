@@ -962,3 +962,258 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
 
     server.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_upgrades_slideshow()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    async fn wait_terminal(manager: &smf_core::JobManager, id: Uuid) -> smf_core::core::models::Job {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let job = manager.get_job(id).await.expect("get job");
+            if matches!(
+                job.status,
+                JobStatus::Completed | JobStatus::Failed | JobStatus::Canceled
+            ) {
+                return job;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for job {id} (status={:?})",
+                job.status
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    let dir = TempDir::new("smf-tt-e2e");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = Router::new()
+        .route(
+            "/cookie-gated.mp4",
+            get(|headers: axum::http::HeaderMap| async move {
+                let ok = headers
+                    .get(header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|c| c.contains("tt_chain_token=abc+def=="));
+                if ok {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "video/mp4")],
+                        b"TT_COOKIE_OK_BYTES".to_vec(),
+                    )
+                        .into_response()
+                } else {
+                    StatusCode::FORBIDDEN.into_response()
+                }
+            }),
+        )
+        .route(
+            "/forbid.mp4",
+            get(|| async { StatusCode::FORBIDDEN.into_response() }),
+        )
+        .route(
+            "/slide1.jpg",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "image/jpeg")],
+                    b"SLIDE1_BYTES".to_vec(),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/slide2.jpg",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "image/jpeg")],
+                    b"SLIDE2_BYTES".to_vec(),
+                )
+                    .into_response()
+            }),
+        );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    // 1. Server-lane TikTok sends unquoted Cookie header -> Tier-1 succeeds
+    let tt_cookie_str =
+        r#"tt_chain_token=\"abc+def==\"; Domain=127.0.0.1; Path=/; Expires=4102444800"#;
+    let yt_cookie = dir.path().join("tt-cookie.sh");
+    std::fs::write(
+        &yt_cookie,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s' '{{\"title\":\"TT Cookie\",\"ext\":\"mp4\",\"url\":\"http://{addr}/cookie-gated.mp4\",\"cookies\":\"{tt_cookie_str}\"}}'\n"
+        ),
+    )
+    .expect("write tt-cookie");
+    let mut cperms = std::fs::metadata(&yt_cookie).expect("meta").permissions();
+    cperms.set_mode(0o755);
+    std::fs::set_permissions(&yt_cookie, cperms).expect("chmod");
+
+    let (state1, storage1) = make_state(
+        dir.path().join("work1"),
+        dir.path().join("files1"),
+        yt_cookie.to_string_lossy().into_owned(),
+    );
+    let job1 = state1
+        .manager
+        .submit_job(CreateJobInput {
+            source_url: "https://www.tiktok.com/@u/video/111".to_owned(),
+            title: None,
+            direct_items: None,
+            cookies: None,
+        })
+        .await
+        .expect("submit tt cookie job");
+    let done1 = wait_terminal(&state1.manager, job1.id).await;
+    assert_eq!(done1.status, JobStatus::Completed, "err={:?}", done1.error_message);
+    assert_eq!(done1.output_files.len(), 1);
+    assert!(storage1.contains_key(&done1.output_files[0].storage_key));
+
+    // 2. Server-lane TikTok Tier-1 returns 403 -> automatic Tier-2 native yt-dlp fallback succeeds
+    let yt_fb = dir.path().join("tt-fb.sh");
+    std::fs::write(
+        &yt_fb,
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -eu\n\
+             if [[ \"$*\" == *\"--dump-single-json\"* ]]; then\n\
+               printf '%s' '{{\"title\":\"TT Fallback\",\"ext\":\"mp4\",\"url\":\"http://{addr}/forbid.mp4\"}}'\n\
+               exit 0\n\
+             fi\n\
+             out_tmpl=\"\"\n\
+             prev=\"\"\n\
+             for a in \"$@\"; do\n\
+               if [ \"$prev\" = \"-o\" ]; then out_tmpl=\"$a\"; fi\n\
+               prev=\"$a\"\n\
+             done\n\
+             out_file=\"$(dirname \"$out_tmpl\")/media.mp4\"\n\
+             mkdir -p \"$(dirname \"$out_file\")\"\n\
+             printf 'TT_TIER2_BYTES' > \"$out_file\"\n\
+             echo \"SMF_FILE|$out_file\"\n"
+        ),
+    )
+    .expect("write tt-fb");
+    let mut fperms = std::fs::metadata(&yt_fb).expect("meta").permissions();
+    fperms.set_mode(0o755);
+    std::fs::set_permissions(&yt_fb, fperms).expect("chmod");
+
+    let (state2, storage2) = make_state(
+        dir.path().join("work2"),
+        dir.path().join("files2"),
+        yt_fb.to_string_lossy().into_owned(),
+    );
+    let job2 = state2
+        .manager
+        .submit_job(CreateJobInput {
+            source_url: "https://www.tiktok.com/@u/video/222".to_owned(),
+            title: None,
+            direct_items: None,
+            cookies: None,
+        })
+        .await
+        .expect("submit tt fb job");
+    let done2 = wait_terminal(&state2.manager, job2.id).await;
+    assert_eq!(done2.status, JobStatus::Completed, "err={:?}", done2.error_message);
+    assert_eq!(done2.output_files.len(), 1);
+    assert_eq!(done2.output_files[0].filename, "TT_Fallback.mp4");
+    assert!(storage2.contains_key(&done2.output_files[0].storage_key));
+
+    // 3. Direct-lane TikTok 403 -> automatic re-extract via yt-dlp + decoded Cookie succeeds
+    let job3 = state1
+        .manager
+        .submit_job(CreateJobInput {
+            source_url: "https://www.tiktok.com/@u/video/333".to_owned(),
+            title: Some("TT Direct Recovered".to_owned()),
+            direct_items: Some(vec![DirectMediaItem {
+                url: format!("http://{addr}/forbid.mp4"),
+                audio_url: None,
+                filename_hint: Some("tt_direct.mp4".to_owned()),
+                media_kind: MediaKind::Video,
+                delivery: TrackDelivery::DirectHttp,
+                headers: std::collections::HashMap::new(),
+            }]),
+            cookies: None,
+        })
+        .await
+        .expect("submit tt direct job");
+    let done3 = wait_terminal(&state1.manager, job3.id).await;
+    assert_eq!(done3.status, JobStatus::Completed, "err={:?}", done3.error_message);
+    assert_eq!(done3.output_files.len(), 1);
+    assert!(storage1.contains_key(&done3.output_files[0].storage_key));
+
+    // 4. TikTok /video/ slideshow audio-only -> opportunistic gallery-dl upgrade to image album
+    let yt_audio = dir.path().join("tt-audio.sh");
+    let gdl_slides = dir.path().join("gdl-slides.sh");
+    std::fs::write(
+        &yt_audio,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s' '{{\"title\":\"TT Audio Only\",\"ext\":\"mp3\",\"vcodec\":\"none\",\"acodec\":\"mp3\",\"url\":\"http://{addr}/forbid.mp4\"}}'\n"
+        ),
+    )
+    .expect("write tt-audio");
+    std::fs::write(
+        &gdl_slides,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s' '[[2,{{\"title\":\"TT Slideshow\"}}],[3,\"http://{addr}/slide1.jpg\",{{\"extension\":\"jpg\"}}],[3,\"http://{addr}/slide2.jpg\",{{\"extension\":\"jpg\"}}]]'\n"
+        ),
+    )
+    .expect("write gdl-slides");
+    for p in [&yt_audio, &gdl_slides] {
+        let mut mp = std::fs::metadata(p).expect("meta").permissions();
+        mp.set_mode(0o755);
+        std::fs::set_permissions(p, mp).expect("chmod");
+    }
+
+    let storage4 = Arc::new(FaultInjectStorage::new(dir.path().join("files4")));
+    std::fs::create_dir_all(dir.path().join("files4")).expect("files4");
+    let cfg4 = AppConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        api_token: "hardening-test-token".to_owned(),
+        temp_dir: dir.path().join("work4"),
+        storage_dir: dir.path().join("files4"),
+        db_path: PathBuf::from(":memory:"),
+        ytdlp_path: yt_audio.to_string_lossy().into_owned(),
+        gallery_dl_path: gdl_slides.to_string_lossy().into_owned(),
+        ffmpeg_path: "missing-ffmpeg".to_owned(),
+        deno_path: "missing-deno".to_owned(),
+        ytdlp: Default::default(),
+        allowed_origins: Vec::new(),
+        public_base_url: None,
+        file_ttl_seconds: 3600,
+        cleanup_interval_seconds: 60,
+        max_storage_mb: 20480,
+    };
+    let state4 = AppState::new(cfg4, SqliteStore::open_in_memory().expect("db"), storage4.clone())
+        .expect("state4");
+    let job4 = state4
+        .manager
+        .submit_job(CreateJobInput {
+            source_url: "https://www.tiktok.com/@u/video/444".to_owned(),
+            title: None,
+            direct_items: None,
+            cookies: None,
+        })
+        .await
+        .expect("submit slideshow job");
+    let done4 = wait_terminal(&state4.manager, job4.id).await;
+    assert_eq!(done4.status, JobStatus::Completed, "err={:?}", done4.error_message);
+    assert_eq!(done4.media_kind, MediaKind::Album);
+    assert_eq!(done4.output_files.len(), 2);
+    for f in &done4.output_files {
+        assert!(storage4.contains_key(&f.storage_key));
+    }
+
+    server.abort();
+}
