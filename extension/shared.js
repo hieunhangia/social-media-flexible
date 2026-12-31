@@ -482,38 +482,13 @@ export function buildAllVideoCookiesCode({
 
 export async function copyTextToClipboard(text) {
   const value = String(text ?? "");
-  if (!value) {
+  if (!value || !globalThis.navigator?.clipboard?.writeText) {
     return false;
   }
-  if (globalThis.navigator?.clipboard?.writeText) {
-    try {
-      await globalThis.navigator.clipboard.writeText(value);
-      return true;
-    } catch {
-      // Fallback for non-secure contexts or blocked Permissions-Policy.
-    }
-  }
-  if (typeof document === "undefined" || !document.createElement || !document.execCommand) {
-    return false;
-  }
-  const textarea = document.createElement("textarea");
-  textarea.value = value;
-  textarea.setAttribute("readonly", "");
-  textarea.style.position = "fixed";
-  textarea.style.top = "-9999px";
-  textarea.style.left = "-9999px";
-  textarea.style.opacity = "0";
-  const parent = document.body || document.documentElement;
-  parent.appendChild(textarea);
-  textarea.select();
-  textarea.setSelectionRange(0, value.length);
-  let ok = false;
   try {
-    ok = document.execCommand("copy");
+    await globalThis.navigator.clipboard.writeText(value);
+    return true;
   } catch {
-    ok = false;
-  } finally {
-    textarea.remove();
+    return false;
   }
-  return ok;
 }

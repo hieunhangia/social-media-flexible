@@ -57,7 +57,7 @@ use crate::extractors::FormatSelection;
 use crate::extractors::InspectResult;
 use crate::extractors::YtdlpConfig;
 use crate::extractors::build_cookie_header_for_url;
-use crate::extractors::download_with_ytdlp_native_with_selection;
+use crate::extractors::download_with_ytdlp_native;
 use crate::extractors::extract_direct;
 use crate::extractors::extract_with_gallery_dl;
 use crate::extractors::extract_with_ytdlp;
@@ -1929,7 +1929,7 @@ async fn run_ytdlp_native_for_item(
     let _ = tokio::fs::remove_dir_all(&sub_dir).await;
     let notify = Arc::clone(&remux_notify);
 
-    let produced = download_with_ytdlp_native_with_selection(
+    let produced = download_with_ytdlp_native(
         &inner.config.ytdlp_path,
         &inner.config.deno_path,
         &inner.config.ffmpeg_path,

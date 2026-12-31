@@ -1297,6 +1297,7 @@ async fn ytdlp_progress_parser_and_native_download_mock() {
             force_ipv4: true,
             ..Default::default()
         },
+        None,
     )
     .into_iter()
     .map(|s| s.to_string_lossy().into_owned())
@@ -1342,6 +1343,7 @@ async fn ytdlp_progress_parser_and_native_download_mock() {
         &out_dir,
         None,
         &YtdlpConfig::default(),
+        None,
         t,
         Some(Arc::new(move |prog| {
             seen_dl_c.store(prog.downloaded_bytes, Ordering::Relaxed);
@@ -1676,6 +1678,7 @@ fn build_ytdlp_download_args_impersonates_tiktok_but_not_youtube() {
             impersonate: true,
             ..Default::default()
         },
+        None,
     )
     .into_iter()
     .map(|s| s.to_string_lossy().into_owned())
@@ -1691,6 +1694,7 @@ fn build_ytdlp_download_args_impersonates_tiktok_but_not_youtube() {
             impersonate: true,
             ..Default::default()
         },
+        None,
     )
     .into_iter()
     .map(|s| s.to_string_lossy().into_owned())
@@ -1876,6 +1880,7 @@ fn build_ytdlp_args_uses_muxed_first_format_selector_for_tiktok() {
             deno_path: "deno",
             ..Default::default()
         },
+        None,
     )
     .into_iter()
     .map(|s| s.to_string_lossy().into_owned())

@@ -16,7 +16,6 @@ export interface UseSingleJobTrackerResult {
   currentJob: ApiJob | null;
   applyJobUpdate: (job: ApiJob) => void;
   trackJob: (jobId: string) => void;
-  stopTracking: () => void;
   resetJob: () => void;
 }
 
@@ -162,7 +161,6 @@ export function useSingleJobTracker({
     currentJob,
     applyJobUpdate,
     trackJob,
-    stopTracking,
     resetJob,
   };
 }

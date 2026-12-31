@@ -49,17 +49,6 @@ function normalizeOptionalString(value: unknown, maxLen = 200): string | null {
   return trimmed.slice(0, maxLen);
 }
 
-export function extractHostname(url: string): string {
-  if (!isSafeHttpUrl(url)) {
-    return "";
-  }
-  try {
-    return new URL(url).hostname.toLowerCase();
-  } catch {
-    return "";
-  }
-}
-
 function inferDelivery(url: string, rawDelivery: unknown): TrackDelivery {
   const clean = url.split(/[?#]/, 1)[0].toLowerCase();
   if (clean.endsWith(".m3u8") || clean.endsWith(".mpd")) {
@@ -247,28 +236,23 @@ export function inferMediaFormat(item: CaptureItem | null | undefined): string {
 
 export interface CaptureSummary {
   lane: JobLane;
-  laneLabel: string;
   kindLabel: string;
   itemCount: number;
   totalKnownBytes: number;
   hasManifest: boolean;
   hasDashAudio: boolean;
-  sourceHost: string;
 }
 
 export function summarizeCaptureMedia(payload: CapturePayload | null | undefined): CaptureSummary {
   const items = Array.isArray(payload?.items) ? payload.items : [];
-  const sourceHost = extractHostname(payload?.source_url || "");
   if (items.length === 0) {
     return {
       lane: "server",
-      laneLabel: "Tự động lấy từ đường dẫn",
       kindLabel: "Tự động nhận diện",
       itemCount: 0,
       totalKnownBytes: 0,
       hasManifest: false,
       hasDashAudio: false,
-      sourceHost,
     };
   }
 
@@ -301,13 +285,11 @@ export function summarizeCaptureMedia(payload: CapturePayload | null | undefined
 
   return {
     lane: "direct",
-    laneLabel: "Sẵn sàng tải về",
     kindLabel,
     itemCount: items.length,
     totalKnownBytes,
     hasManifest,
     hasDashAudio,
-    sourceHost,
   };
 }
 

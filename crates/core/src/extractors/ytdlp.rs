@@ -208,15 +208,6 @@ pub fn build_ytdlp_download_args(
     output_dir: &Path,
     ffmpeg_path: &str,
     opts: &YtdlpArgOptions<'_>,
-) -> Vec<OsString> {
-    build_ytdlp_download_args_with_selection(source_url, output_dir, ffmpeg_path, opts, None)
-}
-
-pub fn build_ytdlp_download_args_with_selection(
-    source_url: &str,
-    output_dir: &Path,
-    ffmpeg_path: &str,
-    opts: &YtdlpArgOptions<'_>,
     selection: Option<&FormatSelection>,
 ) -> Vec<OsString> {
     let platform = detect_platform(source_url);
@@ -535,35 +526,6 @@ pub async fn download_with_ytdlp_native(
     output_dir: &Path,
     cookies: Option<&[CookieItem]>,
     ytdlp_cfg: &YtdlpConfig,
-    cancel: CancelToken,
-    on_progress: Option<ProgressCallback>,
-    on_remux_start: Option<PhaseCallback>,
-) -> Result<PathBuf, AppError> {
-    download_with_ytdlp_native_with_selection(
-        ytdlp_path,
-        deno_path,
-        ffmpeg_path,
-        source_url,
-        output_dir,
-        cookies,
-        ytdlp_cfg,
-        None,
-        cancel,
-        on_progress,
-        on_remux_start,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn download_with_ytdlp_native_with_selection(
-    ytdlp_path: &str,
-    deno_path: &str,
-    ffmpeg_path: &str,
-    source_url: &str,
-    output_dir: &Path,
-    cookies: Option<&[CookieItem]>,
-    ytdlp_cfg: &YtdlpConfig,
     selection: Option<&FormatSelection>,
     cancel: CancelToken,
     on_progress: Option<ProgressCallback>,
@@ -687,13 +649,7 @@ async fn run_ytdlp_download_once(
         return Err(AppError::Canceled("yt-dlp download canceled".to_owned()));
     }
 
-    let args = build_ytdlp_download_args_with_selection(
-        source_url,
-        output_dir,
-        ffmpeg_path,
-        opts,
-        selection,
-    );
+    let args = build_ytdlp_download_args(source_url, output_dir, ffmpeg_path, opts, selection);
     let mut command = crate::tools::new_background_command(ytdlp_path);
     command
         .args(args)

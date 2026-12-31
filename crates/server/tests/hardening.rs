@@ -727,7 +727,6 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
 fn app_config_parses_and_validates_youtube_env_vars() {
     let cfg = AppConfig::from_lookup(|key| match key {
         "API_TOKEN" => Some("strong-secret".to_owned()),
-        "YTDLP_POT_PROVIDER_URL" => Some("http://bgutil-provider:4416/".to_owned()),
         "YOUTUBE_PLAYER_CLIENTS" => Some("tv_downgraded,web".to_owned()),
         _ => None,
     })
@@ -744,13 +743,17 @@ fn app_config_parses_and_validates_youtube_env_vars() {
     );
     assert_eq!(cfg.to_engine_config().ytdlp, cfg.ytdlp);
 
-    let bad_pot = AppConfig::from_lookup(|key| match key {
+    // YTDLP_POT_PROVIDER_URL is no longer configurable and is ignored if supplied.
+    let ignored_pot = AppConfig::from_lookup(|key| match key {
         "API_TOKEN" => Some("strong-secret".to_owned()),
         "YTDLP_POT_PROVIDER_URL" => Some("ftp://bad".to_owned()),
         _ => None,
     })
-    .unwrap_err();
-    assert!(matches!(bad_pot, AppError::BadRequest(_)));
+    .expect("ignored pot env var");
+    assert_eq!(
+        ignored_pot.ytdlp.pot_provider_url.as_deref(),
+        Some("http://bgutil-provider:4416")
+    );
 }
 
 #[cfg(unix)]

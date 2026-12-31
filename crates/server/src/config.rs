@@ -15,6 +15,7 @@ const DEFAULT_YTDLP_PATH: &str = "/app/bin/yt-dlp";
 const DEFAULT_GALLERY_DL_PATH: &str = "/app/bin/gallery-dl";
 const DEFAULT_FFMPEG_PATH: &str = "ffmpeg";
 const DEFAULT_DENO_PATH: &str = "deno";
+const POT_PROVIDER_URL: &str = "http://bgutil-provider:4416";
 const DEFAULT_FILE_TTL_SECONDS: u64 = 3600;
 const MIN_FILE_TTL_SECONDS: u64 = 60;
 const MAX_FILE_TTL_SECONDS: u64 = 604_800;
@@ -90,14 +91,10 @@ impl AppConfig {
             non_empty("FFMPEG_PATH").unwrap_or_else(|| DEFAULT_FFMPEG_PATH.to_owned());
         let deno_path = non_empty("DENO_PATH").unwrap_or_else(|| DEFAULT_DENO_PATH.to_owned());
 
-        let pot_provider_url = match non_empty("YTDLP_POT_PROVIDER_URL") {
-            Some(raw) => Some(validate_http_url("YTDLP_POT_PROVIDER_URL", &raw)?),
-            None => None,
-        };
         let youtube_player_clients = non_empty("YOUTUBE_PLAYER_CLIENTS");
         let ytdlp = YtdlpConfig {
             cookies: None,
-            pot_provider_url,
+            pot_provider_url: Some(POT_PROVIDER_URL.to_owned()),
             ytdlp_plugin_dirs: None,
             youtube_player_clients,
         };

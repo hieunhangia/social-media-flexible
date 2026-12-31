@@ -12,7 +12,6 @@ export interface ToastItem {
 interface ToastContextValue {
   toasts: ToastItem[];
   showToast: (message: string, variant?: ToastVariant, durationMs?: number) => void;
-  dismissToast: (id: number) => void;
 }
 
 const ToastContext = createContext<ToastContextValue | null>(null);
@@ -21,15 +20,6 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const nextIdRef = useRef(1);
   const timersRef = useRef<Map<number, number>>(new Map());
-
-  const dismissToast = useCallback((id: number) => {
-    const timer = timersRef.current.get(id);
-    if (timer !== undefined) {
-      window.clearTimeout(timer);
-      timersRef.current.delete(id);
-    }
-    setToasts((prev) => prev.filter((item) => item.id !== id));
-  }, []);
 
   const showToast = useCallback(
     (message: string, variant: ToastVariant = "info", durationMs = 4000) => {
@@ -55,11 +45,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  return (
-    <ToastContext.Provider value={{ toasts, showToast, dismissToast }}>
-      {children}
-    </ToastContext.Provider>
-  );
+  return <ToastContext.Provider value={{ toasts, showToast }}>{children}</ToastContext.Provider>;
 }
 
 export function useToast(): ToastContextValue {

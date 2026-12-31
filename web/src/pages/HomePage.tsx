@@ -82,48 +82,15 @@ export function HomePage() {
   const modalOpenRef = useRef(false);
   modalOpenRef.current = modalConfig !== null;
 
-  const openRetryJobCookieModal = useCallback(
-    (job: ApiJob) => {
-      openCookieModal({
-        message: formatJobError(job),
-        onSubmit: async (cookieCode) => {
-          const created = await createJob(token, {
-            source_url: job.source_url,
-            title: job.title || undefined,
-            cookie_code: cookieCode,
-          });
-          upsertJob(created);
-          showToast("Đã gửi tác vụ với cookie tạm cho phiên này.", "ok");
-        },
-      });
-    },
-    // upsertJob is assigned below via ref to avoid circular dependency
-    [openCookieModal, showToast, token],
-  );
+  const openRetryJobCookieModalRef = useRef<(job: ApiJob) => void>(() => {});
 
-  const upsertJobRef = useRef<(job: ApiJob) => void>(() => {});
-
-  const handleActiveJobNeedsCookie = useCallback(
-    (job: ApiJob) => {
-      if (promptedJobIdsRef.current.has(job.id) || modalOpenRef.current) {
-        return;
-      }
-      promptedJobIdsRef.current.add(job.id);
-      openCookieModal({
-        message: formatJobError(job),
-        onSubmit: async (cookieCode) => {
-          const created = await createJob(token, {
-            source_url: job.source_url,
-            title: job.title || undefined,
-            cookie_code: cookieCode,
-          });
-          upsertJobRef.current(created);
-          showToast("Đã gửi tác vụ với cookie tạm cho phiên này.", "ok");
-        },
-      });
-    },
-    [openCookieModal, showToast, token],
-  );
+  const handleActiveJobNeedsCookie = useCallback((job: ApiJob) => {
+    if (promptedJobIdsRef.current.has(job.id) || modalOpenRef.current) {
+      return;
+    }
+    promptedJobIdsRef.current.add(job.id);
+    openRetryJobCookieModalRef.current(job);
+  }, []);
 
   const handleErrorToast = useCallback(
     (message: string) => {
@@ -141,7 +108,25 @@ export function HomePage() {
       onErrorToast: handleErrorToast,
       onActiveJobNeedsCookie: handleActiveJobNeedsCookie,
     });
-  upsertJobRef.current = upsertJob;
+
+  const openRetryJobCookieModal = useCallback(
+    (job: ApiJob) => {
+      openCookieModal({
+        message: formatJobError(job),
+        onSubmit: async (cookieCode) => {
+          const created = await createJob(token, {
+            source_url: job.source_url,
+            title: job.title || undefined,
+            cookie_code: cookieCode,
+          });
+          upsertJob(created);
+          showToast("Đã gửi tác vụ với cookie tạm cho phiên này.", "ok");
+        },
+      });
+    },
+    [openCookieModal, showToast, token, upsertJob],
+  );
+  openRetryJobCookieModalRef.current = openRetryJobCookieModal;
 
   const allJobs = useMemo(
     () =>

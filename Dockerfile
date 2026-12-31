@@ -91,7 +91,6 @@ ENV HOME=/app \
     GALLERY_DL_PATH=/app/bin/gallery-dl \
     FFMPEG_PATH=ffmpeg \
     DENO_PATH=deno \
-    YTDLP_POT_PROVIDER_URL="" \
     YOUTUBE_PLAYER_CLIENTS="" \
     FILE_TTL_SECONDS=3600 \
     CLEANUP_INTERVAL_SECONDS=60 \

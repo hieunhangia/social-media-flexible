@@ -29,7 +29,6 @@ pub use ytdlp::YtdlpConfig;
 pub use ytdlp::build_ytdlp_format_selector;
 pub use ytdlp::build_ytdlp_inspect_args;
 pub use ytdlp::download_with_ytdlp_native;
-pub use ytdlp::download_with_ytdlp_native_with_selection;
 pub use ytdlp::extract_with_ytdlp;
 pub use ytdlp::inspect_with_ytdlp;
 pub use ytdlp::parse_ytdlp_inspect_json;
