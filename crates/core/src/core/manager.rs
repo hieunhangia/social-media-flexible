@@ -33,7 +33,6 @@ use crate::core::models::TrackDelivery;
 use crate::core::models::detect_platform;
 use crate::core::models::now_epoch_ms;
 use crate::core::zip_store::compute_file_size_and_crc32;
-use crate::downloaders::DownloadConfig;
 use crate::downloaders::DownloadMirror;
 use crate::downloaders::DownloadRequest;
 use crate::downloaders::ManifestDownloadRequest;
@@ -46,7 +45,6 @@ use crate::downloaders::convert_to_mp3;
 use crate::downloaders::convert_to_mp4;
 use crate::downloaders::download_manifest;
 use crate::downloaders::download_split_manifests;
-use crate::downloaders::is_http_proxy_url;
 use crate::downloaders::remux_lossless;
 use crate::downloaders::remux_to_mp4;
 use crate::downloaders::safe_url_host;
@@ -153,7 +151,6 @@ struct JobManagerInner {
     store: SqliteStore,
     file_storage: Arc<dyn FileStorage>,
     downloader: SegmentedDownloader,
-    proxied_downloader: Option<SegmentedDownloader>,
     global_permits: Arc<Semaphore>,
     semaphore: Arc<Semaphore>,
     active_runs: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
@@ -161,17 +158,6 @@ struct JobManagerInner {
     job_selections: Arc<Mutex<HashMap<Uuid, FormatSelection>>>,
     inspect_cache: Arc<Mutex<HashMap<String, CachedInspectEntry>>>,
     events_tx: broadcast::Sender<JobEvent>,
-}
-
-impl JobManagerInner {
-    fn downloader_for_lane(&self, lane: JobLane) -> &SegmentedDownloader {
-        if lane == JobLane::Server
-            && let Some(ref proxied) = self.proxied_downloader
-        {
-            return proxied;
-        }
-        &self.downloader
-    }
 }
 
 struct ScratchDirGuard {
@@ -227,34 +213,12 @@ impl JobManager {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let global_permits = Arc::new(Semaphore::new(GLOBAL_CONNECTION_BUDGET));
         let downloader = downloader.with_global_permits(Arc::clone(&global_permits));
-        let proxied_downloader = config
-            .ytdlp
-            .proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| is_http_proxy_url(p))
-            .and_then(|proxy_url| {
-                match SegmentedDownloader::new_with_proxy(
-                    DownloadConfig::default(),
-                    Some(proxy_url.to_owned()),
-                ) {
-                    Ok(dl) => Some(dl.with_global_permits(Arc::clone(&global_permits))),
-                    Err(err) => {
-                        tracing::warn!(
-                            %err,
-                            "Failed to initialize HTTP-proxied downloader; YouTube will fall back to native yt-dlp"
-                        );
-                        None
-                    }
-                }
-            });
         Self {
             inner: Arc::new(JobManagerInner {
                 config,
                 store,
                 file_storage,
                 downloader,
-                proxied_downloader,
                 global_permits,
                 semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
                 active_runs: Arc::new(Mutex::new(HashMap::new())),
@@ -340,7 +304,7 @@ impl JobManager {
             &source_url,
             input.cookies.as_deref(),
             &self.inner.config.ytdlp,
-            Some(self.inner.downloader_for_lane(JobLane::Server).transport()),
+            Some(self.inner.downloader.transport()),
             cancel.clone(),
         )
         .await
@@ -875,7 +839,7 @@ async fn run_job(
                         &job.source_url,
                         cookies.as_deref(),
                         &inner.config.ytdlp,
-                        Some(inner.downloader_for_lane(JobLane::Server).transport()),
+                        Some(inner.downloader.transport()),
                         cancel.clone(),
                     )
                     .await
@@ -902,7 +866,7 @@ async fn run_job(
                     &job.source_url,
                     cookies.as_deref(),
                     &inner.config.ytdlp,
-                    Some(inner.downloader_for_lane(JobLane::Server).transport()),
+                    Some(inner.downloader.transport()),
                     cancel.clone(),
                 )
                 .await
@@ -1316,23 +1280,9 @@ async fn process_and_commit_item(
     let supports_ytdlp_native = matches!(platform, Platform::Youtube | Platform::Tiktok);
     let can_use_ytdlp_native =
         supports_ytdlp_native && lane == JobLane::Server && extracted_by_ytdlp && total_items == 1;
-    let proxy_missing_for_http = supports_ytdlp_native
-        && lane == JobLane::Server
-        && extracted_by_ytdlp
-        && inner
-            .config
-            .ytdlp
-            .proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .is_some_and(is_http_proxy_url)
-        && inner.proxied_downloader.is_none();
 
     let mut used_native_ytdlp = false;
-    let inline_crc: Option<u32> = if (item.requires_ytdlp_downloader || proxy_missing_for_http)
-        && can_use_ytdlp_native
-    {
+    let inline_crc: Option<u32> = if item.requires_ytdlp_downloader && can_use_ytdlp_native {
         used_native_ytdlp = true;
         let (new_name, new_path) = run_ytdlp_native_for_item(
             &inner,
@@ -1360,7 +1310,6 @@ async fn process_and_commit_item(
         let tier1_res = if item.audio.is_some() {
             download_and_remux_item(
                 &inner,
-                lane,
                 &work_dir,
                 &short_id,
                 idx,
@@ -1377,7 +1326,6 @@ async fn process_and_commit_item(
         } else {
             download_single_item(
                 &inner,
-                lane,
                 item.clone(),
                 &download_path,
                 want_inline_crc && !needs_audio_convert && !needs_video_convert,
@@ -1449,7 +1397,7 @@ async fn process_and_commit_item(
                     &source_url,
                     None,
                     &inner.config.ytdlp,
-                    Some(inner.downloader_for_lane(JobLane::Server).transport()),
+                    Some(inner.downloader.transport()),
                     cancel.clone(),
                 )
                 .await;
@@ -1474,17 +1422,7 @@ async fn process_and_commit_item(
                 display_filename = build_display_filename(&filename_stem, &fresh_item.output_ext);
                 local_path = work_dir.join(format!("item_{idx:03}_{display_filename}"));
 
-                let http_proxy_missing = inner
-                    .config
-                    .ytdlp
-                    .proxy
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .is_some_and(is_http_proxy_url)
-                    && inner.proxied_downloader.is_none();
-
-                if fresh_item.requires_ytdlp_downloader || http_proxy_missing {
+                if fresh_item.requires_ytdlp_downloader {
                     used_native_ytdlp = true;
                     let (new_name, new_path) = run_ytdlp_native_for_item(
                         &inner,
@@ -1508,7 +1446,6 @@ async fn process_and_commit_item(
                     let retry_res = if fresh_item.audio.is_some() {
                         download_and_remux_item(
                             &inner,
-                            JobLane::Server,
                             &work_dir,
                             &short_id,
                             idx,
@@ -1525,7 +1462,6 @@ async fn process_and_commit_item(
                     } else {
                         download_single_item(
                             &inner,
-                            JobLane::Server,
                             fresh_item.clone(),
                             &local_path,
                             want_inline_crc,
@@ -1751,7 +1687,6 @@ async fn process_and_commit_item(
 #[allow(clippy::too_many_arguments)]
 async fn download_and_remux_item(
     inner: &Arc<JobManagerInner>,
-    lane: JobLane,
     target_dir: &Path,
     short_id: &str,
     idx: usize,
@@ -1769,7 +1704,7 @@ async fn download_and_remux_item(
         ));
     };
 
-    let dl = inner.downloader_for_lane(lane);
+    let dl = &inner.downloader;
 
     // Fast path for split manifests (e.g. YouTube visionos/web_safari HLS):
     // 1 ffmpeg pass instead of 3, balanced 8 video + 4 audio concurrency, native HTTP/3 QUIC+BBR.
@@ -2075,7 +2010,6 @@ async fn cleanup_item_partials(
 #[allow(clippy::too_many_arguments)]
 async fn download_single_item(
     inner: &Arc<JobManagerInner>,
-    lane: JobLane,
     item: ExtractedMedia,
     final_path: &Path,
     compute_crc32: bool,
@@ -2084,7 +2018,7 @@ async fn download_single_item(
     remux_notify: Arc<tokio::sync::Notify>,
     cancel: &CancelToken,
 ) -> Result<Option<u32>, AppError> {
-    let dl = inner.downloader_for_lane(lane);
+    let dl = &inner.downloader;
     if item.primary.delivery == TrackDelivery::ManifestFfmpeg {
         let runner_cfg = ManifestRunnerConfig {
             global_permits: Some(Arc::clone(&inner.global_permits)),

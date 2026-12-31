@@ -37,7 +37,6 @@ const STDERR_EXCERPT_CHARS: usize = 500;
 pub struct GalleryDlArgOptions<'a> {
     pub cookie_file: Option<&'a Path>,
     pub cookies_from_browser: Option<&'a str>,
-    pub proxy: Option<&'a str>,
 }
 
 pub fn build_gallery_dl_args(source_url: &str, cookie_file: Option<&Path>) -> Vec<OsString> {
@@ -69,11 +68,6 @@ pub fn build_gallery_dl_args_with_options(
     {
         args.push(OsString::from("--cookies-from-browser"));
         args.push(OsString::from(browser));
-    }
-
-    if let Some(proxy) = opts.proxy.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push(OsString::from("--proxy"));
-        args.push(OsString::from(proxy));
     }
 
     args.push(OsString::from("--"));
@@ -247,7 +241,6 @@ pub async fn extract_with_gallery_dl(
         &GalleryDlArgOptions {
             cookie_file: cookie_file.as_ref().map(EphemeralCookieFile::path),
             cookies_from_browser,
-            proxy: ytdlp_cfg.proxy.as_deref(),
         },
     );
 

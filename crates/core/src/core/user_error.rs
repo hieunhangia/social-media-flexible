@@ -69,7 +69,6 @@ pub enum UserErrorKind {
     InvalidInput,
     InvalidJobState,
     InvalidCookiesConfig,
-    InvalidProxyConfig,
     DrmProtected,
     GeoRestricted,
     AgeRestricted,
@@ -120,7 +119,6 @@ impl UserErrorKind {
             Self::InvalidInput => "invalid_input",
             Self::InvalidJobState => "invalid_job_state",
             Self::InvalidCookiesConfig => "invalid_cookies_config",
-            Self::InvalidProxyConfig => "invalid_proxy_config",
             Self::DrmProtected => "drm_protected",
             Self::GeoRestricted => "geo_restricted",
             Self::AgeRestricted => "age_restricted",
@@ -214,8 +212,6 @@ pub fn format_app_error(
             let lower = msg.to_ascii_lowercase();
             let kind = if lower.contains("cookies file") {
                 UserErrorKind::InvalidCookiesConfig
-            } else if lower.contains("proxy") {
-                UserErrorKind::InvalidProxyConfig
             } else if lower.contains("only failed or canceled")
                 || lower.contains("only server lane")
             {
@@ -475,20 +471,6 @@ fn classify_priority_one(lower: &str) -> Option<UserErrorKind> {
         ],
     ) {
         return Some(UserErrorKind::InvalidCookiesConfig);
-    }
-    if contains_any(
-        lower,
-        &[
-            "unsupported proxy scheme",
-            "invalid http proxy url",
-            "proxyerror",
-            "proxy error",
-            "unable to connect to proxy",
-            "407 proxy",
-            "http error 407",
-        ],
-    ) {
-        return Some(UserErrorKind::InvalidProxyConfig);
     }
     if contains_any(
         lower,
@@ -977,10 +959,10 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
         }
         UserErrorKind::YoutubeGeoBlocked => match surface {
             ClientSurface::Web => {
-                "Video YouTube này bị giới hạn khu vực tại máy chủ. Hãy cấu hình Proxy trên máy chủ hoặc tải trực tiếp bằng ứng dụng trên máy."
+                "Video YouTube này bị giới hạn khu vực tại máy chủ. Hãy tải trực tiếp bằng ứng dụng trên máy."
             }
             ClientSurface::Desktop => {
-                "Video YouTube này bị giới hạn tại khu vực mạng hiện tại. Hãy thử đổi mạng/VPN hoặc cấu hình Proxy trong Cài đặt."
+                "Video YouTube này bị giới hạn tại khu vực mạng hiện tại. Hãy thử đổi mạng/VPN."
             }
         },
         UserErrorKind::YoutubePrivate => {
@@ -991,18 +973,18 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
         }
         UserErrorKind::TiktokRegionLocked => match surface {
             ClientSurface::Web => {
-                "Video TikTok này bị giới hạn khu vực tại máy chủ. Hãy cấu hình Proxy trên máy chủ hoặc tải trực tiếp bằng ứng dụng trên máy."
+                "Video TikTok này bị giới hạn khu vực tại máy chủ. Hãy tải trực tiếp bằng ứng dụng trên máy."
             }
             ClientSurface::Desktop => {
-                "Video TikTok này bị giới hạn tại khu vực mạng hiện tại. Hãy thử đổi mạng/VPN hoặc cấu hình Proxy trong Cài đặt."
+                "Video TikTok này bị giới hạn tại khu vực mạng hiện tại. Hãy thử đổi mạng/VPN."
             }
         },
         UserErrorKind::TiktokIpBlocked => match surface {
             ClientSurface::Web => {
-                "TikTok đang chặn IP máy chủ với nội dung này. Hãy cấu hình Proxy trên máy chủ hoặc tải trực tiếp bằng ứng dụng trên máy."
+                "TikTok đang chặn IP máy chủ với nội dung này. Hãy tải trực tiếp bằng ứng dụng trên máy."
             }
             ClientSurface::Desktop => {
-                "TikTok đang tạm chặn IP mạng hiện tại. Hãy thử đổi mạng/VPN, cấu hình Proxy trong Cài đặt hoặc thử lại sau."
+                "TikTok đang tạm chặn IP mạng hiện tại. Hãy thử đổi mạng/VPN hoặc thử lại sau."
             }
         },
         UserErrorKind::TiktokPrivateOrLogin => match surface {
@@ -1080,23 +1062,15 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
                 "Không đọc được tệp cookies đã chọn. Vui lòng kiểm tra lại trong Cài đặt."
             }
         },
-        UserErrorKind::InvalidProxyConfig => match surface {
-            ClientSurface::Web => {
-                "Cấu hình Proxy trên máy chủ không hợp lệ hoặc không thể kết nối. Vui lòng kiểm tra lại."
-            }
-            ClientSurface::Desktop => {
-                "Cấu hình Proxy không hợp lệ hoặc không thể kết nối. Vui lòng kiểm tra lại trong Cài đặt."
-            }
-        },
         UserErrorKind::DrmProtected => {
             "Nội dung này được bảo vệ bản quyền (DRM) nên không thể tải xuống."
         }
         UserErrorKind::GeoRestricted => match surface {
             ClientSurface::Web => {
-                "Nội dung này bị giới hạn khu vực địa lý tại máy chủ. Hãy cấu hình Proxy trên máy chủ hoặc tải trực tiếp bằng ứng dụng trên máy."
+                "Nội dung này bị giới hạn khu vực địa lý tại máy chủ. Hãy tải trực tiếp bằng ứng dụng trên máy."
             }
             ClientSurface::Desktop => {
-                "Nội dung này bị giới hạn tại khu vực mạng hiện tại. Hãy thử đổi mạng/VPN hoặc cấu hình Proxy trong Cài đặt."
+                "Nội dung này bị giới hạn tại khu vực mạng hiện tại. Hãy thử đổi mạng/VPN."
             }
         },
         UserErrorKind::AgeRestricted => "Nội dung này bị giới hạn độ tuổi nên chưa thể tải.",
@@ -1182,7 +1156,7 @@ mod tests {
         let desktop = classify_raw_error(Platform::Tiktok, raw, ClientSurface::Desktop);
         assert_eq!(desktop.kind, UserErrorKind::TiktokRegionLocked);
         assert_eq!(desktop.code, "tiktok_region_locked");
-        assert!(desktop.message.contains("Cài đặt"));
+        assert!(desktop.message.contains("VPN"));
         assert_ne!(web.message, desktop.message);
 
         // Also works when platform is Unknown (inferred from raw message).
@@ -1382,11 +1356,6 @@ mod tests {
             ),
             (
                 Platform::Unknown,
-                "unsupported proxy scheme: ftp://proxy",
-                UserErrorKind::InvalidProxyConfig,
-            ),
-            (
-                Platform::Unknown,
                 "configured cookies file is unreadable",
                 UserErrorKind::InvalidCookiesConfig,
             ),
@@ -1513,15 +1482,6 @@ mod tests {
             )
             .kind,
             UserErrorKind::InvalidCookiesConfig
-        );
-        assert_eq!(
-            format_app_error(
-                &AppError::BadRequest("invalid proxy".into()),
-                None,
-                ClientSurface::Web
-            )
-            .kind,
-            UserErrorKind::InvalidProxyConfig
         );
         assert_eq!(
             format_app_error(

@@ -2714,67 +2714,6 @@ async fn download_split_manifests_runs_single_ffmpeg_remux_with_per_track_header
 }
 
 #[tokio::test]
-async fn transport_pool_with_http_proxy_routes_requests_and_disables_http3() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
-    let proxy_addr = listener.local_addr().expect("addr");
-    let seen_target = Arc::new(Mutex::new(String::new()));
-    let seen_c = Arc::clone(&seen_target);
-
-    let proxy_task = tokio::spawn(async move {
-        if let Ok((mut stream, _)) = listener.accept().await {
-            let mut buf = [0u8; 2048];
-            if let Ok(n) = stream.read(&mut buf).await {
-                let first_line = String::from_utf8_lossy(&buf[..n])
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_owned();
-                *seen_c.lock().await = first_line;
-                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nPROXY_OK!";
-                let _ = stream.write_all(resp.as_bytes()).await;
-            }
-        }
-    });
-
-    let pool = TransportPool::new(TransportConfig {
-        proxy: Some(format!("http://{proxy_addr}")),
-        ..Default::default()
-    })
-    .expect("proxied transport pool");
-
-    assert!(pool.has_proxy());
-    assert!(pool.http3_pool().is_none(), "HTTP/3 must be disabled when proxied");
-
-    let body = pool
-        .bulk_client()
-        .get("http://example.test/file")
-        .send()
-        .await
-        .expect("proxied GET")
-        .text()
-        .await
-        .expect("body text");
-    assert_eq!(body, "PROXY_OK!");
-    let seen = seen_target.lock().await.clone();
-    assert!(
-        seen.starts_with("GET http://example.test/file "),
-        "expected absolute-form HTTP proxy request, got: {seen}"
-    );
-    let _ = proxy_task.await;
-
-    // Non-HTTP proxy scheme must be rejected by TransportPool.
-    let err = TransportPool::new(TransportConfig {
-        proxy: Some("socks5h://127.0.0.1:1080".to_owned()),
-        ..Default::default()
-    })
-    .err()
-    .expect("socks proxy must be rejected by TransportPool");
-    assert!(matches!(err, AppError::BadRequest(_)));
-}
-
-#[tokio::test]
 async fn download_with_mirrors_races_faster_mirror_and_fails_over_on_403() {
     use smf_core::downloaders::DownloadMirror;
 

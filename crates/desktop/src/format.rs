@@ -211,7 +211,7 @@ mod tests {
             Platform::Tiktok,
             Some("ERROR: [TikTok] HttpError: status == 10231: Region locked"),
         ));
-        assert!(tt_region.contains("Cài đặt"));
+        assert!(tt_region.contains("VPN"));
         assert!(!tt_region.contains("máy chủ"));
         assert_no_raw_stderr(&tt_region);
 
@@ -220,7 +220,7 @@ mod tests {
             Some("ERROR: [TikTok] 10204: Your IP address is blocked"),
         ));
         assert!(tt_ip.contains("chặn IP"));
-        assert!(tt_ip.contains("Cài đặt"));
+        assert!(tt_ip.contains("VPN"));
         assert_no_raw_stderr(&tt_ip);
 
         let yt_bot = format_job_error(&make_failed_job(
@@ -288,13 +288,6 @@ mod tests {
             Some(Platform::Unknown),
         );
         assert!(bad_capture.contains("Dữ liệu đầu vào"));
-
-        let invalid_proxy = format_app_error(
-            &AppError::BadRequest("invalid proxy url".into()),
-            Some(Platform::Unknown),
-        );
-        assert!(invalid_proxy.contains("Proxy"));
-        assert!(invalid_proxy.contains("Cài đặt"));
 
         let bad_cookies = format_app_error(
             &AppError::BadRequest("cookies file is unreadable".into()),

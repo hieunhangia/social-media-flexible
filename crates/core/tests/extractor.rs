@@ -946,8 +946,8 @@ fn build_ytdlp_args_youtube_options_and_no_impersonate() {
             impersonate: true, // MUST be ignored for YouTube
             force_ipv4: true,
             pot_provider_url: Some("http://bgutil-provider:4416"),
+            plugin_dirs: Some(Path::new("/tmp/yt-dlp-plugins")),
             youtube_player_clients: Some("tv_downgraded,web"),
-            proxy: Some("http://127.0.0.1:8080"),
         },
     )
     .into_iter()
@@ -958,13 +958,16 @@ fn build_ytdlp_args_youtube_options_and_no_impersonate() {
     assert!(!args.contains(&"--impersonate".to_owned()));
     assert!(
         args.windows(2)
+            .any(|w| w == ["--plugin-dirs", "/tmp/yt-dlp-plugins"])
+    );
+    assert!(
+        args.windows(2)
             .any(|w| w == ["--extractor-args", "youtubepot-bgutilhttp:base_url=http://bgutil-provider:4416"])
     );
     assert!(
         args.windows(2)
             .any(|w| w == ["--extractor-args", "youtube:player_client=tv_downgraded,web"])
     );
-    assert!(args.windows(2).any(|w| w == ["--proxy", "http://127.0.0.1:8080"]));
     assert!(args.windows(2).any(|w| w == ["--cookies-from-browser", "firefox"]));
 
     // cookie_file takes precedence over cookies_from_browser
@@ -1412,66 +1415,6 @@ async fn ytdlp_progress_parser_and_native_download_mock() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn extract_with_ytdlp_http_proxy_stays_tier1_while_socks_uses_native_ytdlp() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = std::env::temp_dir().join(format!("smf-yt-proxy-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("dir");
-    let script = dir.join("mock-yt-proxy.sh");
-    std::fs::write(
-        &script,
-        "#!/usr/bin/env bash\nprintf '%s' '{\"title\":\"proxy_ok\",\"ext\":\"mp4\",\"url\":\"https://rr1.googlevideo.com/ok.mp4\"}'\n",
-    )
-    .expect("write script");
-    let mut perms = std::fs::metadata(&script).expect("meta").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&script, perms).expect("chmod");
-
-    let (_h1, t1) = cancel_pair();
-    let http_res = extract_with_ytdlp(
-        script.to_str().expect("utf8"),
-        "deno",
-        "https://www.youtube.com/watch?v=httpproxy",
-        None,
-        &YtdlpConfig {
-            proxy: Some("http://127.0.0.1:8080".to_owned()),
-            ..Default::default()
-        },
-        None,
-        t1,
-    )
-    .await
-    .expect("http proxy extract");
-    assert!(
-        !http_res.items[0].requires_ytdlp_downloader,
-        "HTTP proxy should stay on fast multi-connection Rust downloader"
-    );
-
-    let (_h2, t2) = cancel_pair();
-    let socks_res = extract_with_ytdlp(
-        script.to_str().expect("utf8"),
-        "deno",
-        "https://www.youtube.com/watch?v=socksproxy",
-        None,
-        &YtdlpConfig {
-            proxy: Some("socks5h://127.0.0.1:1080".to_owned()),
-            ..Default::default()
-        },
-        None,
-        t2,
-    )
-    .await
-    .expect("socks proxy extract");
-    assert!(
-        socks_res.items[0].requires_ytdlp_downloader,
-        "SOCKS proxy must route through native yt-dlp downloader"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 #[test]
 fn parse_ytdlp_cookies_unquotes_tiktok_tokens_and_enforces_rfc6265() {
     let raw = r#"ttwid=1%7Cabc; Domain=.tiktok.com; Path=/; Secure; Expires=4102444800; Version=1; tt_csrf_token=xyz123; Domain=.tiktok.com; Path=/; Secure; HttpOnly; SameSite=None; tt_chain_token="n5Xnf1HlxcrpCWhjr+M4Ow=="; Domain=.tiktok.com; Path=/; Secure; Expires=Thu, 01 Jan 2099 00:00:00 GMT; escaped="a\054b\"c\\d;e"; Domain=.tiktok.com; Path=/; Secure; old_ck=gone; Domain=.tiktok.com; Path=/; Expires=1577836800"#;
@@ -1775,11 +1718,8 @@ async fn extract_with_ytdlp_handles_missing_impersonate_target_gracefully() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn extract_with_ytdlp_tiktok_proxy_routing_and_native_impersonate_args() {
-    use std::os::unix::fs::PermissionsExt;
-
+#[test]
+fn build_ytdlp_download_args_impersonates_tiktok_but_not_youtube() {
     let out_dir = std::env::temp_dir().join("smf-tt-dl-args");
     let tt_dl_args: Vec<String> = build_ytdlp_download_args(
         "https://www.tiktok.com/@u/video/1",
@@ -1810,64 +1750,15 @@ async fn extract_with_ytdlp_tiktok_proxy_routing_and_native_impersonate_args() {
     .map(|s| s.to_string_lossy().into_owned())
     .collect();
     assert!(!yt_dl_args.contains(&"--impersonate".to_owned()));
-
-    let dir = std::env::temp_dir().join(format!("smf-tt-proxy-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("dir");
-    let script = dir.join("mock-tt-proxy.sh");
-    std::fs::write(
-        &script,
-        "#!/usr/bin/env bash\nprintf '%s' '{\"title\":\"tt_proxy\",\"ext\":\"mp4\",\"url\":\"https://v19-webapp-prime.tiktok.com/ok.mp4\"}'\n",
-    )
-    .expect("write script");
-    let mut perms = std::fs::metadata(&script).expect("meta").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&script, perms).expect("chmod");
-
-    let (_h1, t1) = cancel_pair();
-    let http_res = extract_with_ytdlp(
-        script.to_str().expect("utf8"),
-        "deno",
-        "https://www.tiktok.com/@u/video/1",
-        None,
-        &YtdlpConfig {
-            proxy: Some("http://127.0.0.1:8080".to_owned()),
-            ..Default::default()
-        },
-        None,
-        t1,
-    )
-    .await
-    .expect("tiktok http proxy");
-    assert!(!http_res.items[0].requires_ytdlp_downloader);
-
-    let (_h2, t2) = cancel_pair();
-    let socks_res = extract_with_ytdlp(
-        script.to_str().expect("utf8"),
-        "deno",
-        "https://www.tiktok.com/@u/video/1",
-        None,
-        &YtdlpConfig {
-            proxy: Some("socks5h://127.0.0.1:1080".to_owned()),
-            ..Default::default()
-        },
-        None,
-        t2,
-    )
-    .await
-    .expect("tiktok socks proxy");
-    assert!(socks_res.items[0].requires_ytdlp_downloader);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn build_gallery_dl_args_with_options_supports_cookies_browser_and_proxy() {
+fn build_gallery_dl_args_with_options_supports_cookies_browser() {
     let args: Vec<String> = build_gallery_dl_args_with_options(
         "https://www.tiktok.com/@u/photo/123",
         &GalleryDlArgOptions {
             cookie_file: None,
             cookies_from_browser: Some("firefox"),
-            proxy: Some("http://127.0.0.1:8080"),
         },
     )
     .into_iter()
@@ -1880,8 +1771,6 @@ fn build_gallery_dl_args_with_options_supports_cookies_browser_and_proxy() {
             "--no-download",
             "--cookies-from-browser",
             "firefox",
-            "--proxy",
-            "http://127.0.0.1:8080",
             "--",
             "https://www.tiktok.com/@u/photo/123",
         ]

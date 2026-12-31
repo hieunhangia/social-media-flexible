@@ -30,7 +30,6 @@ pub struct TransportConfig {
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub bulk_pool_max_idle: usize,
-    pub proxy: Option<String>,
 }
 
 impl Default for TransportConfig {
@@ -39,14 +38,8 @@ impl Default for TransportConfig {
             connect_timeout: Duration::from_secs(15),
             read_timeout: Duration::from_secs(30),
             bulk_pool_max_idle: 32,
-            proxy: None,
         }
     }
-}
-
-pub fn is_http_proxy_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 #[derive(Debug, Default)]
@@ -66,7 +59,6 @@ struct TransportPoolInner {
     h2_shards: Vec<reqwest::Client>,
     retry_http1: reqwest::Client,
     host_telemetry: RwLock<HashMap<String, HostStats>>,
-    has_proxy: bool,
 }
 
 #[derive(Clone)]
@@ -76,26 +68,6 @@ pub struct TransportPool {
 
 impl TransportPool {
     pub fn new(config: TransportConfig) -> Result<Self, AppError> {
-        let proxy = match config
-            .proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => {
-                if !is_http_proxy_url(raw) {
-                    return Err(AppError::BadRequest(format!(
-                        "unsupported proxy scheme for TransportPool (expected http:// or https://): {raw}"
-                    )));
-                }
-                Some(reqwest::Proxy::all(raw).map_err(|err| {
-                    AppError::BadRequest(format!("invalid HTTP proxy URL: {err}"))
-                })?)
-            }
-            None => None,
-        };
-        let has_proxy = proxy.is_some();
-
         let dns_resolver = Arc::new(CachedMultiIpResolver::new(DEFAULT_DNS_CACHE_TTL));
         let bulk_idle = config.bulk_pool_max_idle.max(32);
         let bulk_http1 = build_http1_client(
@@ -103,7 +75,6 @@ impl TransportPool {
             config.read_timeout,
             bulk_idle,
             Arc::clone(&dns_resolver),
-            proxy.clone(),
             "bulk HTTP/1.1",
         )?;
         let retry_http1 = build_http1_client(
@@ -111,7 +82,6 @@ impl TransportPool {
             config.read_timeout,
             bulk_idle,
             Arc::clone(&dns_resolver),
-            proxy.clone(),
             "retry HTTP/1.1",
         )?;
 
@@ -120,7 +90,7 @@ impl TransportPool {
             // Do NOT enable http2_adaptive_window(true) here: in reqwest/hyper it
             // explicitly overrides initial stream/connection window sizes and starts
             // probing from 64 KiB. Static 4 MiB / 16 MiB windows saturate BDP on RTT #1.
-            let mut builder = reqwest::Client::builder()
+            let client = reqwest::Client::builder()
                 .dns_resolver(Arc::clone(&dns_resolver))
                 .connect_timeout(config.connect_timeout)
                 .read_timeout(config.read_timeout)
@@ -132,26 +102,19 @@ impl TransportPool {
                 .http2_initial_connection_window_size(Some(H2_CONN_WINDOW))
                 .http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
                 .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::limited(10));
-            if let Some(ref p) = proxy {
-                builder = builder.proxy(p.clone());
-            }
-            let client = builder.build().map_err(|err| {
-                AppError::Internal(format!("failed to build HTTP/2 shard #{idx} client: {err}"))
-            })?;
+                .redirect(reqwest::redirect::Policy::limited(10))
+                .build()
+                .map_err(|err| {
+                    AppError::Internal(format!("failed to build HTTP/2 shard #{idx} client: {err}"))
+                })?;
             h2_shards.push(client);
         }
 
-        // Disable direct UDP HTTP/3 when proxied so traffic never bypasses the HTTP proxy.
-        let http3 = if has_proxy {
-            None
-        } else {
-            match Http3Pool::new(Arc::clone(&dns_resolver)) {
-                Ok(pool) => Some(Arc::new(pool)),
-                Err(err) => {
-                    tracing::debug!(%err, "HTTP/3 UDP pool disabled; falling back to TCP/H2");
-                    None
-                }
+        let http3 = match Http3Pool::new(Arc::clone(&dns_resolver)) {
+            Ok(pool) => Some(Arc::new(pool)),
+            Err(err) => {
+                tracing::debug!(%err, "HTTP/3 UDP pool disabled; falling back to TCP/H2");
+                None
             }
         };
 
@@ -162,13 +125,8 @@ impl TransportPool {
                 h2_shards,
                 retry_http1,
                 host_telemetry: RwLock::new(HashMap::new()),
-                has_proxy,
             }),
         })
-    }
-
-    pub fn has_proxy(&self) -> bool {
-        self.inner.has_proxy
     }
 
     pub fn http3_pool(&self) -> Option<&Arc<Http3Pool>> {
@@ -355,10 +313,9 @@ fn build_http1_client(
     read_timeout: Duration,
     pool_max_idle_per_host: usize,
     dns_resolver: Arc<CachedMultiIpResolver>,
-    proxy: Option<reqwest::Proxy>,
     label: &str,
 ) -> Result<reqwest::Client, AppError> {
-    let mut builder = reqwest::Client::builder()
+    reqwest::Client::builder()
         .dns_resolver(dns_resolver)
         .http1_only()
         .connect_timeout(connect_timeout)
@@ -367,11 +324,7 @@ fn build_http1_client(
         .tcp_keepalive(HTTP_TCP_KEEPALIVE)
         .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
         .pool_max_idle_per_host(pool_max_idle_per_host)
-        .redirect(reqwest::redirect::Policy::limited(10));
-    if let Some(p) = proxy {
-        builder = builder.proxy(p);
-    }
-    builder
+        .redirect(reqwest::redirect::Policy::limited(10))
         .build()
         .map_err(|err| AppError::Internal(format!("failed to build {label} client: {err}")))
 }

@@ -8,7 +8,10 @@ use lzma_rust2::XzReader;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED, LOCATION, RANGE};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
-use smf_core::tools::{BinariesStatus, TOOLS_SUBDIR, platform_exe_name};
+use smf_core::tools::{
+    BGUTIL_POT_PLUGIN_FILENAME, BinariesStatus, BinaryStatus, TOOLS_SUBDIR, YTDLP_PLUGINS_SUBDIR,
+    platform_exe_name, probe_all_binaries, probe_binary,
+};
 use tokio::io::{AsyncWriteExt, BufWriter as TokioBufWriter};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -24,16 +27,32 @@ const MAX_TAR_META_BYTES: u64 = 1024 * 1024;
 const VERSIONS_FILENAME: &str = ".versions.json";
 const USER_AGENT: &str = "social-media-flexible-desktop/0.1";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopBinariesStatus {
+    pub core: BinariesStatus,
+    pub bgutil_pot: BinaryStatus,
+    pub bgutil_pot_plugin: BinaryStatus,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolId {
     Ffmpeg,
     YtDlp,
     GalleryDl,
     Deno,
+    BgutilPot,
+    BgutilPotPlugin,
 }
 
 impl ToolId {
-    pub const ALL: [Self; 4] = [Self::Ffmpeg, Self::YtDlp, Self::GalleryDl, Self::Deno];
+    pub const ALL: [Self; 6] = [
+        Self::Ffmpeg,
+        Self::YtDlp,
+        Self::GalleryDl,
+        Self::Deno,
+        Self::BgutilPot,
+        Self::BgutilPotPlugin,
+    ];
 
     pub fn base_name(self) -> &'static str {
         match self {
@@ -41,6 +60,8 @@ impl ToolId {
             Self::YtDlp => "yt-dlp",
             Self::GalleryDl => "gallery-dl",
             Self::Deno => "deno",
+            Self::BgutilPot => "bgutil-pot",
+            Self::BgutilPotPlugin => "bgutil-pot-plugin",
         }
     }
 
@@ -49,7 +70,10 @@ impl ToolId {
     }
 
     pub fn exe_name(self) -> String {
-        platform_exe_name(self.base_name())
+        match self {
+            Self::BgutilPotPlugin => BGUTIL_POT_PLUGIN_FILENAME.to_owned(),
+            other => platform_exe_name(other.base_name()),
+        }
     }
 }
 
@@ -58,6 +82,7 @@ pub enum ArchiveKind {
     Direct,
     Zip,
     TarXz,
+    PluginZip,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,28 +146,85 @@ pub enum UpdateEvent {
     },
 }
 
-fn missing_tools(status: &BinariesStatus) -> Vec<ToolId> {
+fn missing_tools(status: &DesktopBinariesStatus) -> Vec<ToolId> {
     let mut missing = Vec::new();
-    if !status.ffmpeg.available {
+    if !status.core.ffmpeg.available {
         missing.push(ToolId::Ffmpeg);
     }
-    if !status.yt_dlp.available {
+    if !status.core.yt_dlp.available {
         missing.push(ToolId::YtDlp);
     }
-    if !status.gallery_dl.available {
+    if !status.core.gallery_dl.available {
         missing.push(ToolId::GalleryDl);
     }
-    if !status.deno.available {
+    if !status.core.deno.available {
         missing.push(ToolId::Deno);
+    }
+    if !status.bgutil_pot.available {
+        missing.push(ToolId::BgutilPot);
+    }
+    if !status.bgutil_pot_plugin.available {
+        missing.push(ToolId::BgutilPotPlugin);
     }
     missing
 }
 
-pub fn missing_required_tools(status: &BinariesStatus) -> Vec<ToolId> {
+pub fn missing_required_tools(status: &DesktopBinariesStatus) -> Vec<ToolId> {
     missing_tools(status)
         .into_iter()
         .filter(|id| spec_for_current_platform(*id).is_ok())
         .collect()
+}
+
+pub async fn probe_desktop_binaries(
+    ytdlp_path: String,
+    gallery_dl_path: String,
+    ffmpeg_path: String,
+    deno_path: String,
+    bgutil_pot_path: String,
+    plugin_zip_path: PathBuf,
+) -> DesktopBinariesStatus {
+    let (core, bgutil_pot, bgutil_pot_plugin) = tokio::join!(
+        probe_all_binaries(&ytdlp_path, &gallery_dl_path, &ffmpeg_path, &deno_path),
+        probe_binary(&bgutil_pot_path, "--version"),
+        probe_ytdlp_plugin(plugin_zip_path),
+    );
+    DesktopBinariesStatus {
+        core,
+        bgutil_pot,
+        bgutil_pot_plugin,
+    }
+}
+
+async fn probe_ytdlp_plugin(zip_path: PathBuf) -> BinaryStatus {
+    let path_str = zip_path.to_string_lossy().into_owned();
+    let available = tokio::task::spawn_blocking(move || validate_ytdlp_plugin_zip(&zip_path).is_ok())
+        .await
+        .unwrap_or(false);
+    BinaryStatus {
+        available,
+        path: path_str,
+        version: None,
+    }
+}
+
+fn validate_ytdlp_plugin_zip(zip_path: &Path) -> Result<(), String> {
+    let file = File::open(zip_path)
+        .map_err(|e| format_io_error("Không mở được gói plugin yt-dlp", &e))?;
+    let mut archive = zip::ZipArchive::new(BufReader::with_capacity(IO_BUFFER_BYTES, file))
+        .map_err(|e| format!("Gói plugin yt-dlp không hợp lệ ({e})."))?;
+
+    let has_plugin_entry = (0..archive.len()).any(|i| {
+        archive
+            .by_index_raw(i)
+            .ok()
+            .is_some_and(|entry| entry.name().replace('\\', "/").starts_with("yt_dlp_plugins/"))
+    });
+    if has_plugin_entry {
+        Ok(())
+    } else {
+        Err("Gói plugin yt-dlp thiếu thư mục yt_dlp_plugins/.".to_owned())
+    }
 }
 
 pub fn target_tools_dir() -> Result<PathBuf, String> {
@@ -176,6 +258,14 @@ pub fn spec_for_platform(id: ToolId, os: &str, arch: &str) -> Result<ToolSpec, &
             "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
             ArchiveKind::TarXz,
         ),
+        ("linux", "x86_64", ToolId::BgutilPot) => (
+            "https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-pot-linux-x86_64",
+            ArchiveKind::Direct,
+        ),
+        ("linux", "x86_64", ToolId::BgutilPotPlugin) => (
+            "https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-ytdlp-pot-provider-rs.zip",
+            ArchiveKind::PluginZip,
+        ),
 
         ("linux", "aarch64", ToolId::YtDlp) => (
             "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64",
@@ -191,6 +281,14 @@ pub fn spec_for_platform(id: ToolId, os: &str, arch: &str) -> Result<ToolSpec, &
         ("linux", "aarch64", ToolId::Ffmpeg) => (
             "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
             ArchiveKind::TarXz,
+        ),
+        ("linux", "aarch64", ToolId::BgutilPot) => (
+            "https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-pot-linux-aarch64",
+            ArchiveKind::Direct,
+        ),
+        ("linux", "aarch64", ToolId::BgutilPotPlugin) => (
+            "https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-ytdlp-pot-provider-rs.zip",
+            ArchiveKind::PluginZip,
         ),
 
         ("windows", "x86_64", ToolId::YtDlp) => (
@@ -208,6 +306,14 @@ pub fn spec_for_platform(id: ToolId, os: &str, arch: &str) -> Result<ToolSpec, &
         ("windows", "x86_64", ToolId::Ffmpeg) => (
             "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
             ArchiveKind::Zip,
+        ),
+        ("windows", "x86_64", ToolId::BgutilPot) => (
+            "https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-pot-windows-x86_64.exe",
+            ArchiveKind::Direct,
+        ),
+        ("windows", "x86_64", ToolId::BgutilPotPlugin) => (
+            "https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/bgutil-ytdlp-pot-provider-rs.zip",
+            ArchiveKind::PluginZip,
         ),
 
         _ => return Err("Chưa hỗ trợ tự tải công cụ cho hệ điều hành hoặc kiến trúc này."),
@@ -329,7 +435,10 @@ pub async fn install_tools(tools: Vec<ToolId>, tx: mpsc::Sender<InstallEvent>) {
         .await;
 }
 
-pub async fn check_and_update_all_tools(binaries: BinariesStatus, tx: mpsc::Sender<UpdateEvent>) {
+pub async fn check_and_update_all_tools(
+    binaries: DesktopBinariesStatus,
+    tx: mpsc::Sender<UpdateEvent>,
+) {
     let ctx = match prepare_context() {
         Ok(ctx) => ctx,
         Err(message) => {
@@ -364,10 +473,12 @@ pub async fn check_and_update_all_tools(binaries: BinariesStatus, tx: mpsc::Send
             .await;
 
         let local_status = match spec.id {
-            ToolId::Ffmpeg => &binaries.ffmpeg,
-            ToolId::YtDlp => &binaries.yt_dlp,
-            ToolId::GalleryDl => &binaries.gallery_dl,
-            ToolId::Deno => &binaries.deno,
+            ToolId::Ffmpeg => &binaries.core.ffmpeg,
+            ToolId::YtDlp => &binaries.core.yt_dlp,
+            ToolId::GalleryDl => &binaries.core.gallery_dl,
+            ToolId::Deno => &binaries.core.deno,
+            ToolId::BgutilPot => &binaries.bgutil_pot,
+            ToolId::BgutilPotPlugin => &binaries.bgutil_pot_plugin,
         };
         let recorded = versions.get(spec.id.base_name());
 
@@ -625,7 +736,11 @@ pub fn is_up_to_date(
             .strip_prefix("deno ")
             .and_then(|rest| rest.split_whitespace().next())
             .is_some_and(|ver| ver == clean_tag || ver == tag),
-        ToolId::Ffmpeg => false,
+        ToolId::BgutilPot => local
+            .strip_prefix("bgutil-pot ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .is_some_and(|ver| ver == clean_tag || ver == tag),
+        ToolId::Ffmpeg | ToolId::BgutilPotPlugin => false,
     }
 }
 
@@ -640,8 +755,17 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     let exe_name = spec.id.exe_name();
-    let dest_path = tools_dir.join(&exe_name);
-    let download_tmp = TempFileGuard::new(tools_dir.join(format!(
+    let is_plugin = spec.archive == ArchiveKind::PluginZip;
+    let dest_dir = if is_plugin {
+        let dir = tools_dir.join(YTDLP_PLUGINS_SUBDIR);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format_io_error("Không tạo được thư mục yt-dlp-plugins", &e))?;
+        dir
+    } else {
+        tools_dir.to_path_buf()
+    };
+    let dest_path = dest_dir.join(&exe_name);
+    let download_tmp = TempFileGuard::new(dest_dir.join(format!(
         ".smf-dep-{}-{}.download",
         spec.id.base_name(),
         Uuid::new_v4()
@@ -714,6 +838,13 @@ where
 
     let staged_path = match archive_kind {
         ArchiveKind::Direct => download_tmp.into_path(),
+        ArchiveKind::PluginZip => {
+            let check_path = archive_path.clone();
+            tokio::task::spawn_blocking(move || validate_ytdlp_plugin_zip(&check_path))
+                .await
+                .map_err(|e| format!("Lỗi tác vụ kiểm tra {}: {e}", tool_id.display_name()))??;
+            download_tmp.into_path()
+        }
         ArchiveKind::Zip | ArchiveKind::TarXz => {
             let staged_tmp = TempFileGuard::new(tools_dir.join(format!(
                 ".smf-dep-{}-{}.bin",
@@ -725,7 +856,7 @@ where
             let extract_res = tokio::task::spawn_blocking(move || match archive_kind {
                 ArchiveKind::Zip => extract_zip_member(&archive_path, &target_name, &out_path),
                 ArchiveKind::TarXz => extract_tar_xz_member(&archive_path, &target_name, &out_path),
-                ArchiveKind::Direct => unreachable!(),
+                ArchiveKind::Direct | ArchiveKind::PluginZip => unreachable!(),
             })
             .await
             .map_err(|e| format!("Lỗi tác vụ giải nén {}: {e}", tool_id.display_name()))?;
@@ -736,8 +867,10 @@ where
     };
 
     let staged_guard = TempFileGuard::new(staged_path);
-    set_executable_permissions(&staged_guard.path)
-        .map_err(|e| format_io_error("Không cấp quyền thực thi cho công cụ", &e))?;
+    if !is_plugin {
+        set_executable_permissions(&staged_guard.path)
+            .map_err(|e| format_io_error("Không cấp quyền thực thi cho công cụ", &e))?;
+    }
 
     atomic_replace(&staged_guard.path, &dest_path)
         .map_err(|e| format_io_error("Không cài đặt được công cụ vào thư mục tools", &e))?;
@@ -1014,21 +1147,70 @@ mod tests {
 
     #[test]
     fn missing_tools_returns_only_unavailable_in_order() {
-        let all_ok = BinariesStatus {
-            yt_dlp: status(true),
-            gallery_dl: status(true),
-            ffmpeg: status(true),
-            deno: status(true),
+        let all_ok = DesktopBinariesStatus {
+            core: BinariesStatus {
+                yt_dlp: status(true),
+                gallery_dl: status(true),
+                ffmpeg: status(true),
+                deno: status(true),
+            },
+            bgutil_pot: status(true),
+            bgutil_pot_plugin: status(true),
         };
         assert!(missing_tools(&all_ok).is_empty());
 
-        let partial = BinariesStatus {
-            yt_dlp: status(false),
-            gallery_dl: status(true),
-            ffmpeg: status(false),
-            deno: status(true),
+        let partial = DesktopBinariesStatus {
+            core: BinariesStatus {
+                yt_dlp: status(false),
+                gallery_dl: status(true),
+                ffmpeg: status(false),
+                deno: status(true),
+            },
+            bgutil_pot: status(false),
+            bgutil_pot_plugin: status(false),
         };
-        assert_eq!(missing_tools(&partial), vec![ToolId::Ffmpeg, ToolId::YtDlp]);
+        assert_eq!(
+            missing_tools(&partial),
+            vec![
+                ToolId::Ffmpeg,
+                ToolId::YtDlp,
+                ToolId::BgutilPot,
+                ToolId::BgutilPotPlugin,
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_plugin_zip_checks_yt_dlp_plugins_prefix() {
+        let base = std::env::temp_dir().join(format!("smf-plugin-zip-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).expect("dir");
+
+        let valid_zip = base.join("valid.zip");
+        {
+            let file = File::create(&valid_zip).expect("create valid zip");
+            let mut zw = zip::ZipWriter::new(file);
+            zw.start_file(
+                "yt_dlp_plugins/extractor/getpot_bgutil_http.py",
+                SimpleFileOptions::default(),
+            )
+            .expect("start entry");
+            zw.write_all(b"# plugin").expect("write");
+            zw.finish().expect("finish");
+        }
+        assert!(validate_ytdlp_plugin_zip(&valid_zip).is_ok());
+
+        let invalid_zip = base.join("invalid.zip");
+        {
+            let file = File::create(&invalid_zip).expect("create invalid zip");
+            let mut zw = zip::ZipWriter::new(file);
+            zw.start_file("wrong_root/plugin.py", SimpleFileOptions::default())
+                .expect("start entry");
+            zw.write_all(b"# wrong").expect("write");
+            zw.finish().expect("finish");
+        }
+        assert!(validate_ytdlp_plugin_zip(&invalid_zip).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1218,6 +1400,25 @@ mod tests {
             Some("deno 2.1.0 (stable, release, x86_64-unknown-linux-gnu)"),
             None,
             &remote_deno
+        ));
+
+        let remote_pot = RemoteFingerprint {
+            release_tag: Some("v0.8.1".to_owned()),
+            etag: None,
+            last_modified: None,
+            content_length: None,
+        };
+        assert!(is_up_to_date(
+            ToolId::BgutilPot,
+            Some("bgutil-pot 0.8.1"),
+            None,
+            &remote_pot
+        ));
+        assert!(!is_up_to_date(
+            ToolId::BgutilPot,
+            Some("bgutil-pot 0.7.0"),
+            None,
+            &remote_pot
         ));
     }
 }

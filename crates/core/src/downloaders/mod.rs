@@ -48,7 +48,7 @@ pub use remux::{
     convert_to_mp4, remux_lossless, remux_to_mp4, strip_audio_lossless,
 };
 pub use speed::SpeedEstimator;
-pub use transport::{TransportConfig, TransportPool, is_http_proxy_url, parse_retry_after};
+pub use transport::{TransportConfig, TransportPool, parse_retry_after};
 
 #[cfg(test)]
 mod tests {

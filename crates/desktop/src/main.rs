@@ -5,6 +5,7 @@ mod config;
 mod deps;
 mod format;
 mod platform;
+mod pot_server;
 
 use tracing_subscriber::EnvFilter;
 

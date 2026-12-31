@@ -95,16 +95,12 @@ impl AppConfig {
             Some(raw) => Some(validate_http_url("YTDLP_POT_PROVIDER_URL", &raw)?),
             None => None,
         };
-        let proxy = match non_empty("YTDLP_PROXY") {
-            Some(raw) => Some(validate_proxy_url("YTDLP_PROXY", &raw)?),
-            None => None,
-        };
         let youtube_player_clients = non_empty("YOUTUBE_PLAYER_CLIENTS");
         let ytdlp = YtdlpConfig {
             cookies_file,
             cookies_from_browser: None,
             pot_provider_url,
-            proxy,
+            ytdlp_plugin_dirs: None,
             youtube_player_clients,
         };
 
@@ -245,20 +241,6 @@ fn validate_http_url(name: &str, raw: &str) -> Result<String, AppError> {
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return Err(AppError::BadRequest(format!(
             "{name} must start with http:// or https://"
-        )));
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn validate_proxy_url(name: &str, raw: &str) -> Result<String, AppError> {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let valid = ["http://", "https://", "socks4://", "socks4a://", "socks5://", "socks5h://"]
-        .iter()
-        .any(|prefix| lower.starts_with(prefix));
-    if !valid {
-        return Err(AppError::BadRequest(format!(
-            "{name} must start with http://, https://, socks4://, socks4a://, socks5://, or socks5h://"
         )));
     }
     Ok(trimmed.to_owned())

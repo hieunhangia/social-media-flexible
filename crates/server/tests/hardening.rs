@@ -729,7 +729,6 @@ fn app_config_parses_and_validates_youtube_env_vars() {
         "API_TOKEN" => Some("strong-secret".to_owned()),
         "YTDLP_COOKIES_FILE" => Some("/data/cookies/youtube.txt".to_owned()),
         "YTDLP_POT_PROVIDER_URL" => Some("http://bgutil-provider:4416/".to_owned()),
-        "YTDLP_PROXY" => Some("socks5h://127.0.0.1:1080".to_owned()),
         "YOUTUBE_PLAYER_CLIENTS" => Some("tv_downgraded,web".to_owned()),
         _ => None,
     })
@@ -743,7 +742,6 @@ fn app_config_parses_and_validates_youtube_env_vars() {
         cfg.ytdlp.pot_provider_url.as_deref(),
         Some("http://bgutil-provider:4416")
     );
-    assert_eq!(cfg.ytdlp.proxy.as_deref(), Some("socks5h://127.0.0.1:1080"));
     assert_eq!(
         cfg.ytdlp.youtube_player_clients.as_deref(),
         Some("tv_downgraded,web")
@@ -757,14 +755,6 @@ fn app_config_parses_and_validates_youtube_env_vars() {
     })
     .unwrap_err();
     assert!(matches!(bad_pot, AppError::BadRequest(_)));
-
-    let bad_proxy = AppConfig::from_lookup(|key| match key {
-        "API_TOKEN" => Some("strong-secret".to_owned()),
-        "YTDLP_PROXY" => Some("not-a-proxy".to_owned()),
-        _ => None,
-    })
-    .unwrap_err();
-    assert!(matches!(bad_proxy, AppError::BadRequest(_)));
 }
 
 #[cfg(unix)]

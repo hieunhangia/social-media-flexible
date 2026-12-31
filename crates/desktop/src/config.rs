@@ -6,7 +6,9 @@ use serde::Serialize;
 use smf_core::EngineConfig;
 use smf_core::StorageLayout;
 use smf_core::YtdlpConfig;
+use smf_core::tools::BGUTIL_POT_PLUGIN_FILENAME;
 use smf_core::tools::resolve_bundled_tool_path;
+use smf_core::tools::resolve_bundled_ytdlp_plugins_dir;
 
 use crate::platform::default_data_dir;
 use crate::platform::default_download_dir;
@@ -21,8 +23,6 @@ pub struct DesktopSettings {
     pub download_dir: PathBuf,
     pub cookies_from_browser: String,
     pub cookies_file: String,
-    pub pot_provider_url: String,
-    pub proxy: String,
 }
 
 impl Default for DesktopSettings {
@@ -31,8 +31,6 @@ impl Default for DesktopSettings {
             download_dir: default_download_dir(),
             cookies_from_browser: String::new(),
             cookies_file: String::new(),
-            pot_provider_url: String::new(),
-            proxy: String::new(),
         }
     }
 }
@@ -96,11 +94,31 @@ impl DesktopSettings {
         resolve_bundled_tool_path("deno")
     }
 
+    pub fn resolved_bgutil_pot() -> String {
+        resolve_bundled_tool_path("bgutil-pot")
+    }
+
+    pub fn resolved_ytdlp_plugin_dirs() -> PathBuf {
+        resolve_bundled_ytdlp_plugins_dir()
+    }
+
+    pub fn resolved_bgutil_pot_plugin() -> PathBuf {
+        Self::resolved_ytdlp_plugin_dirs().join(BGUTIL_POT_PLUGIN_FILENAME)
+    }
+
     pub fn temp_dir(&self) -> PathBuf {
         self.download_dir.join(WORK_SUBDIR)
     }
 
-    pub fn to_engine_config(&self) -> EngineConfig {
+    pub fn to_engine_config_with_pot(&self, auto_pot_url: Option<&str>) -> EngineConfig {
+        let effective_pot = auto_pot_url.and_then(non_empty).map(ToOwned::to_owned);
+        let plugin_dirs = Self::resolved_ytdlp_plugin_dirs();
+        let ytdlp_plugin_dirs = if plugin_dirs.is_dir() {
+            Some(plugin_dirs)
+        } else {
+            None
+        };
+
         EngineConfig {
             temp_dir: self.temp_dir(),
             ytdlp_path: Self::resolved_ytdlp(),
@@ -110,8 +128,8 @@ impl DesktopSettings {
             ytdlp: YtdlpConfig {
                 cookies_file: non_empty(&self.cookies_file).map(PathBuf::from),
                 cookies_from_browser: non_empty(&self.cookies_from_browser).map(ToOwned::to_owned),
-                pot_provider_url: non_empty(&self.pot_provider_url).map(ToOwned::to_owned),
-                proxy: non_empty(&self.proxy).map(ToOwned::to_owned),
+                pot_provider_url: effective_pot,
+                ytdlp_plugin_dirs,
                 youtube_player_clients: None,
             },
             file_ttl_seconds: None,
@@ -145,15 +163,13 @@ mod tests {
             download_dir: dl_dir.clone(),
             cookies_from_browser: "firefox".to_owned(),
             cookies_file: "/tmp/yt-cookies.txt".to_owned(),
-            pot_provider_url: "http://127.0.0.1:4416".to_owned(),
-            proxy: "http://127.0.0.1:8080".to_owned(),
         };
         cfg.save_to(&settings_file).expect("save settings");
 
         let loaded = DesktopSettings::load_from(&settings_file);
         assert_eq!(loaded, cfg);
 
-        let engine = loaded.to_engine_config();
+        let engine = loaded.to_engine_config_with_pot(Some("http://127.0.0.1:49999"));
         assert_eq!(engine.temp_dir, dl_dir.join(WORK_SUBDIR));
         assert_eq!(engine.ytdlp_path, DesktopSettings::resolved_ytdlp());
         assert_eq!(
@@ -172,9 +188,8 @@ mod tests {
         );
         assert_eq!(
             engine.ytdlp.pot_provider_url.as_deref(),
-            Some("http://127.0.0.1:4416")
+            Some("http://127.0.0.1:49999")
         );
-        assert_eq!(engine.ytdlp.proxy.as_deref(), Some("http://127.0.0.1:8080"));
         assert_eq!(engine.file_ttl_seconds, None);
         assert_eq!(engine.storage_layout, StorageLayout::DirectSave);
         assert!(!engine.compute_album_crc32);

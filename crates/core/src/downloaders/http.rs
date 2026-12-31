@@ -119,18 +119,10 @@ struct InitialProbeOutcome {
 
 impl SegmentedDownloader {
     pub fn new(config: DownloadConfig) -> Result<Self, AppError> {
-        Self::new_with_proxy(config, None)
-    }
-
-    pub fn new_with_proxy(
-        config: DownloadConfig,
-        proxy: Option<String>,
-    ) -> Result<Self, AppError> {
         let transport = TransportPool::new(TransportConfig {
             connect_timeout: config.connect_timeout,
             read_timeout: config.read_timeout,
             bulk_pool_max_idle: config.max_connections.max(16).saturating_mul(2),
-            proxy,
         })?;
         Ok(Self {
             transport,

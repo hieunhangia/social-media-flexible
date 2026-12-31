@@ -42,12 +42,11 @@ use smf_core::downloaders::SegmentedDownloader;
 use smf_core::storage::FileStorage;
 use smf_core::storage::LocalFileStorage;
 use smf_core::storage::SqliteStore;
-use smf_core::tools::BinariesStatus;
-use smf_core::tools::probe_all_binaries;
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use crate::config::DesktopSettings;
+use crate::deps::DesktopBinariesStatus;
 use crate::deps::InstallEvent;
 use crate::deps::InstallStage;
 use crate::deps::ToolId;
@@ -55,8 +54,10 @@ use crate::deps::UpdateEvent;
 use crate::deps::check_and_update_all_tools;
 use crate::deps::install_tools;
 use crate::deps::missing_required_tools;
+use crate::deps::probe_desktop_binaries;
 use crate::deps::spec_for_current_platform;
 use crate::deps::target_tools_dir;
+use crate::pot_server::PotServerHandle;
 use crate::format::detect_input_badge;
 use crate::format::format_app_error;
 use crate::format::format_bytes;
@@ -154,15 +155,15 @@ pub enum Message {
     DraftDownloadDirChanged(String),
     DraftCookiesBrowserChanged(String),
     DraftCookiesFileChanged(String),
-    DraftPotProviderUrlChanged(String),
-    DraftProxyChanged(String),
     PickDownloadFolder,
     FolderPicked(Option<PathBuf>),
     SaveSettings,
-    BinariesProbed(BinariesStatus),
+    BinariesProbed(DesktopBinariesStatus),
+    PotServerStarted(Result<PotServerHandle, String>),
     InstallMissingDeps,
     DepsInstallEvent(InstallEvent),
     CheckAllDepsUpdates,
+    DepsUpdateReady(DesktopBinariesStatus),
     DepsUpdateEvent(UpdateEvent),
     CloseRequested(window::Id),
     ReadyToExit,
@@ -173,14 +174,15 @@ pub struct DesktopApp {
     draft_download_dir: String,
     draft_cookies_browser: String,
     draft_cookies_file: String,
-    draft_pot_provider_url: String,
-    draft_proxy: String,
     settings_open: bool,
     store: SqliteStore,
     storage: Arc<LocalFileStorage>,
     manager: JobManager,
     manager_generation: u64,
-    binaries: Option<BinariesStatus>,
+    binaries: Option<DesktopBinariesStatus>,
+    pot_server: Option<PotServerHandle>,
+    auto_pot_url: Option<String>,
+    pot_server_starting: bool,
     tools_dir: Option<PathBuf>,
     deps_installing: Option<DepsInstallProgress>,
     deps_error: Option<String>,
@@ -219,6 +221,7 @@ pub fn run() -> iced::Result {
 fn build_manager(
     settings: &DesktopSettings,
     store: &SqliteStore,
+    auto_pot_url: Option<&str>,
 ) -> (Arc<LocalFileStorage>, JobManager) {
     let storage = Arc::new(LocalFileStorage::new(settings.download_dir.clone()));
     let _ = std::fs::create_dir_all(&settings.download_dir);
@@ -226,7 +229,7 @@ fn build_manager(
     let downloader = SegmentedDownloader::new(DownloadConfig::default())
         .expect("failed to initialize HTTP downloader");
     let manager = JobManager::new(
-        settings.to_engine_config(),
+        settings.to_engine_config_with_pot(auto_pot_url),
         store.clone(),
         Arc::clone(&storage) as Arc<dyn FileStorage>,
         downloader,
@@ -249,7 +252,7 @@ fn boot() -> (DesktopApp, Task<Message>) {
         ),
     };
 
-    let (storage, manager) = build_manager(&settings, &store);
+    let (storage, manager) = build_manager(&settings, &store, None);
 
     let startup_store = store.clone();
     let startup_temp = settings.temp_dir();
@@ -275,8 +278,6 @@ fn boot() -> (DesktopApp, Task<Message>) {
         draft_download_dir: settings.download_dir.display().to_string(),
         draft_cookies_browser: settings.cookies_from_browser.clone(),
         draft_cookies_file: settings.cookies_file.clone(),
-        draft_pot_provider_url: settings.pot_provider_url.clone(),
-        draft_proxy: settings.proxy.clone(),
         settings,
         settings_open: false,
         store,
@@ -284,6 +285,9 @@ fn boot() -> (DesktopApp, Task<Message>) {
         manager,
         manager_generation: 1,
         binaries: None,
+        pot_server: None,
+        auto_pot_url: None,
+        pot_server_starting: false,
         tools_dir: target_tools_dir().ok(),
         deps_installing: None,
         deps_error: None,
@@ -691,8 +695,6 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                 state.draft_download_dir = state.settings.download_dir.display().to_string();
                 state.draft_cookies_browser = state.settings.cookies_from_browser.clone();
                 state.draft_cookies_file = state.settings.cookies_file.clone();
-                state.draft_pot_provider_url = state.settings.pot_provider_url.clone();
-                state.draft_proxy = state.settings.proxy.clone();
             }
             Task::none()
         }
@@ -706,14 +708,6 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
         }
         Message::DraftCookiesFileChanged(v) => {
             state.draft_cookies_file = v;
-            Task::none()
-        }
-        Message::DraftPotProviderUrlChanged(v) => {
-            state.draft_pot_provider_url = v;
-            Task::none()
-        }
-        Message::DraftProxyChanged(v) => {
-            state.draft_proxy = v;
             Task::none()
         }
         Message::PickDownloadFolder => {
@@ -757,8 +751,6 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                 download_dir: PathBuf::from(trimmed_dir),
                 cookies_from_browser: state.draft_cookies_browser.trim().to_owned(),
                 cookies_file: state.draft_cookies_file.trim().to_owned(),
-                pot_provider_url: state.draft_pot_provider_url.trim().to_owned(),
-                proxy: state.draft_proxy.trim().to_owned(),
             };
 
             if let Err(err) = std::fs::create_dir_all(&new_settings.download_dir) {
@@ -776,7 +768,8 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                 return Task::none();
             }
 
-            let (new_storage, new_manager) = build_manager(&new_settings, &state.store);
+            let (new_storage, new_manager) =
+                build_manager(&new_settings, &state.store, state.auto_pot_url.as_deref());
             let old_manager = std::mem::replace(&mut state.manager, new_manager);
             state.storage = new_storage;
             state.settings = new_settings;
@@ -802,8 +795,68 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             ])
         }
         Message::BinariesProbed(status) => {
+            let should_start_pot = !state.shutting_down
+                && status.bgutil_pot.available
+                && status.bgutil_pot_plugin.available
+                && state.pot_server.is_none()
+                && !state.pot_server_starting
+                && state.deps_updating.is_none()
+                && state.deps_installing.is_none();
             state.binaries = Some(status);
-            Task::none()
+            if should_start_pot {
+                state.pot_server_starting = true;
+                let pot_bin = PathBuf::from(DesktopSettings::resolved_bgutil_pot());
+                Task::perform(
+                    async move { PotServerHandle::start(&pot_bin).await },
+                    Message::PotServerStarted,
+                )
+            } else {
+                Task::none()
+            }
+        }
+        Message::PotServerStarted(res) => {
+            state.pot_server_starting = false;
+            match res {
+                Ok(handle) => {
+                    if state.shutting_down || state.deps_updating.is_some() {
+                        return Task::perform(
+                            async move {
+                                handle.shutdown().await;
+                                None
+                            },
+                            |_: Option<String>| Message::ActionFinished(Ok(None)),
+                        );
+                    }
+                    let base_url = handle.base_url().to_owned();
+                    state.pot_server = Some(handle);
+                    state.auto_pot_url = Some(base_url);
+                    if !state.jobs.values().any(|j| is_active_status(j.status)) {
+                        let (new_storage, new_manager) = build_manager(
+                            &state.settings,
+                            &state.store,
+                            state.auto_pot_url.as_deref(),
+                        );
+                        let old_manager = std::mem::replace(&mut state.manager, new_manager);
+                        state.storage = new_storage;
+                        state.manager_generation = state.manager_generation.wrapping_add(1);
+                        return Task::perform(
+                            async move {
+                                old_manager.shutdown().await;
+                                None
+                            },
+                            |_: Option<String>| Message::ActionFinished(Ok(None)),
+                        );
+                    }
+                    Task::none()
+                }
+                Err(err) => {
+                    state.notice = Some(Notice {
+                        kind: NoticeKind::Error,
+                        text: format!("Không tự bật được PO Token nội bộ: {err}"),
+                    });
+                    Task::none()
+                }
+            }
         }
         Message::InstallMissingDeps => {
             if state.deps_installing.is_some() {
@@ -913,27 +966,38 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             let Some(binaries) = state.binaries.clone() else {
                 return Task::none();
             };
+            let stopped_pot = state.pot_server.take();
+            state.auto_pot_url = None;
             state.deps_updating = Some(DepsInstallProgress {
                 tool: ToolId::Ffmpeg,
                 index: 1,
                 total: ToolId::ALL.len(),
                 stage: InstallStage::Checking,
             });
-            Task::run(
-                iced::stream::channel(64, async move |mut output| {
-                    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-                    let worker = tokio::spawn(check_and_update_all_tools(binaries, tx));
-                    while let Some(event) = rx.recv().await {
-                        if output.send(event).await.is_err() {
-                            worker.abort();
-                            break;
-                        }
+            Task::perform(
+                async move {
+                    if let Some(pot) = stopped_pot {
+                        pot.shutdown().await;
                     }
-                    let _ = worker.await;
-                }),
-                Message::DepsUpdateEvent,
+                    binaries
+                },
+                Message::DepsUpdateReady,
             )
         }
+        Message::DepsUpdateReady(binaries) => Task::run(
+            iced::stream::channel(64, async move |mut output| {
+                let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+                let worker = tokio::spawn(check_and_update_all_tools(binaries, tx));
+                while let Some(event) = rx.recv().await {
+                    if output.send(event).await.is_err() {
+                        worker.abort();
+                        break;
+                    }
+                }
+                let _ = worker.await;
+            }),
+            Message::DepsUpdateEvent,
+        ),
         Message::DepsUpdateEvent(event) => match event {
             UpdateEvent::Progress {
                 tool,
@@ -1004,9 +1068,13 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             }
             state.shutting_down = true;
             let manager = state.manager.clone();
+            let pot_server = state.pot_server.take();
             Task::perform(
                 async move {
                     manager.shutdown().await;
+                    if let Some(pot) = pot_server {
+                        pot.shutdown().await;
+                    }
                 },
                 |()| Message::ReadyToExit,
             )
@@ -1104,11 +1172,13 @@ fn view_header(state: &DesktopApp) -> Element<'_, Message> {
 fn probe_binaries_task() -> Task<Message> {
     Task::perform(
         async move {
-            probe_all_binaries(
-                &DesktopSettings::resolved_ytdlp(),
-                &DesktopSettings::resolved_gallery_dl(),
-                &DesktopSettings::resolved_ffmpeg(),
-                &DesktopSettings::resolved_deno(),
+            probe_desktop_binaries(
+                DesktopSettings::resolved_ytdlp(),
+                DesktopSettings::resolved_gallery_dl(),
+                DesktopSettings::resolved_ffmpeg(),
+                DesktopSettings::resolved_deno(),
+                DesktopSettings::resolved_bgutil_pot(),
+                DesktopSettings::resolved_bgutil_pot_plugin(),
             )
             .await
         },
@@ -1217,7 +1287,7 @@ fn view_startup_checking(state: &DesktopApp) -> Element<'_, Message> {
 
 fn view_mandatory_deps_gate<'a>(
     state: &'a DesktopApp,
-    binaries: &BinariesStatus,
+    binaries: &DesktopBinariesStatus,
     missing_required: &[ToolId],
 ) -> Element<'a, Message> {
     let dest_label = state
@@ -1227,10 +1297,12 @@ fn view_mandatory_deps_gate<'a>(
         .unwrap_or_else(|| "thư mục tools cạnh file chạy".to_owned());
 
     let tool_entries = [
-        (ToolId::Ffmpeg, binaries.ffmpeg.available),
-        (ToolId::YtDlp, binaries.yt_dlp.available),
-        (ToolId::GalleryDl, binaries.gallery_dl.available),
-        (ToolId::Deno, binaries.deno.available),
+        (ToolId::Ffmpeg, binaries.core.ffmpeg.available),
+        (ToolId::YtDlp, binaries.core.yt_dlp.available),
+        (ToolId::GalleryDl, binaries.core.gallery_dl.available),
+        (ToolId::Deno, binaries.core.deno.available),
+        (ToolId::BgutilPot, binaries.bgutil_pot.available),
+        (ToolId::BgutilPotPlugin, binaries.bgutil_pot_plugin.available),
     ];
 
     let mut status_list = column![].spacing(6);
@@ -1359,22 +1431,6 @@ fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
     ]
     .spacing(10);
 
-    let yt_grid_2 = row![
-        labeled_input(
-            "PO Token URL (tuỳ chọn, cho YouTube)",
-            "http://127.0.0.1:4416",
-            &state.draft_pot_provider_url,
-            Message::DraftPotProviderUrlChanged,
-        ),
-        labeled_input(
-            "Proxy (tuỳ chọn)",
-            "http://user:pass@host:port",
-            &state.draft_proxy,
-            Message::DraftProxyChanged,
-        ),
-    ]
-    .spacing(10);
-
     let panel = column![
         text("Cài đặt ứng dụng cục bộ (không cần API token)").size(15),
         text("Thư mục lưu file tải về").size(12).color(TEXT_MUTED),
@@ -1383,9 +1439,8 @@ fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
             .size(12)
             .color(TEXT_MUTED),
         yt_grid_1,
-        yt_grid_2,
         row![
-            text("Lưu ý: Các công cụ yt-dlp, ffmpeg, gallery-dl, deno được quản lý trong thư mục tools cạnh file chạy.")
+            text("Lưu ý: Các công cụ yt-dlp, ffmpeg, gallery-dl, deno, bgutil-pot và plugin được quản lý trong thư mục tools cạnh file chạy.")
                 .size(12)
                 .color(TEXT_MUTED),
             iced::widget::space::horizontal(),

@@ -29,7 +29,6 @@ use crate::downloaders::PhaseCallback;
 use crate::downloaders::ProgressCallback;
 use crate::downloaders::safe_url_host;
 use crate::downloaders::transport::TransportPool;
-use crate::downloaders::transport::is_http_proxy_url;
 use crate::extractors::cookies::EphemeralCookieFile;
 use crate::extractors::cookies::build_cookie_header_for_url;
 use crate::extractors::cookies::extract_url_host;
@@ -72,7 +71,7 @@ pub struct YtdlpConfig {
     pub cookies_file: Option<PathBuf>,
     pub cookies_from_browser: Option<String>,
     pub pot_provider_url: Option<String>,
-    pub proxy: Option<String>,
+    pub ytdlp_plugin_dirs: Option<PathBuf>,
     pub youtube_player_clients: Option<String>,
 }
 
@@ -84,8 +83,8 @@ pub struct YtdlpArgOptions<'a> {
     pub impersonate: bool,
     pub force_ipv4: bool,
     pub pot_provider_url: Option<&'a str>,
+    pub plugin_dirs: Option<&'a Path>,
     pub youtube_player_clients: Option<&'a str>,
-    pub proxy: Option<&'a str>,
 }
 
 pub fn build_ytdlp_inspect_args(source_url: &str, opts: &YtdlpArgOptions<'_>) -> Vec<OsString> {
@@ -109,12 +108,8 @@ pub fn build_ytdlp_inspect_args(source_url: &str, opts: &YtdlpArgOptions<'_>) ->
     }
 
     if is_youtube {
+        push_plugin_dirs_arg(&mut args, opts.plugin_dirs);
         push_youtube_extractor_args(&mut args, opts.pot_provider_url, opts.youtube_player_clients);
-    }
-
-    if let Some(proxy) = trimmed_non_empty(opts.proxy) {
-        args.push(OsString::from("--proxy"));
-        args.push(OsString::from(proxy));
     }
 
     if opts.impersonate && !is_youtube {
@@ -194,12 +189,8 @@ pub fn build_ytdlp_args(source_url: &str, opts: &YtdlpArgOptions<'_>) -> Vec<OsS
     }
 
     if is_youtube {
+        push_plugin_dirs_arg(&mut args, opts.plugin_dirs);
         push_youtube_extractor_args(&mut args, opts.pot_provider_url, opts.youtube_player_clients);
-    }
-
-    if let Some(proxy) = trimmed_non_empty(opts.proxy) {
-        args.push(OsString::from("--proxy"));
-        args.push(OsString::from(proxy));
     }
 
     if opts.impersonate && !is_youtube {
@@ -281,12 +272,8 @@ pub fn build_ytdlp_download_args_with_selection(
     }
 
     if is_youtube {
+        push_plugin_dirs_arg(&mut args, opts.plugin_dirs);
         push_youtube_extractor_args(&mut args, opts.pot_provider_url, opts.youtube_player_clients);
-    }
-
-    if let Some(proxy) = trimmed_non_empty(opts.proxy) {
-        args.push(OsString::from("--proxy"));
-        args.push(OsString::from(proxy));
     }
 
     if opts.impersonate && !is_youtube {
@@ -412,20 +399,10 @@ pub async fn extract_with_ytdlp(
 
     let platform = detect_platform(source_url);
     let is_youtube = platform == Platform::Youtube;
-    let has_proxy = ytdlp_cfg
-        .proxy
-        .as_deref()
-        .is_some_and(|p| !p.trim().is_empty());
-    let has_non_http_proxy = ytdlp_cfg
-        .proxy
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .is_some_and(|p| !is_http_proxy_url(p));
     let host = safe_url_host(source_url);
     let hint_impersonate = !is_youtube && transport.is_some_and(|t| t.host_needs_impersonate(host));
     let has_request_cookies = cookies.is_some_and(|c| !c.is_empty());
-    let force_ipv4 = is_youtube && !has_proxy;
+    let force_ipv4 = is_youtube;
 
     let (cookie_file, cookies_from_browser) = resolve_cookie_source(cookies, ytdlp_cfg)?;
     let cookie_path = cookie_file.as_ref().map(EphemeralCookieFile::path);
@@ -437,18 +414,15 @@ pub async fn extract_with_ytdlp(
         impersonate: hint_impersonate,
         force_ipv4,
         pot_provider_url: ytdlp_cfg.pot_provider_url.as_deref(),
+        plugin_dirs: ytdlp_cfg.ytdlp_plugin_dirs.as_deref(),
         youtube_player_clients: ytdlp_cfg.youtube_player_clients.as_deref(),
-        proxy: ytdlp_cfg.proxy.as_deref(),
     };
 
     let mut impersonate_available = true;
 
-    // Attempt 1: run with configured options (force IPv4 for direct YouTube; cached impersonate for others).
+    // Attempt 1: run with configured options (force IPv4 for YouTube; cached impersonate for others).
     let mut last_err = match run_ytdlp_once(ytdlp_path, source_url, &base_opts, &cancel).await {
-        Ok(mut res) => {
-            mark_proxied_ip_bound_items(&mut res, platform, has_non_http_proxy);
-            return Ok(res);
-        }
+        Ok(res) => return Ok(res),
         Err(err) => err,
     };
 
@@ -464,10 +438,7 @@ pub async fn extract_with_ytdlp(
             ..base_opts.clone()
         };
         match run_ytdlp_once(ytdlp_path, source_url, &plain_opts, &cancel).await {
-            Ok(mut res) => {
-                mark_proxied_ip_bound_items(&mut res, platform, has_non_http_proxy);
-                return Ok(res);
-            }
+            Ok(res) => return Ok(res),
             Err(err) => last_err = err,
         }
     }
@@ -483,10 +454,7 @@ pub async fn extract_with_ytdlp(
             ..base_opts.clone()
         };
         match run_ytdlp_once(ytdlp_path, source_url, &retry_opts, &cancel).await {
-            Ok(mut res) => {
-                mark_proxied_ip_bound_items(&mut res, platform, has_non_http_proxy);
-                return Ok(res);
-            }
+            Ok(res) => return Ok(res),
             Err(err) => last_err = err,
         }
     }
@@ -504,11 +472,10 @@ pub async fn extract_with_ytdlp(
             ..base_opts.clone()
         };
         match run_ytdlp_once(ytdlp_path, source_url, &imp_opts, &cancel).await {
-            Ok(mut res) => {
+            Ok(res) => {
                 if let Some(t) = transport {
                     t.mark_host_needs_impersonate(host);
                 }
-                mark_proxied_ip_bound_items(&mut res, platform, has_non_http_proxy);
                 return Ok(res);
             }
             Err(AppError::ExternalTool(ref imp_msg))
@@ -535,13 +502,12 @@ pub async fn extract_with_ytdlp(
             ..base_opts.clone()
         };
         match run_ytdlp_once(ytdlp_path, source_url, &cookieless_opts, &cancel).await {
-            Ok(mut res) => {
+            Ok(res) => {
                 if impersonate_available
                     && let Some(t) = transport
                 {
                     t.mark_host_needs_impersonate(host);
                 }
-                mark_proxied_ip_bound_items(&mut res, platform, has_non_http_proxy);
                 return Ok(res);
             }
             Err(AppError::ExternalTool(ref imp_msg))
@@ -555,11 +521,8 @@ pub async fn extract_with_ytdlp(
                     impersonate: false,
                     ..base_opts
                 };
-                let mut res =
-                    run_ytdlp_once(ytdlp_path, source_url, &plain_cookieless_opts, &cancel)
-                        .await?;
-                mark_proxied_ip_bound_items(&mut res, platform, has_non_http_proxy);
-                return Ok(res);
+                return run_ytdlp_once(ytdlp_path, source_url, &plain_cookieless_opts, &cancel)
+                    .await;
             }
             Err(err) => return Err(err),
         }
@@ -628,11 +591,7 @@ pub async fn download_with_ytdlp_native_with_selection(
     })?;
 
     let is_youtube = detect_platform(source_url) == Platform::Youtube;
-    let has_proxy = ytdlp_cfg
-        .proxy
-        .as_deref()
-        .is_some_and(|p| !p.trim().is_empty());
-    let force_ipv4 = is_youtube && !has_proxy;
+    let force_ipv4 = is_youtube;
 
     let (cookie_file, cookies_from_browser) = resolve_cookie_source(cookies, ytdlp_cfg)?;
     let cookie_path = cookie_file.as_ref().map(EphemeralCookieFile::path);
@@ -644,8 +603,8 @@ pub async fn download_with_ytdlp_native_with_selection(
         impersonate: false,
         force_ipv4,
         pot_provider_url: ytdlp_cfg.pot_provider_url.as_deref(),
+        plugin_dirs: ytdlp_cfg.ytdlp_plugin_dirs.as_deref(),
         youtube_player_clients: ytdlp_cfg.youtube_player_clients.as_deref(),
-        proxy: ytdlp_cfg.proxy.as_deref(),
     };
 
     let first_res = run_ytdlp_download_once(
@@ -1036,26 +995,19 @@ fn resolve_cookie_source<'a>(
     Ok((None, trimmed_non_empty(ytdlp_cfg.cookies_from_browser.as_deref())))
 }
 
-fn mark_proxied_ip_bound_items(
-    res: &mut ExtractionResult,
-    platform: Platform,
-    has_non_http_proxy: bool,
-) {
-    // Only force native yt-dlp when using a non-HTTP (e.g. SOCKS) proxy; HTTP/HTTPS proxies
-    // are executed directly by the multi-connection Rust downloader in JobManager.
-    if matches!(platform, Platform::Youtube | Platform::Tiktok) && has_non_http_proxy {
-        for item in &mut res.items {
-            item.requires_ytdlp_downloader = true;
-        }
-    }
-}
-
 fn format_js_runtime(deno_path: &str) -> String {
     let deno_trimmed = deno_path.trim();
     if deno_trimmed.is_empty() || deno_trimmed == "deno" {
         "deno".to_owned()
     } else {
         format!("deno:{deno_trimmed}")
+    }
+}
+
+fn push_plugin_dirs_arg(args: &mut Vec<OsString>, plugin_dirs: Option<&Path>) {
+    if let Some(dir) = plugin_dirs.filter(|p| !p.as_os_str().is_empty()) {
+        args.push(OsString::from("--plugin-dirs"));
+        args.push(dir.as_os_str().to_os_string());
     }
 }
 
@@ -2168,14 +2120,10 @@ pub async fn inspect_with_ytdlp(
 
     let platform = detect_platform(source_url);
     let is_youtube = platform == Platform::Youtube;
-    let has_proxy = ytdlp_cfg
-        .proxy
-        .as_deref()
-        .is_some_and(|p| !p.trim().is_empty());
     let host = safe_url_host(source_url);
     let hint_impersonate = !is_youtube && transport.is_some_and(|t| t.host_needs_impersonate(host));
     let has_request_cookies = cookies.is_some_and(|c| !c.is_empty());
-    let force_ipv4 = is_youtube && !has_proxy;
+    let force_ipv4 = is_youtube;
 
     let (cookie_file, cookies_from_browser) = resolve_cookie_source(cookies, ytdlp_cfg)?;
     let cookie_path = cookie_file.as_ref().map(EphemeralCookieFile::path);
@@ -2187,8 +2135,8 @@ pub async fn inspect_with_ytdlp(
         impersonate: hint_impersonate,
         force_ipv4,
         pot_provider_url: ytdlp_cfg.pot_provider_url.as_deref(),
+        plugin_dirs: ytdlp_cfg.ytdlp_plugin_dirs.as_deref(),
         youtube_player_clients: ytdlp_cfg.youtube_player_clients.as_deref(),
-        proxy: ytdlp_cfg.proxy.as_deref(),
     };
 
     let mut impersonate_available = true;
