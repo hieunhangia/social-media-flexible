@@ -15,12 +15,16 @@ import {
   buildCapturePayload,
   buildCaptureRedirectUrl,
   buildDesktopCaptureCode,
+  computeAudioBitrateKbps,
   computeRouteKey,
+  computeVideoQualityP,
   decodeBase64Url,
   detectPlatform,
   encodeBase64Url,
   filterCookiesForPlatform,
   formatBytesCompact,
+  formatMediaDisplayName,
+  formatMediaQuality,
   getCookieQueryTarget,
   isAllowedRedirectUrl,
   isOwnAppUrl,
@@ -61,6 +65,58 @@ test("detectPlatform, isYoutubeUrl, computeRouteKey, and formatBytesCompact", ()
   assert.equal(formatBytesCompact(0), "");
   assert.equal(formatBytesCompact(1536), "1.50 KB");
   assert.equal(formatBytesCompact(25 * 1024 * 1024), "25.0 MB");
+
+  assert.equal(computeVideoQualityP(1920, 1080), 1080);
+  assert.equal(computeVideoQualityP(1080, 1920), 1080);
+  assert.equal(computeVideoQualityP(720, 1280), 720);
+  assert.equal(computeVideoQualityP(1080, 1080), 1080);
+  assert.equal(computeVideoQualityP(0, 720), 720);
+  assert.equal(computeVideoQualityP(32, 32), 0);
+  assert.equal(computeVideoQualityP(0, 0), 0);
+
+  assert.equal(computeAudioBitrateKbps({ bitrateKbps: 128.4 }), 128);
+  assert.equal(computeAudioBitrateKbps({ sizeBytes: 1_600_000, durationSec: 100 }), 128);
+  assert.equal(computeAudioBitrateKbps({ bitrateKbps: 3 }), 0);
+  assert.equal(computeAudioBitrateKbps({ sizeBytes: 1000, durationSec: 0 }), 0);
+
+  assert.deepEqual(formatMediaQuality({ media_kind: "video", width: 1080, height: 1920 }), {
+    text: "1080p",
+    kind: "video",
+  });
+  assert.deepEqual(formatMediaQuality({ media_kind: "audio", bitrate_kbps: 320 }), {
+    text: "320Kbps",
+    kind: "audio",
+  });
+  assert.deepEqual(
+    formatMediaQuality({ media_kind: "audio", size_bytes: 1_600_000, duration_sec: 100 }),
+    { text: "128Kbps", kind: "audio" },
+  );
+  assert.equal(formatMediaQuality({ media_kind: "image", width: 1080, height: 1080 }), null);
+  assert.equal(formatMediaQuality({ media_kind: "unknown", width: 1080, height: 1920 }), null);
+
+  assert.equal(
+    formatMediaDisplayName({ media_kind: "video", label: "1080p MP4 Video" }, "1080p"),
+    "MP4 Video",
+  );
+  assert.equal(
+    formatMediaDisplayName({ media_kind: "video", label: "1080p HD+AUDIO" }, "1080p"),
+    "HD+AUDIO",
+  );
+  assert.equal(
+    formatMediaDisplayName({ media_kind: "audio", label: "128Kbps MP3 Audio" }, "128Kbps"),
+    "MP3 Audio",
+  );
+  assert.equal(
+    formatMediaDisplayName({ media_kind: "video", label: "1080p" }, "1080p"),
+    "Video",
+  );
+  assert.equal(
+    formatMediaDisplayName(
+      { media_kind: "video", filename_hint: "1080p clip.mp4", label: "1080p MP4 Video" },
+      "1080p",
+    ),
+    "1080p clip.mp4",
+  );
 });
 
 test("Base64URL round-trip handles Vietnamese UTF-8, emoji, and large payloads", () => {
@@ -221,12 +277,24 @@ test("manifest.json satisfies MV3 toolbar-only sniffer schema with zero page ove
     "https://*.tiktok.com/*",
   ]);
 
+  const manifestHookScript = manifest.content_scripts.find(
+    (entry) => entry.world === "MAIN" && entry.js?.includes("manifest-hook.js"),
+  );
+  assert.ok(manifestHookScript);
+  assert.equal(manifestHookScript.run_at, "document_start");
+  assert.equal(manifestHookScript.all_frames, true);
+  assert.deepEqual(manifestHookScript.matches, ["http://*/*", "https://*/*"]);
+  assert.deepEqual(manifestHookScript.exclude_matches, [
+    "https://social-media-flexible.hieunhangia.dpdns.org/*",
+  ]);
+
   const isolatedScript = manifest.content_scripts.find(
     (entry) => entry.world === "ISOLATED" && entry.js?.includes("content.js"),
   );
   assert.ok(isolatedScript);
   assert.equal(isolatedScript.css, undefined);
   assert.equal(isolatedScript.run_at, "document_idle");
+  assert.equal(isolatedScript.all_frames, true);
   assert.deepEqual(isolatedScript.matches, ["http://*/*", "https://*/*"]);
   assert.deepEqual(isolatedScript.exclude_matches, [
     "https://social-media-flexible.hieunhangia.dpdns.org/*",
@@ -277,6 +345,8 @@ test("build-extension.mjs outputs clean Chromium and Firefox MV3 packages withou
     assert.ok(chromiumFiles.includes("popup.js"));
     assert.ok(chromiumFiles.includes("popup.css"));
     assert.ok(chromiumFiles.includes("media-sniffer.js"));
+    assert.ok(chromiumFiles.includes("media-quality.js"));
+    assert.ok(chromiumFiles.includes("manifest-hook.js"));
 
     const chromiumManifest = JSON.parse(
       readFileSync(path.join(result.chromiumDir, "manifest.json"), "utf8"),

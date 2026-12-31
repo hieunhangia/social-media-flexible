@@ -31,9 +31,23 @@
       "exclude_matches": [
         "https://social-media-flexible.hieunhangia.dpdns.org/*"
       ],
+      "js": ["manifest-hook.js"],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "exclude_matches": [
+        "https://social-media-flexible.hieunhangia.dpdns.org/*"
+      ],
       "js": ["content.js"],
       "world": "ISOLATED",
-      "run_at": "document_idle"
+      "run_at": "document_idle",
+      "all_frames": true
     }
   ],
   "web_accessible_resources": [

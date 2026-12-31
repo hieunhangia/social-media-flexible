@@ -1,4 +1,4 @@
-import { isHttpUrl } from "./shared.js";
+import { computeVideoQualityP, isHttpUrl } from "./shared.js";
 
 const MAX_WALK_DEPTH = 32;
 const MIN_IMAGE_DIM = 200;
@@ -184,10 +184,11 @@ function buildCandidate({
   const validAudio = audioUrl && isHttpUrl(audioUrl) ? audioUrl : null;
   const w = toPositiveInt(width);
   const h = toPositiveInt(height);
+  const qualityP = computeVideoQualityP(w, h);
   const computedLabel =
     label ||
     (mediaKind === "video"
-      ? `${h > 0 ? `${h}p` : "Video"}${validAudio ? " HD+AUDIO" : ""}`
+      ? `${qualityP > 0 ? `${qualityP}p` : "Video"}${validAudio ? " HD+AUDIO" : ""}`
       : w > 0 && h > 0
         ? `${w}×${h}`
         : "Image");
@@ -202,6 +203,9 @@ function buildCandidate({
     width: w,
     height: h,
     size_bytes: 0,
+    bitrate_kbps: 0,
+    duration_sec: 0,
+    quality_source: mediaKind === "video" && qualityP > 0 ? "metadata" : "",
     mime_type: null,
     qualityScore: Number.isFinite(qualityScore) ? qualityScore : 0,
     filename_hint:
@@ -278,7 +282,8 @@ function extractFacebookNode(node, out) {
       const parsed = parseDashManifest(node[dashField]);
       if (parsed) {
         const qualityScore = (parsed.height || 720) * 1000 + (parsed.audioUrl ? 500000 : 0);
-        const label = `${parsed.height > 0 ? `${parsed.height}p` : "DASH"}${parsed.audioUrl ? " HD+AUDIO" : ""}`;
+        const qualityP = computeVideoQualityP(parsed.width, parsed.height);
+        const label = `${qualityP > 0 ? `${qualityP}p` : "DASH"}${parsed.audioUrl ? " HD+AUDIO" : ""}`;
         pushCandidate(
           out,
           buildCandidate({
@@ -303,7 +308,8 @@ function extractFacebookNode(node, out) {
       const parsed = parseDashManifest(item.manifest_xml);
       if (parsed) {
         const qualityScore = (parsed.height || 720) * 1000 + (parsed.audioUrl ? 500000 : 0);
-        const label = `${parsed.height > 0 ? `${parsed.height}p` : "DASH"}${parsed.audioUrl ? " HD+AUDIO" : ""}`;
+        const qualityP = computeVideoQualityP(parsed.width, parsed.height);
+        const label = `${qualityP > 0 ? `${qualityP}p` : "DASH"}${parsed.audioUrl ? " HD+AUDIO" : ""}`;
         pushCandidate(
           out,
           buildCandidate({
@@ -435,6 +441,7 @@ function extractInstagramNode(node, out) {
     if (best) {
       const qualityScore =
         (best.height || 720) * 1000 + Math.min(200000, Math.floor(best.bandwidth / 1000));
+      const bestQualityP = computeVideoQualityP(best.width, best.height);
       pushCandidate(
         out,
         buildCandidate({
@@ -443,7 +450,7 @@ function extractInstagramNode(node, out) {
           width: best.width,
           height: best.height,
           qualityScore,
-          label: best.height > 0 ? `${best.height}p Video` : "Video",
+          label: bestQualityP > 0 ? `${bestQualityP}p Video` : "Video",
         }),
       );
     }
@@ -534,6 +541,7 @@ function extractInstagramNode(node, out) {
   if (isHttpUrl(node.video_url) && !Array.isArray(node.video_versions)) {
     const width = toPositiveInt(node.dimensions?.width);
     const height = toPositiveInt(node.dimensions?.height);
+    const qualityP = computeVideoQualityP(width, height);
     pushCandidate(
       out,
       buildCandidate({
@@ -542,7 +550,7 @@ function extractInstagramNode(node, out) {
         width,
         height,
         qualityScore: (height || 720) * 1000 + 100000,
-        label: height > 0 ? `${height}p Video` : "Video",
+        label: qualityP > 0 ? `${qualityP}p Video` : "Video",
       }),
     );
   }
@@ -570,6 +578,7 @@ function extractTiktokNode(node, out) {
     if (best) {
       const qualityScore =
         (best.height || 720) * 1000 + Math.min(450000, Math.floor(best.bitrate / 10000));
+      const bestQualityP = computeVideoQualityP(best.width, best.height);
       pushCandidate(
         out,
         buildCandidate({
@@ -578,7 +587,7 @@ function extractTiktokNode(node, out) {
           width: best.width,
           height: best.height,
           qualityScore,
-          label: best.height > 0 ? `${best.height}p Video` : "HD Video",
+          label: bestQualityP > 0 ? `${bestQualityP}p Video` : "HD Video",
         }),
       );
     }
@@ -590,6 +599,7 @@ function extractTiktokNode(node, out) {
   if (chosenUrl) {
     const width = toPositiveInt(node.width);
     const height = toPositiveInt(node.height);
+    const qualityP = computeVideoQualityP(width, height);
     pushCandidate(
       out,
       buildCandidate({
@@ -599,11 +609,11 @@ function extractTiktokNode(node, out) {
         height,
         qualityScore: (height || 720) * 1000 + (playUrl ? 100000 : 50000),
         label: playUrl
-          ? height > 0
-            ? `${height}p Play`
+          ? qualityP > 0
+            ? `${qualityP}p Play`
             : "Video"
-          : height > 0
-            ? `${height}p Download`
+          : qualityP > 0
+            ? `${qualityP}p Download`
             : "Video (DL)",
       }),
     );

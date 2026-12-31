@@ -115,6 +115,8 @@ test("extractMediaFromJsonText(facebook) parses for(;;); prefix, NDJSON, DASH, H
   assert.equal(dash.audio_url, "https://video.fbcdn.net/dash_a.m4a?e=1&s=2");
   assert.equal(dash.qualityScore, 1280 * 1000 + 500000);
   assert.equal(dash.delivery, "direct_http");
+  assert.equal(dash.label, "720p HD+AUDIO");
+  assert.equal(dash.quality_source, "metadata");
 
   const hd = items.find((c) => c.url === "https://video.fbcdn.net/hd.mp4?sig=hd");
   const sd = items.find((c) => c.url === "https://video.fbcdn.net/sd.mp4?sig=sd");
@@ -230,6 +232,8 @@ test("extractMediaFromJsonText(facebook) parses 2025-2026 videoDeliveryResponseF
   assert.ok(dash, "missing dash_manifests candidate");
   assert.equal(dash.audio_url, "https://video.fbcdn.net/vdr_audio.m4a?e=1&s=2");
   assert.equal(dash.qualityScore, 1920 * 1000 + 500000);
+  assert.equal(dash.label, "1080p HD+AUDIO");
+  assert.equal(dash.quality_source, "metadata");
   assert.ok(hd, "missing progressive HD candidate");
   assert.equal(hd.label, "HD Video");
   assert.equal(hd.qualityScore, 720 * 1000 + 150000);
@@ -342,7 +346,10 @@ test("extractMediaFromJsonText(tiktok) picks highest bitrateInfo, prefers playAd
   });
 
   const items = extractMediaFromJsonText("tiktok", payload);
-  assert.ok(items.some((c) => c.url === "https://v16.tiktokcdn.com/best.mp4?tk=1"));
+  const bestTt = items.find((c) => c.url === "https://v16.tiktokcdn.com/best.mp4?tk=1");
+  assert.ok(bestTt);
+  assert.equal(bestTt.label, "1080p Video");
+  assert.equal(bestTt.quality_source, "metadata");
   assert.equal(items.some((c) => c.url.includes("low.mp4")), false);
   assert.ok(items.some((c) => c.url === "https://v16.tiktokcdn.com/play.mp4"));
   assert.equal(items.some((c) => c.url.includes("download.mp4")), false);

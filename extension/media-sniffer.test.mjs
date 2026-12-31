@@ -3,6 +3,8 @@ import test from "node:test";
 
 import {
   classifyNetworkResponse,
+  extractAudioBitrateHint,
+  extractVideoResolutionHint,
   isGooglevideoUrl,
   mergeMediaCandidates,
   normalizeSniffedMediaUrl,
@@ -249,4 +251,216 @@ test("mergeMediaCandidates enriches paired HD+AUDIO with network size_bytes with
   assert.equal(merged[0].mime_type, "video/mp4");
   assert.equal(merged[0].referer, "https://www.facebook.com/reel/1");
   assert.equal(merged[1].url, "https://cdn.example.com/master.m3u8");
+});
+
+test("extractVideoResolutionHint and extractAudioBitrateHint parse reliable hints and avoid false positives", () => {
+  assert.deepEqual(extractVideoResolutionHint("https://cdn.example.com/1920x1080/video.mp4"), {
+    width: 1920,
+    height: 1080,
+  });
+  assert.deepEqual(extractVideoResolutionHint("https://cdn.example.com/clips/720p.mp4"), {
+    width: 0,
+    height: 720,
+  });
+  assert.deepEqual(extractVideoResolutionHint("https://cdn.example.com/v.mp4?quality=1080p"), {
+    width: 0,
+    height: 1080,
+  });
+  const efg = btoa(JSON.stringify({ vencode_tag: "dash_vp9-basic-gen2_720p" }));
+  assert.deepEqual(
+    extractVideoResolutionHint(`https://video.fbcdn.net/v/t42/clip.mp4?efg=${encodeURIComponent(efg)}`),
+    { width: 0, height: 720 },
+  );
+  // Bare numeric path segment is NOT treated as resolution
+  assert.deepEqual(extractVideoResolutionHint("https://cdn.example.com/posts/720/video.mp4"), {
+    width: 0,
+    height: 0,
+  });
+
+  assert.equal(extractAudioBitrateHint("https://cdn.example.com/track_320kbps.mp3"), 320);
+  assert.equal(extractAudioBitrateHint("https://cdn.example.com/audio-128k.m4a"), 128);
+  assert.equal(extractAudioBitrateHint("https://cdn.example.com/track.mp3?abr=192"), 192);
+  assert.equal(extractAudioBitrateHint("https://cdn.example.com/track.m4a?bitrate=128000"), 128);
+  assert.equal(extractAudioBitrateHint("https://cdn.example.com/track.mp3"), 0);
+});
+
+test("classifyNetworkResponse populates bitrate_kbps and quality_source", () => {
+  const audio = classifyNetworkResponse({
+    url: "https://cdn.example.com/song_192kbps.mp3",
+    statusCode: 200,
+    responseHeaders: [
+      { name: "Content-Type", value: "audio/mpeg" },
+      { name: "Content-Length", value: "4000000" },
+    ],
+  });
+  assert.equal(audio.type, "media");
+  assert.equal(audio.candidate.bitrate_kbps, 192);
+  assert.equal(audio.candidate.quality_source, "hint");
+
+  const video = classifyNetworkResponse({
+    url: "https://cdn.example.com/720p/video.mp4",
+    statusCode: 200,
+    responseHeaders: [
+      { name: "Content-Type", value: "video/mp4" },
+      { name: "Content-Length", value: "8000000" },
+    ],
+  });
+  assert.equal(video.type, "media");
+  assert.equal(video.candidate.height, 720);
+  assert.equal(video.candidate.quality_source, "hint");
+});
+
+test("mergeMediaCandidates honors probe confidence, derives audio bitrate, and upgrades audio manifests", () => {
+  // Probed dimensions overwrite higher URL hint
+  const probedOverHint = mergeMediaCandidates(
+    [
+      {
+        media_kind: "video",
+        delivery: "direct_http",
+        url: "https://cdn.example.com/1080p/clip.mp4",
+        width: 0,
+        height: 1080,
+        quality_source: "hint",
+        label: "1080p MP4 Video",
+        qualityScore: 700_000,
+      },
+    ],
+    [
+      {
+        media_kind: "video",
+        delivery: "direct_http",
+        url: "https://cdn.example.com/1080p/clip.mp4",
+        width: 1280,
+        height: 720,
+        quality_source: "probe",
+        label: "MP4 Video",
+        qualityScore: 700_000,
+      },
+    ],
+  );
+  assert.equal(probedOverHint[0].width, 1280);
+  assert.equal(probedOverHint[0].height, 720);
+  assert.equal(probedOverHint[0].quality_source, "probe");
+
+  // Audio size_bytes + DOM duration_sec derives bitrate_kbps
+  const derivedAudio = mergeMediaCandidates(
+    [
+      {
+        media_kind: "audio",
+        delivery: "direct_http",
+        url: "https://cdn.example.com/podcast.mp3",
+        size_bytes: 1_600_000,
+        duration_sec: 0,
+        bitrate_kbps: 0,
+        qualityScore: 500_000,
+      },
+    ],
+    [
+      {
+        media_kind: "audio",
+        delivery: "direct_http",
+        url: "https://cdn.example.com/podcast.mp3",
+        size_bytes: 0,
+        duration_sec: 100,
+        bitrate_kbps: 0,
+        qualityScore: 520_000,
+      },
+    ],
+  );
+  assert.equal(derivedAudio[0].bitrate_kbps, 128);
+
+  // Audio-only probe upgrades provisional video manifest to audio
+  const upgradedManifest = mergeMediaCandidates(
+    [
+      {
+        media_kind: "video",
+        delivery: "manifest_ffmpeg",
+        stream_type: "hls",
+        url: "https://cdn.example.com/audio.m3u8",
+        width: 0,
+        height: 0,
+        label: "HLS Stream (.m3u8)",
+        qualityScore: 900_000,
+      },
+    ],
+    [
+      {
+        media_kind: "audio",
+        delivery: "manifest_ffmpeg",
+        stream_type: "hls",
+        url: "https://cdn.example.com/audio.m3u8",
+        width: 0,
+        height: 0,
+        bitrate_kbps: 128,
+        quality_source: "probe",
+        qualityScore: 900_000,
+      },
+    ],
+  );
+  assert.equal(upgradedManifest[0].media_kind, "audio");
+  assert.equal(upgradedManifest[0].label, "HLS Audio (.m3u8)");
+  assert.equal(upgradedManifest[0].bitrate_kbps, 128);
+});
+
+test("classifyNetworkResponse and mergeMediaCandidates preserve frame_id and rank player below hint/metadata/probe", () => {
+  const hls = classifyNetworkResponse({
+    url: "https://rr3---sn-8pxuuxa-i5ozr.gooqlevideo.com/manifest-s1/01003.vl",
+    statusCode: 200,
+    responseHeaders: [{ name: "Content-Type", value: "application/mpegurl" }],
+    frameId: 42,
+  });
+  assert.equal(hls.type, "media");
+  assert.equal(hls.candidate.frame_id, 42);
+
+  // hint overrides player
+  const hintOverPlayer = mergeMediaCandidates(
+    [
+      {
+        media_kind: "video",
+        delivery: "manifest_ffmpeg",
+        stream_type: "hls",
+        url: "https://rr3---sn-8pxuuxa-i5ozr.gooqlevideo.com/manifest-s1/01003.vl",
+        width: 640,
+        height: 360,
+        quality_source: "player",
+        frame_id: 42,
+        qualityScore: 900_000,
+      },
+    ],
+    [
+      {
+        media_kind: "video",
+        delivery: "manifest_ffmpeg",
+        stream_type: "hls",
+        url: "https://rr3---sn-8pxuuxa-i5ozr.gooqlevideo.com/manifest-s1/01003.vl",
+        width: 0,
+        height: 720,
+        quality_source: "hint",
+        frame_id: -1,
+        qualityScore: 900_000,
+      },
+    ],
+  );
+  assert.equal(hintOverPlayer[0].height, 720);
+  assert.equal(hintOverPlayer[0].quality_source, "hint");
+  assert.equal(hintOverPlayer[0].frame_id, 42);
+
+  // probe overrides hint
+  const probeOverHint = mergeMediaCandidates(hintOverPlayer, [
+    {
+      media_kind: "video",
+      delivery: "manifest_ffmpeg",
+      stream_type: "hls",
+      url: "https://rr3---sn-8pxuuxa-i5ozr.gooqlevideo.com/manifest-s1/01003.vl",
+      width: 1920,
+      height: 1080,
+      quality_source: "probe",
+      frame_id: -1,
+      qualityScore: 900_000,
+    },
+  ]);
+  assert.equal(probeOverHint[0].width, 1920);
+  assert.equal(probeOverHint[0].height, 1080);
+  assert.equal(probeOverHint[0].quality_source, "probe");
+  assert.equal(probeOverHint[0].frame_id, 42);
 });

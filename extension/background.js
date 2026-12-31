@@ -1,20 +1,43 @@
 import { ext, sessionGet, sessionRemove, sessionSet } from "./browser-api.js";
-import { classifyNetworkResponse, mergeMediaCandidates } from "./media-sniffer.js";
+import {
+  extractHlsVariantQualities,
+  needsQualityProbe,
+  parseDashManifestQuality,
+  parseHlsManifestQuality,
+  probeMediaQuality,
+} from "./media-quality.js";
+import {
+  classifyNetworkResponse,
+  mergeMediaCandidates,
+  normalizeSniffedMediaUrl,
+} from "./media-sniffer.js";
 import {
   TAB_STORE_PREFIX,
   WEB_APP_ORIGIN,
   computeRouteKey,
+  computeVideoQualityP,
   isAllowedRedirectUrl,
   isHttpUrl,
   isOwnAppUrl,
 } from "./shared.js";
 
 const PENDING_HEADER_TTL_MS = 60_000;
+const PROBE_CACHE_TTL_MS = 10 * 60_000;
+const PROBE_FAIL_TTL_MS = 15_000;
+const MAX_PROBE_CACHE_SIZE = 250;
+const MAX_PRE_PARSED_HLS = 100;
+const MAX_CONCURRENT_PROBES = 3;
 const REQUEST_FILTER = { urls: ["http://*/*", "https://*/*"] };
 
 const pendingReqHeaders = new Map();
 const tabQueues = new Map();
 const tabRoutes = new Map();
+const probeCache = new Map();
+const preParsedHlsByUrl = new Map();
+const tabPlayerVideoDims = new Map();
+const pendingTabsByUrl = new Map();
+const probeQueue = [];
+let activeProbes = 0;
 
 function tabKey(tabId) {
   return `${TAB_STORE_PREFIX}${tabId}`;
@@ -85,18 +108,370 @@ function updateBadge(tabId, state) {
   }
 }
 
-async function mergeIntoTab(tabId, incomingItems, youtubeDetectedFlag = false, pageUrl = "") {
+function pruneProbeCache() {
+  if (probeCache.size <= MAX_PROBE_CACHE_SIZE) {
+    return;
+  }
+  const now = Date.now();
+  for (const [url, entry] of probeCache.entries()) {
+    if (entry.status === "done" && now - entry.ts > PROBE_CACHE_TTL_MS) {
+      probeCache.delete(url);
+    }
+  }
+  while (probeCache.size > MAX_PROBE_CACHE_SIZE) {
+    const oldestKey = probeCache.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    probeCache.delete(oldestKey);
+  }
+}
+
+function prunePreParsedHls() {
+  while (preParsedHlsByUrl.size > MAX_PRE_PARSED_HLS) {
+    const oldestKey = preParsedHlsByUrl.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    preParsedHlsByUrl.delete(oldestKey);
+  }
+}
+
+function storePreParsedHls(url, hls) {
+  if (!url || !hls) {
+    return;
+  }
+  preParsedHlsByUrl.set(url, { hls, ts: Date.now() });
+  prunePreParsedHls();
+}
+
+function getProbeEntryTtl(entry) {
+  return entry?.result ? PROBE_CACHE_TTL_MS : PROBE_FAIL_TTL_MS;
+}
+
+function safeOrigin(url) {
+  if (!url) {
+    return "";
+  }
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "";
+  }
+}
+
+function applyProbeResultToItem(item, result) {
+  if (!item || !result || typeof result !== "object") {
+    return item;
+  }
+  const sizeBytes = Math.max(Number(item.size_bytes) || 0, Number(result.sizeBytes) || 0);
+  const durationSec = Math.max(
+    Number(item.duration_sec) || 0,
+    Number(result.durationSec) || 0,
+  );
+
+  if (result.kind === "video" && computeVideoQualityP(result.width, result.height) > 0) {
+    return {
+      ...item,
+      width: result.width,
+      height: result.height,
+      duration_sec: durationSec,
+      size_bytes: sizeBytes,
+      quality_source: "probe",
+    };
+  }
+
+  if (result.kind === "audio" && result.bitrateKbps > 0) {
+    let mediaKind = item.media_kind;
+    let label = item.label;
+    if (
+      !item.audio_url &&
+      !(Number(item.height) > 0) &&
+      (item.delivery === "manifest_ffmpeg" || item.media_kind === "video")
+    ) {
+      mediaKind = "audio";
+      if (label === "HLS Stream (.m3u8)") {
+        label = "HLS Audio (.m3u8)";
+      } else if (label === "DASH Stream (.mpd)") {
+        label = "DASH Audio (.mpd)";
+      }
+    }
+    return {
+      ...item,
+      media_kind: mediaKind,
+      label,
+      bitrate_kbps: result.bitrateKbps,
+      duration_sec: durationSec,
+      size_bytes: sizeBytes,
+      quality_source: "probe",
+    };
+  }
+
+  return item;
+}
+
+function pickPlayerDimsForItem(item, frameDimsMap) {
+  if (!frameDimsMap || frameDimsMap.size === 0) {
+    return null;
+  }
+  if (Number.isInteger(item.frame_id) && item.frame_id >= 0 && frameDimsMap.has(item.frame_id)) {
+    return frameDimsMap.get(item.frame_id);
+  }
+  const refOrigin = safeOrigin(item.referer) || safeOrigin(item.origin);
+  if (refOrigin) {
+    for (const dims of frameDimsMap.values()) {
+      if (dims && safeOrigin(dims.frameUrl) === refOrigin) {
+        return dims;
+      }
+    }
+  }
+  if (frameDimsMap.size === 1) {
+    return frameDimsMap.values().next().value || null;
+  }
+  return null;
+}
+
+function applyPlayerDimsFallbackToItems(items, frameDimsMap) {
+  if (!Array.isArray(items) || items.length === 0 || !frameDimsMap || frameDimsMap.size === 0) {
+    return items;
+  }
+  let changed = false;
+  const next = items.map((item) => {
+    if (
+      !item ||
+      item.media_kind !== "video" ||
+      item.delivery !== "manifest_ffmpeg" ||
+      (item.quality_source && item.quality_source !== "player")
+    ) {
+      return item;
+    }
+    const dims = pickPlayerDimsForItem(item, frameDimsMap);
+    if (!dims || computeVideoQualityP(dims.width, dims.height) === 0) {
+      return item;
+    }
+    if (
+      item.quality_source === "player" &&
+      item.width === dims.width &&
+      item.height === dims.height
+    ) {
+      return item;
+    }
+    changed = true;
+    return {
+      ...item,
+      width: dims.width,
+      height: dims.height,
+      duration_sec: Number(item.duration_sec) || Number(dims.durationSec) || 0,
+      quality_source: "player",
+    };
+  });
+  return changed ? next : items;
+}
+
+async function cacheProbeResultAndApplyToTab(tabId, updatesByUrl) {
+  if (!(updatesByUrl instanceof Map) || updatesByUrl.size === 0) {
+    return;
+  }
+  const now = Date.now();
+  for (const [url, result] of updatesByUrl.entries()) {
+    if (url && result) {
+      probeCache.set(url, { status: "done", result, ts: now });
+    }
+  }
+  pruneProbeCache();
+
+  if (!Number.isInteger(tabId) || tabId < 0) {
+    return;
+  }
+  await enqueueTabTask(tabId, async () => {
+    const current = await loadTabState(tabId);
+    if (!Array.isArray(current.items) || current.items.length === 0) {
+      return;
+    }
+    let updatedAny = false;
+    const nextItems = current.items.map((it) => {
+      const result = updatesByUrl.get(it.url);
+      if (!result) {
+        return it;
+      }
+      const updated = applyProbeResultToItem(it, result);
+      if (updated !== it) {
+        updatedAny = true;
+      }
+      return updated;
+    });
+    if (updatedAny && JSON.stringify(nextItems) !== JSON.stringify(current.items)) {
+      await saveTabState(tabId, { ...current, items: nextItems });
+    }
+  });
+}
+
+function registerPendingTab(url, tabId, routeKey) {
+  let targets = pendingTabsByUrl.get(url);
+  if (!targets) {
+    targets = new Map();
+    pendingTabsByUrl.set(url, targets);
+  }
+  targets.set(tabId, routeKey || "");
+}
+
+function drainProbeQueue() {
+  while (activeProbes < MAX_CONCURRENT_PROBES && probeQueue.length > 0) {
+    const task = probeQueue.shift();
+    if (!task || !task.candidate?.url) {
+      continue;
+    }
+    activeProbes += 1;
+    const candidate = task.candidate;
+    const url = candidate.url;
+
+    (async () => {
+      let result = null;
+      const discoveredVariants = [];
+      try {
+        const preParsed = preParsedHlsByUrl.get(url)?.hls || null;
+        result = await probeMediaQuality(candidate, {
+          preParsedHls: preParsed,
+          onVariantQualities: (variants) => {
+            if (Array.isArray(variants)) {
+              discoveredVariants.push(...variants);
+            }
+          },
+        });
+      } catch {
+        result = null;
+      } finally {
+        activeProbes -= 1;
+      }
+
+      const now = Date.now();
+      probeCache.set(url, { status: "done", result, ts: now });
+
+      const variantUpdates = new Map();
+      for (let i = 0; i < discoveredVariants.length; i += 1) {
+        const v = discoveredVariants[i];
+        const vNorm = normalizeSniffedMediaUrl(v.url);
+        if (!vNorm) {
+          continue;
+        }
+        const vRes = {
+          kind: v.kind,
+          width: v.width || 0,
+          height: v.height || 0,
+          bitrateKbps: v.bitrateKbps || 0,
+          durationSec: 0,
+          sizeBytes: 0,
+        };
+        probeCache.set(vNorm, { status: "done", result: vRes, ts: now });
+        variantUpdates.set(vNorm, vRes);
+      }
+      pruneProbeCache();
+
+      const targets = pendingTabsByUrl.get(url);
+      pendingTabsByUrl.delete(url);
+
+      if ((result || variantUpdates.size > 0) && targets && targets.size > 0) {
+        for (const [targetTabId, expectedRouteKey] of targets.entries()) {
+          void enqueueTabTask(targetTabId, async () => {
+            const current = await loadTabState(targetTabId);
+            if (expectedRouteKey && current.routeKey && current.routeKey !== expectedRouteKey) {
+              return;
+            }
+            if (!Array.isArray(current.items) || current.items.length === 0) {
+              return;
+            }
+            let updatedAny = false;
+            const nextItems = current.items.map((it) => {
+              const appliedResult =
+                it.url === url && result ? result : variantUpdates.get(it.url) || null;
+              if (!appliedResult) {
+                return it;
+              }
+              const updated = applyProbeResultToItem(it, appliedResult);
+              if (updated !== it) {
+                updatedAny = true;
+              }
+              return updated;
+            });
+            if (updatedAny && JSON.stringify(nextItems) !== JSON.stringify(current.items)) {
+              await saveTabState(targetTabId, { ...current, items: nextItems });
+            }
+          });
+        }
+      }
+
+      drainProbeQueue();
+    })();
+  }
+}
+
+function scheduleProbesForTab(tabId, items, routeKey, forceUrls = null) {
+  if (!Number.isInteger(tabId) || tabId < 0 || !Array.isArray(items) || items.length === 0) {
+    return;
+  }
+  const now = Date.now();
+  let enqueued = false;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (!needsQualityProbe(item)) {
+      continue;
+    }
+    const url = item.url;
+    const isForced = Boolean(forceUrls && forceUrls.has(url));
+    const cached = probeCache.get(url);
+    if (cached && !isForced) {
+      if (cached.status === "done" && now - cached.ts <= getProbeEntryTtl(cached)) {
+        continue;
+      }
+      if (cached.status === "pending") {
+        registerPendingTab(url, tabId, routeKey);
+        continue;
+      }
+    } else if (cached && cached.status === "pending") {
+      registerPendingTab(url, tabId, routeKey);
+      continue;
+    }
+    probeCache.set(url, { status: "pending", result: null, ts: now });
+    pruneProbeCache();
+    registerPendingTab(url, tabId, routeKey);
+    probeQueue.push({ candidate: item });
+    enqueued = true;
+  }
+  if (enqueued) {
+    drainProbeQueue();
+  }
+}
+
+async function mergeIntoTab(
+  tabId,
+  incomingItems,
+  youtubeDetectedFlag = false,
+  pageUrl = "",
+  isMainFrame = true,
+) {
   return enqueueTabTask(tabId, async () => {
     const current = await loadTabState(tabId);
-    const inferredRoute = isHttpUrl(pageUrl) ? computeRouteKey(pageUrl) : "";
+    const inferredRoute = isMainFrame && isHttpUrl(pageUrl) ? computeRouteKey(pageUrl) : "";
     const nextRouteKey = current.routeKey || tabRoutes.get(tabId) || inferredRoute;
     if (nextRouteKey) {
       tabRoutes.set(tabId, nextRouteKey);
     }
-    const nextItems =
+    const mergedItems =
       Array.isArray(incomingItems) && incomingItems.length > 0
         ? mergeMediaCandidates(current.items, incomingItems)
         : current.items;
+    const now = Date.now();
+    const withCachedProbes = mergedItems.map((item) => {
+      const cached = probeCache.get(item.url);
+      if (cached && cached.status === "done" && cached.result && now - cached.ts <= PROBE_CACHE_TTL_MS) {
+        return applyProbeResultToItem(item, cached.result);
+      }
+      return item;
+    });
+    const nextItems = applyPlayerDimsFallbackToItems(
+      withCachedProbes,
+      tabPlayerVideoDims.get(tabId),
+    );
     const nextYoutube = current.youtubeDetected || Boolean(youtubeDetectedFlag);
     const changed =
       nextYoutube !== current.youtubeDetected ||
@@ -114,6 +489,7 @@ async function mergeIntoTab(tabId, incomingItems, youtubeDetectedFlag = false, p
       await saveTabState(tabId, nextState);
       updateBadge(tabId, nextState);
     }
+    scheduleProbesForTab(tabId, nextState.items, nextState.routeKey);
     return nextState;
   });
 }
@@ -121,6 +497,7 @@ async function mergeIntoTab(tabId, incomingItems, youtubeDetectedFlag = false, p
 async function clearTab(tabId) {
   return enqueueTabTask(tabId, async () => {
     const resolvedRouteKey = tabRoutes.get(tabId) || "";
+    tabPlayerVideoDims.delete(tabId);
     await sessionRemove(tabKey(tabId));
     const emptyState = { items: [], youtubeDetected: false, routeKey: resolvedRouteKey };
     updateBadge(tabId, emptyState);
@@ -195,12 +572,14 @@ function installWebRequestListeners() {
           responseHeaders: details.responseHeaders || [],
           requestHeaders: pending?.headers || [],
           pageUrl,
+          frameId: details.frameId,
         });
 
+        const isMainFrame = details.frameId === 0;
         if (classified.type === "youtube_stream") {
-          void mergeIntoTab(details.tabId, [], true, pageUrl);
+          void mergeIntoTab(details.tabId, [], true, pageUrl, isMainFrame);
         } else if (classified.type === "media" && classified.candidate) {
-          void mergeIntoTab(details.tabId, [classified.candidate], false, pageUrl);
+          void mergeIntoTab(details.tabId, [classified.candidate], false, pageUrl, isMainFrame);
         }
       },
       REQUEST_FILTER,
@@ -222,6 +601,13 @@ installWebRequestListeners();
 ext.tabs?.onRemoved?.addListener((tabId) => {
   tabRoutes.delete(tabId);
   tabQueues.delete(tabId);
+  tabPlayerVideoDims.delete(tabId);
+  for (const [url, targets] of pendingTabsByUrl.entries()) {
+    targets.delete(tabId);
+    if (targets.size === 0) {
+      pendingTabsByUrl.delete(url);
+    }
+  }
   void sessionRemove(tabKey(tabId));
 });
 
@@ -236,6 +622,7 @@ ext.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
     const prevRoute = cachedRoute || current?.routeKey || "";
     if (prevRoute && prevRoute !== nextRoute) {
       tabRoutes.set(tabId, nextRoute);
+      tabPlayerVideoDims.delete(tabId);
       await sessionRemove(tabKey(tabId));
       const emptyState = { items: [], youtubeDetected: false, routeKey: nextRoute };
       updateBadge(tabId, emptyState);
@@ -263,18 +650,137 @@ async function handleMessage(msg, sender) {
       }
       const incoming = Array.isArray(msg.items) ? msg.items : [];
       const pageUrl = sender?.tab?.url || "";
-      const nextState = await mergeIntoTab(targetTabId, incoming, false, pageUrl);
+      const isMainFrame = (sender?.frameId ?? 0) === 0;
+      const nextState = await mergeIntoTab(targetTabId, incoming, false, pageUrl, isMainFrame);
       return {
         ok: true,
         count: nextState.items.length,
         youtubeDetected: nextState.youtubeDetected,
       };
     }
+    case "REPORT_MANIFEST_TEXT": {
+      if (targetTabId < 0 || typeof msg.text !== "string" || msg.text.length <= 6) {
+        return { ok: false };
+      }
+      const baseUrl = isHttpUrl(msg.responseUrl) ? msg.responseUrl : msg.requestUrl || "";
+      const reqNorm = isHttpUrl(msg.requestUrl) ? normalizeSniffedMediaUrl(msg.requestUrl) : "";
+      const resNorm = isHttpUrl(msg.responseUrl) ? normalizeSniffedMediaUrl(msg.responseUrl) : reqNorm;
+      const head = msg.text.slice(0, 256).replace(/^\uFEFF/, "").trimStart();
+
+      if (head.startsWith("#EXTM3U")) {
+        const hls = parseHlsManifestQuality(msg.text, baseUrl);
+        const variants = extractHlsVariantQualities(msg.text, baseUrl);
+        const updatesByUrl = new Map();
+
+        for (let i = 0; i < variants.length; i += 1) {
+          const v = variants[i];
+          const vNorm = normalizeSniffedMediaUrl(v.url);
+          if (vNorm) {
+            updatesByUrl.set(vNorm, {
+              kind: v.kind,
+              width: v.width || 0,
+              height: v.height || 0,
+              bitrateKbps: v.bitrateKbps || 0,
+              durationSec: 0,
+              sizeBytes: 0,
+            });
+          }
+        }
+
+        if (hls) {
+          const hasDirectQuality =
+            (hls.kind === "video" && computeVideoQualityP(hls.width, hls.height) > 0) ||
+            (hls.kind === "audio" && hls.bitrateKbps > 0);
+          if (hasDirectQuality) {
+            const directRes = {
+              kind: hls.kind,
+              width: hls.width || 0,
+              height: hls.height || 0,
+              bitrateKbps: hls.bitrateKbps || 0,
+              durationSec: 0,
+              sizeBytes: 0,
+            };
+            if (reqNorm) updatesByUrl.set(reqNorm, directRes);
+            if (resNorm) updatesByUrl.set(resNorm, directRes);
+          } else if (hls.initSegmentUrl || hls.firstSegmentUrl) {
+            const forceUrls = new Set();
+            if (reqNorm) {
+              storePreParsedHls(reqNorm, hls);
+              forceUrls.add(reqNorm);
+            }
+            if (resNorm) {
+              storePreParsedHls(resNorm, hls);
+              forceUrls.add(resNorm);
+            }
+            if (forceUrls.size > 0) {
+              const state = await enqueueTabTask(targetTabId, () => loadTabState(targetTabId));
+              scheduleProbesForTab(targetTabId, state.items, state.routeKey, forceUrls);
+            }
+          }
+        }
+
+        if (updatesByUrl.size > 0) {
+          await cacheProbeResultAndApplyToTab(targetTabId, updatesByUrl);
+        }
+      } else if (head.startsWith("<MPD") || (head.startsWith("<?xml") && msg.text.slice(0, 1024).includes("<MPD"))) {
+        const dash = parseDashManifestQuality(msg.text);
+        if (
+          dash &&
+          ((dash.kind === "video" && computeVideoQualityP(dash.width, dash.height) > 0) ||
+            (dash.kind === "audio" && dash.bitrateKbps > 0))
+        ) {
+          const updatesByUrl = new Map();
+          const dashRes = {
+            kind: dash.kind,
+            width: dash.width || 0,
+            height: dash.height || 0,
+            bitrateKbps: dash.bitrateKbps || 0,
+            durationSec: 0,
+            sizeBytes: 0,
+          };
+          if (reqNorm) updatesByUrl.set(reqNorm, dashRes);
+          if (resNorm) updatesByUrl.set(resNorm, dashRes);
+          if (updatesByUrl.size > 0) {
+            await cacheProbeResultAndApplyToTab(targetTabId, updatesByUrl);
+          }
+        }
+      }
+      return { ok: true };
+    }
+    case "REPORT_PLAYER_VIDEO_DIMS": {
+      if (targetTabId < 0 || computeVideoQualityP(msg.width, msg.height) === 0) {
+        return { ok: false };
+      }
+      const frameId = Number.isInteger(sender?.frameId) ? sender.frameId : -1;
+      let frameDimsMap = tabPlayerVideoDims.get(targetTabId);
+      if (!frameDimsMap) {
+        frameDimsMap = new Map();
+        tabPlayerVideoDims.set(targetTabId, frameDimsMap);
+      }
+      frameDimsMap.set(frameId, {
+        width: Math.floor(Number(msg.width)),
+        height: Math.floor(Number(msg.height)),
+        durationSec: Number.isFinite(Number(msg.duration_sec)) && Number(msg.duration_sec) > 0
+          ? Number(msg.duration_sec)
+          : 0,
+        frameUrl: typeof msg.frameUrl === "string" ? msg.frameUrl : sender?.url || "",
+        ts: Date.now(),
+      });
+      await enqueueTabTask(targetTabId, async () => {
+        const current = await loadTabState(targetTabId);
+        const nextItems = applyPlayerDimsFallbackToItems(current.items, frameDimsMap);
+        if (nextItems !== current.items && JSON.stringify(nextItems) !== JSON.stringify(current.items)) {
+          await saveTabState(targetTabId, { ...current, items: nextItems });
+        }
+      });
+      return { ok: true };
+    }
     case "GET_TAB_MEDIA": {
       if (targetTabId < 0) {
         return { ok: true, items: [], youtubeDetected: false };
       }
       const state = await enqueueTabTask(targetTabId, () => loadTabState(targetTabId));
+      scheduleProbesForTab(targetTabId, state.items, state.routeKey);
       return {
         ok: true,
         items: state.items,

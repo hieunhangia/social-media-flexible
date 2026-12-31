@@ -191,6 +191,71 @@ export function formatBytesCompact(bytes) {
   return `${value.toFixed(decimals)} ${units[idx]}`;
 }
 
+export function computeVideoQualityP(width, height) {
+  const w = toNonNegInt(width);
+  const h = toNonNegInt(height);
+  const p = w > 0 && h > 0 ? Math.min(w, h) : h > 0 ? h : 0;
+  return p >= 64 && p <= 8192 ? p : 0;
+}
+
+export function computeAudioBitrateKbps({ bitrateKbps = 0, sizeBytes = 0, durationSec = 0 } = {}) {
+  const direct = Number(bitrateKbps);
+  if (Number.isFinite(direct) && direct > 0) {
+    const rounded = Math.round(direct);
+    if (rounded >= 8 && rounded <= 10000) {
+      return rounded;
+    }
+  }
+  const size = Number(sizeBytes);
+  const dur = Number(durationSec);
+  if (Number.isFinite(size) && size > 0 && Number.isFinite(dur) && dur > 0) {
+    const derived = Math.round((size * 8) / (dur * 1000));
+    if (derived >= 8 && derived <= 10000) {
+      return derived;
+    }
+  }
+  return 0;
+}
+
+export function formatMediaQuality(item) {
+  if (!item || typeof item !== "object") {
+    return null;
+  }
+  if (item.media_kind === "video") {
+    const p = computeVideoQualityP(item.width, item.height);
+    return p > 0 ? { text: `${p}p`, kind: "video" } : null;
+  }
+  if (item.media_kind === "audio") {
+    const kbps = computeAudioBitrateKbps({
+      bitrateKbps: item.bitrate_kbps,
+      sizeBytes: item.size_bytes,
+      durationSec: item.duration_sec,
+    });
+    return kbps > 0 ? { text: `${kbps}Kbps`, kind: "audio" } : null;
+  }
+  return null;
+}
+
+export function formatMediaDisplayName(item, qualityText = "") {
+  if (typeof item?.filename_hint === "string" && item.filename_hint.trim()) {
+    return item.filename_hint.trim();
+  }
+  const raw = String(item?.label || item?.media_kind || "").trim();
+  const qt = typeof qualityText === "string" ? qualityText.trim() : "";
+  if (qt && raw.toLowerCase().startsWith(qt.toLowerCase())) {
+    if (raw.length === qt.length) {
+      return item?.media_kind === "audio" ? "Audio" : "Video";
+    }
+    if (/^\s/.test(raw.slice(qt.length))) {
+      const stripped = raw.slice(qt.length).trim();
+      if (stripped) {
+        return stripped;
+      }
+    }
+  }
+  return raw || item?.media_kind || "Media";
+}
+
 export function encodeBase64Url(text) {
   const encoder = new TextEncoder();
   const bytes = encoder.encode(String(text ?? ""));
@@ -279,10 +344,11 @@ export function buildCapturePayload({ sourceUrl, title = null, items = [] } = {}
       const filenameHint = normalizeOptionalString(raw.filename_hint, 180);
       const referer = raw.referer && isHttpUrl(raw.referer) ? raw.referer.trim() : null;
       const origin = raw.origin && isHttpUrl(raw.origin) ? raw.origin.trim() : null;
+      const qualityP = computeVideoQualityP(width, height);
       const label =
         normalizeOptionalString(raw.label, 100) ||
         (mediaKind === "video"
-          ? `${height > 0 ? `${height}p` : delivery === "manifest_ffmpeg" ? "Stream" : "Video"}${audioUrl ? " HD+AUDIO" : ""}`
+          ? `${qualityP > 0 ? `${qualityP}p` : delivery === "manifest_ffmpeg" ? "Stream" : "Video"}${audioUrl ? " HD+AUDIO" : ""}`
           : mediaKind === "audio"
             ? "Audio"
             : width > 0 && height > 0

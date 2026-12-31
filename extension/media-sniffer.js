@@ -1,4 +1,9 @@
-import { isHttpUrl, isOwnAppUrl } from "./shared.js";
+import {
+  computeAudioBitrateKbps,
+  computeVideoQualityP,
+  isHttpUrl,
+  isOwnAppUrl,
+} from "./shared.js";
 
 export const MIN_VIDEO_BYTES = 100 * 1024;
 export const MIN_AUDIO_BYTES = 64 * 1024;
@@ -177,17 +182,168 @@ export function isGooglevideoUrl(url) {
   }
 }
 
-function extractResolutionHint(url) {
-  const match = /(?:^|[^0-9])(2160|1440|1080|720|540|480|360)p?(?:[^0-9]|$)/i.exec(
-    (() => {
-      try {
-        return new URL(url).pathname;
-      } catch {
-        return url;
+const STD_RES_RE_PATH = /(?:^|[^0-9])(4320|2160|1440|1080|720|576|540|480|360|240|144)p(?:[^a-z0-9]|$)/i;
+const STD_RES_RE_PARAM = /^(4320|2160|1440|1080|720|576|540|480|360|240|144)p?$/i;
+const WXH_RE_PATH = /(?:^|[^0-9])(\d{3,4})x(\d{3,4})(?:[^0-9]|$)/i;
+const WXH_RE_PARAM = /^(\d{3,4})x(\d{3,4})$/i;
+const EFG_RES_RE = /(?:^|[^0-9])(4320|2160|1440|1080|720|576|540|480|360|240|144)p(?:[^a-z0-9]|$)/i;
+const RES_QUERY_KEYS = ["res", "resolution", "height", "quality", "q"];
+
+const AUDIO_KBPS_RE_PATH = /(?:^|[^0-9])(\d{2,4})\s*kbps(?:[^a-z0-9]|$)/i;
+const AUDIO_K_RE_PATH = /(?:^|[^0-9])(\d{2,4})k(?:[^a-z0-9]|$)/i;
+const AUDIO_PARAM_RE = /^(\d{2,7})\s*(kbps|k)?$/i;
+const AUDIO_QUERY_KEYS = ["abr", "bitrate", "br", "kbps", "quality", "q"];
+
+function tryDecodeEfgVideoHeight(efgRaw) {
+  if (typeof efgRaw !== "string" || !efgRaw.trim()) {
+    return 0;
+  }
+  try {
+    const normalized = efgRaw.trim().replace(/-/g, "+").replace(/_/g, "/");
+    const mod = normalized.length % 4;
+    if (mod === 1) {
+      return 0;
+    }
+    const padded = mod === 0 ? normalized : normalized + "=".repeat(4 - mod);
+    const jsonText = atob(padded);
+    const parsed = JSON.parse(jsonText);
+    const tag = typeof parsed?.vencode_tag === "string" ? parsed.vencode_tag : "";
+    if (!tag) {
+      return 0;
+    }
+    const m = EFG_RES_RE.exec(tag);
+    return m ? Number(m[1]) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function extractVideoResolutionHint(url) {
+  if (!isHttpUrl(url)) {
+    return { width: 0, height: 0 };
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { width: 0, height: 0 };
+  }
+
+  // 1. Facebook efg parameter (vencode_tag)
+  const efg = parsed.searchParams.get("efg");
+  if (efg) {
+    const efgH = tryDecodeEfgVideoHeight(efg);
+    if (efgH > 0) {
+      return { width: 0, height: efgH };
+    }
+  }
+
+  // 2. Explicit WxH in pathname
+  const wxhPath = WXH_RE_PATH.exec(parsed.pathname);
+  if (wxhPath) {
+    const w = Number(wxhPath[1]);
+    const h = Number(wxhPath[2]);
+    const minSide = Math.min(w, h);
+    if (w >= 144 && w <= 7680 && h >= 144 && h <= 7680 && minSide >= 144 && minSide <= 4320) {
+      return { width: w, height: h };
+    }
+  }
+
+  // 3. Explicit xxxp in pathname
+  const pPath = STD_RES_RE_PATH.exec(parsed.pathname);
+  if (pPath) {
+    return { width: 0, height: Number(pPath[1]) };
+  }
+
+  // 4. Named query parameters
+  for (let i = 0; i < RES_QUERY_KEYS.length; i += 1) {
+    const val = parsed.searchParams.get(RES_QUERY_KEYS[i]);
+    if (!val) {
+      continue;
+    }
+    const trimmed = val.trim();
+    const wxhParam = WXH_RE_PARAM.exec(trimmed);
+    if (wxhParam) {
+      const w = Number(wxhParam[1]);
+      const h = Number(wxhParam[2]);
+      const minSide = Math.min(w, h);
+      if (w >= 144 && w <= 7680 && h >= 144 && h <= 7680 && minSide >= 144 && minSide <= 4320) {
+        return { width: w, height: h };
       }
-    })(),
-  );
-  return match ? Number(match[1]) : 0;
+    }
+    const pParam = STD_RES_RE_PARAM.exec(trimmed);
+    if (pParam) {
+      return { width: 0, height: Number(pParam[1]) };
+    }
+  }
+
+  return { width: 0, height: 0 };
+}
+
+export function extractAudioBitrateHint(url) {
+  if (!isHttpUrl(url)) {
+    return 0;
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return 0;
+  }
+
+  // 1. Explicit xxxkbps in pathname
+  const kbpsMatch = AUDIO_KBPS_RE_PATH.exec(parsed.pathname);
+  if (kbpsMatch) {
+    const n = Number(kbpsMatch[1]);
+    if (n >= 24 && n <= 1536) {
+      return Math.round(n);
+    }
+  }
+
+  // 2. Explicit xxxk in pathname
+  const kMatch = AUDIO_K_RE_PATH.exec(parsed.pathname);
+  if (kMatch) {
+    const n = Number(kMatch[1]);
+    if ((n >= 32 && n <= 512) || n === 1411) {
+      return Math.round(n);
+    }
+  }
+
+  // 3. Named query parameters
+  for (let i = 0; i < AUDIO_QUERY_KEYS.length; i += 1) {
+    const val = parsed.searchParams.get(AUDIO_QUERY_KEYS[i]);
+    if (!val) {
+      continue;
+    }
+    const m = AUDIO_PARAM_RE.exec(val.trim());
+    if (!m) {
+      continue;
+    }
+    const n = Number(m[1]);
+    const unit = (m[2] || "").toLowerCase();
+    if (!Number.isFinite(n) || n <= 0) {
+      continue;
+    }
+    if (unit === "kbps" || unit === "k") {
+      if (n >= 24 && n <= 1536) {
+        return Math.round(n);
+      }
+    } else if (n >= 24000 && n <= 1536000) {
+      return Math.round(n / 1000);
+    } else if (n >= 24 && n <= 1536) {
+      return Math.round(n);
+    }
+  }
+
+  return 0;
+}
+
+function qualitySourceRank(source) {
+  if (source === "probe") return 4;
+  if (source === "metadata") return 3;
+  if (source === "hint") return 2;
+  if (source === "player") return 1;
+  return 0;
 }
 
 function extractSafeRefererOrigin(requestHeaders, pageUrl) {
@@ -217,9 +373,9 @@ function hasIgnoredMime(contentType) {
   return false;
 }
 
-function inferLabelForMimeOrExt(mediaKind, contentType, ext, url) {
-  const resHeight = extractResolutionHint(url);
-  const resPrefix = resHeight > 0 ? `${resHeight}p ` : "";
+function inferLabelForMimeOrExt(mediaKind, contentType, ext, resHint = null) {
+  const qualityP = computeVideoQualityP(resHint?.width, resHint?.height);
+  const resPrefix = qualityP > 0 ? `${qualityP}p ` : "";
   const fromMime = contentType.includes("/") ? contentType.split("/", 2)[1] : "";
   let token = ext ? ext.toUpperCase() : "";
   if (!token && fromMime) {
@@ -247,7 +403,9 @@ export function classifyNetworkResponse({
   responseHeaders = [],
   requestHeaders = [],
   pageUrl = "",
+  frameId = -1,
 } = {}) {
+  const safeFrameId = Number.isInteger(frameId) ? frameId : -1;
   if (!isHttpUrl(url) || isOwnAppUrl(url)) {
     return { type: "ignore" };
   }
@@ -286,6 +444,8 @@ export function classifyNetworkResponse({
     const lowerUrl = normalizedUrl.toLowerCase();
     const isMaster = MASTER_MANIFEST_TOKENS.some((tok) => lowerUrl.includes(tok));
     const qualityScore = 900_000 + (isMaster ? 100_000 : 0);
+    const resHint = extractVideoResolutionHint(normalizedUrl);
+    const hasHint = computeVideoQualityP(resHint.width, resHint.height) > 0;
     return {
       type: "media",
       candidate: {
@@ -297,12 +457,16 @@ export function classifyNetworkResponse({
         audio_url: null,
         mime_type: contentType || "application/vnd.apple.mpegurl",
         size_bytes: 0,
-        width: 0,
-        height: extractResolutionHint(normalizedUrl),
+        width: resHint.width,
+        height: resHint.height,
+        bitrate_kbps: 0,
+        duration_sec: 0,
+        quality_source: hasHint ? "hint" : "",
         label: isMaster ? "HLS Master (.m3u8)" : "HLS Stream (.m3u8)",
         filename_hint: filenameHint,
         referer,
         origin,
+        frame_id: safeFrameId,
         qualityScore,
         source: "network",
         detectedAt: Date.now(),
@@ -312,6 +476,8 @@ export function classifyNetworkResponse({
 
   // Rule B: DASH manifest (.mpd)
   if (!isBogusManifestMime && (contentType === "application/dash+xml" || ext === "mpd")) {
+    const resHint = extractVideoResolutionHint(normalizedUrl);
+    const hasHint = computeVideoQualityP(resHint.width, resHint.height) > 0;
     return {
       type: "media",
       candidate: {
@@ -323,12 +489,16 @@ export function classifyNetworkResponse({
         audio_url: null,
         mime_type: contentType || "application/dash+xml",
         size_bytes: 0,
-        width: 0,
-        height: extractResolutionHint(normalizedUrl),
+        width: resHint.width,
+        height: resHint.height,
+        bitrate_kbps: 0,
+        duration_sec: 0,
+        quality_source: hasHint ? "hint" : "",
         label: "DASH Stream (.mpd)",
         filename_hint: filenameHint,
         referer,
         origin,
+        frame_id: safeFrameId,
         qualityScore: 880_000,
         source: "network",
         detectedAt: Date.now(),
@@ -348,7 +518,8 @@ export function classifyNetworkResponse({
     if (totalBytes > 0 && totalBytes < MIN_VIDEO_BYTES) {
       return { type: "ignore" };
     }
-    const height = extractResolutionHint(normalizedUrl);
+    const resHint = extractVideoResolutionHint(normalizedUrl);
+    const qualityP = computeVideoQualityP(resHint.width, resHint.height);
     return {
       type: "media",
       candidate: {
@@ -360,14 +531,18 @@ export function classifyNetworkResponse({
         audio_url: null,
         mime_type: contentType || (ext ? `video/${ext}` : "video/mp4"),
         size_bytes: totalBytes,
-        width: 0,
-        height,
-        label: inferLabelForMimeOrExt("video", contentType, ext, normalizedUrl),
+        width: resHint.width,
+        height: resHint.height,
+        bitrate_kbps: 0,
+        duration_sec: 0,
+        quality_source: qualityP > 0 ? "hint" : "",
+        label: inferLabelForMimeOrExt("video", contentType, ext, resHint),
         filename_hint: filenameHint,
         referer,
         origin,
+        frame_id: safeFrameId,
         qualityScore:
-          700_000 + Math.min(200_000, Math.floor(totalBytes / 100_000)) + (height > 0 ? height : 0),
+          700_000 + Math.min(200_000, Math.floor(totalBytes / 100_000)) + (qualityP > 0 ? qualityP : 0),
         source: "network",
         detectedAt: Date.now(),
       },
@@ -381,6 +556,7 @@ export function classifyNetworkResponse({
     if (totalBytes > 0 && totalBytes < MIN_AUDIO_BYTES) {
       return { type: "ignore" };
     }
+    const bitrateKbps = extractAudioBitrateHint(normalizedUrl);
     return {
       type: "media",
       candidate: {
@@ -394,10 +570,14 @@ export function classifyNetworkResponse({
         size_bytes: totalBytes,
         width: 0,
         height: 0,
-        label: inferLabelForMimeOrExt("audio", contentType, ext, normalizedUrl),
+        bitrate_kbps: bitrateKbps,
+        duration_sec: 0,
+        quality_source: bitrateKbps > 0 ? "hint" : "",
+        label: inferLabelForMimeOrExt("audio", contentType, ext),
         filename_hint: filenameHint,
         referer,
         origin,
+        frame_id: safeFrameId,
         qualityScore: 500_000 + Math.min(100_000, Math.floor(totalBytes / 50_000)),
         source: "network",
         detectedAt: Date.now(),
@@ -408,6 +588,100 @@ export function classifyNetworkResponse({
   return { type: "ignore" };
 }
 
+function upgradeManifestAudioLabel(label) {
+  if (label === "HLS Stream (.m3u8)") {
+    return "HLS Audio (.m3u8)";
+  }
+  if (label === "DASH Stream (.mpd)") {
+    return "DASH Audio (.mpd)";
+  }
+  return label;
+}
+
+function mergeQualityFields(existing, incoming, sizeBytes, durationSec, mediaKind) {
+  const exW = Number(existing.width) || 0;
+  const exH = Number(existing.height) || 0;
+  const inW = Number(incoming.width) || 0;
+  const inH = Number(incoming.height) || 0;
+  const exRank = qualitySourceRank(existing.quality_source);
+  const inRank = qualitySourceRank(incoming.quality_source);
+
+  const exHasVideo = computeVideoQualityP(exW, exH) > 0;
+  const inHasVideo = computeVideoQualityP(inW, inH) > 0;
+
+  let width = 0;
+  let height = 0;
+  let dimsSource = "";
+
+  if (exHasVideo && inHasVideo) {
+    let pickIncoming = false;
+    if (inRank !== exRank) {
+      pickIncoming = inRank > exRank;
+    } else {
+      const exBoth = exW > 0 && exH > 0;
+      const inBoth = inW > 0 && inH > 0;
+      if (inBoth !== exBoth) {
+        pickIncoming = inBoth;
+      } else {
+        pickIncoming = computeVideoQualityP(inW, inH) > computeVideoQualityP(exW, exH);
+      }
+    }
+    width = pickIncoming ? inW : exW;
+    height = pickIncoming ? inH : exH;
+    dimsSource = (pickIncoming ? incoming.quality_source : existing.quality_source) || "";
+  } else if (inHasVideo) {
+    width = inW;
+    height = inH;
+    dimsSource = incoming.quality_source || "";
+  } else if (exHasVideo) {
+    width = exW;
+    height = exH;
+    dimsSource = existing.quality_source || "";
+  } else {
+    width = Math.max(exW, inW);
+    height = Math.max(exH, inH);
+  }
+
+  const exBr = Number(existing.bitrate_kbps) || 0;
+  const inBr = Number(incoming.bitrate_kbps) || 0;
+  let bitrateKbps = 0;
+  let brSource = "";
+
+  if (exBr > 0 && inBr > 0) {
+    const pickIncoming = inRank > exRank;
+    bitrateKbps = Math.round(pickIncoming ? inBr : exBr);
+    brSource = (pickIncoming ? incoming.quality_source : existing.quality_source) || "";
+  } else if (inBr > 0) {
+    bitrateKbps = Math.round(inBr);
+    brSource = incoming.quality_source || "";
+  } else if (exBr > 0) {
+    bitrateKbps = Math.round(exBr);
+    brSource = existing.quality_source || "";
+  }
+
+  if (mediaKind === "audio" && bitrateKbps === 0 && sizeBytes > 0 && durationSec > 0) {
+    const derived = computeAudioBitrateKbps({ sizeBytes, durationSec });
+    if (derived > 0) {
+      bitrateKbps = derived;
+      if (qualitySourceRank(brSource) < 2) {
+        brSource = "metadata";
+      }
+    }
+  }
+
+  let qualitySource = "";
+  if (qualitySourceRank(brSource) > qualitySourceRank(dimsSource)) {
+    qualitySource = brSource;
+  } else if (qualitySourceRank(dimsSource) > 0) {
+    qualitySource = dimsSource;
+  } else if (qualitySourceRank(inRank > exRank ? incoming.quality_source : existing.quality_source) > 0) {
+    // Preserve probe status only if a valid value exists
+    qualitySource = "";
+  }
+
+  return { width, height, bitrateKbps, qualitySource };
+}
+
 function mergeTwoCandidates(existing, incoming) {
   const existingScore = Number.isFinite(existing.qualityScore) ? existing.qualityScore : 0;
   const incomingScore = Number.isFinite(incoming.qualityScore) ? incoming.qualityScore : 0;
@@ -416,36 +690,70 @@ function mergeTwoCandidates(existing, incoming) {
   const secondary = preferIncoming ? existing : incoming;
 
   const sizeBytes = Math.max(Number(existing.size_bytes) || 0, Number(incoming.size_bytes) || 0);
-  const width = Math.max(Number(existing.width) || 0, Number(incoming.width) || 0);
-  const height = Math.max(Number(existing.height) || 0, Number(incoming.height) || 0);
+  const durationSec = Math.max(
+    Number.isFinite(Number(existing.duration_sec)) && Number(existing.duration_sec) > 0
+      ? Number(existing.duration_sec)
+      : 0,
+    Number.isFinite(Number(incoming.duration_sec)) && Number(incoming.duration_sec) > 0
+      ? Number(incoming.duration_sec)
+      : 0,
+  );
   const audioUrl = existing.audio_url || incoming.audio_url || null;
   const delivery =
     existing.delivery === "manifest_ffmpeg" || incoming.delivery === "manifest_ffmpeg"
       ? "manifest_ffmpeg"
       : primary.delivery || "direct_http";
 
-  const label =
+  let mediaKind = primary.media_kind || secondary.media_kind || "video";
+  let label =
     existing.audio_url && !incoming.audio_url
       ? existing.label
       : incoming.audio_url && !existing.audio_url
         ? incoming.label
         : primary.label || secondary.label || "";
 
+  const preliminaryHeight = Math.max(Number(existing.height) || 0, Number(incoming.height) || 0);
+  if (
+    !audioUrl &&
+    preliminaryHeight === 0 &&
+    ((incoming.quality_source === "probe" &&
+      incoming.media_kind === "audio" &&
+      (existing.delivery === "manifest_ffmpeg" || existing.media_kind === "video")) ||
+      (existing.quality_source === "probe" &&
+        existing.media_kind === "audio" &&
+        (incoming.delivery === "manifest_ffmpeg" || incoming.media_kind === "video")))
+  ) {
+    mediaKind = "audio";
+    label = upgradeManifestAudioLabel(label);
+  }
+
+  const quality = mergeQualityFields(existing, incoming, sizeBytes, durationSec, mediaKind);
+
   return {
     ...secondary,
     ...primary,
-    id: hashCandidateId(primary.media_kind || secondary.media_kind || "video", primary.url, audioUrl),
+    id: hashCandidateId(mediaKind, primary.url, audioUrl),
+    media_kind: mediaKind,
     audio_url: audioUrl,
     delivery,
     stream_type: primary.stream_type || secondary.stream_type || (delivery === "manifest_ffmpeg" ? "hls" : "direct"),
     mime_type: primary.mime_type || secondary.mime_type || null,
     size_bytes: sizeBytes,
-    width,
-    height,
+    duration_sec: durationSec,
+    width: quality.width,
+    height: quality.height,
+    bitrate_kbps: quality.bitrateKbps,
+    quality_source: quality.qualitySource,
     label,
     filename_hint: primary.filename_hint || secondary.filename_hint || null,
     referer: existing.referer || incoming.referer || null,
     origin: existing.origin || incoming.origin || null,
+    frame_id:
+      Number.isInteger(existing.frame_id) && existing.frame_id >= 0
+        ? existing.frame_id
+        : Number.isInteger(incoming.frame_id)
+          ? incoming.frame_id
+          : -1,
     qualityScore: Math.max(existingScore, incomingScore),
     detectedAt: Math.max(Number(existing.detectedAt) || 0, Number(incoming.detectedAt) || 0),
   };
@@ -483,12 +791,35 @@ export function mergeMediaCandidates(existing, incoming, maxItems = MAX_TAB_MEDI
       const pairedKey = pairedVideoByUrl.get(normalizedUrl);
       const paired = byKey.get(pairedKey);
       if (paired) {
+        const sizeBytes = Math.max(Number(paired.size_bytes) || 0, Number(item.size_bytes) || 0);
+        const durationSec = Math.max(
+          Number(paired.duration_sec) || 0,
+          Number(item.duration_sec) || 0,
+        );
+        const quality = mergeQualityFields(
+          paired,
+          item,
+          sizeBytes,
+          durationSec,
+          paired.media_kind || "video",
+        );
         const enriched = {
           ...paired,
-          size_bytes: Math.max(Number(paired.size_bytes) || 0, Number(item.size_bytes) || 0),
+          size_bytes: sizeBytes,
+          duration_sec: durationSec,
+          width: quality.width,
+          height: quality.height,
+          bitrate_kbps: quality.bitrateKbps,
+          quality_source: quality.qualitySource,
           mime_type: paired.mime_type || item.mime_type || null,
           referer: paired.referer || item.referer || null,
           origin: paired.origin || item.origin || null,
+          frame_id:
+            Number.isInteger(paired.frame_id) && paired.frame_id >= 0
+              ? paired.frame_id
+              : Number.isInteger(item.frame_id)
+                ? item.frame_id
+                : -1,
           filename_hint: paired.filename_hint || item.filename_hint || null,
           detectedAt: Math.max(Number(paired.detectedAt) || 0, Number(item.detectedAt) || 0),
         };

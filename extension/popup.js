@@ -8,6 +8,8 @@ import {
   copyTextToClipboard,
   detectPlatform,
   formatBytesCompact,
+  formatMediaDisplayName,
+  formatMediaQuality,
   getCookieQueryTarget,
   isHttpUrl,
   isOwnAppUrl,
@@ -286,10 +288,20 @@ function renderMediaList() {
     const badge = document.createElement("span");
     badge.className = `kind-badge ${badgeInfo.cls}`;
     badge.textContent = badgeInfo.text;
+    const quality = formatMediaQuality(item);
+    const displayName = formatMediaDisplayName(item, quality?.text || "");
     const label = document.createElement("span");
     label.className = "media-label";
-    label.textContent = item.label || item.media_kind;
+    label.textContent = displayName;
+    label.title = displayName;
     top.append(badge, label);
+
+    if (quality) {
+      const qualityEl = document.createElement("span");
+      qualityEl.className = `media-quality quality-${quality.kind}`;
+      qualityEl.textContent = quality.text;
+      top.append(qualityEl);
+    }
 
     const sub = document.createElement("div");
     sub.className = "media-sub";
