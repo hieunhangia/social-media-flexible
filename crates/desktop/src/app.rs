@@ -1281,7 +1281,7 @@ fn view_startup_checking(state: &DesktopApp) -> Element<'_, Message> {
         .tools_dir
         .as_ref()
         .map(|d| d.display().to_string())
-        .unwrap_or_else(|| "thư mục tools cạnh file chạy".to_owned());
+        .unwrap_or_else(|| "thư mục data/tools cạnh file chạy".to_owned());
 
     let panel = column![
         text("social-media-flexible").size(24),
@@ -1313,7 +1313,7 @@ fn view_mandatory_deps_gate<'a>(
         .tools_dir
         .as_ref()
         .map(|d| d.display().to_string())
-        .unwrap_or_else(|| "thư mục tools cạnh file chạy".to_owned());
+        .unwrap_or_else(|| "thư mục data/tools cạnh file chạy".to_owned());
 
     let tool_entries = [
         (ToolId::Ffmpeg, binaries.core.ffmpeg.available),
@@ -1470,7 +1470,7 @@ fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
         folder_row,
         column![cookie_input, cookie_status].spacing(4),
         row![
-            text("Lưu ý: Các công cụ yt-dlp, ffmpeg, gallery-dl, deno, bgutil-pot và plugin được quản lý trong thư mục tools cạnh file chạy.")
+            text("Lưu ý: Toàn bộ cấu hình, lịch sử tải, công cụ (yt-dlp, ffmpeg, gallery-dl, deno, bgutil-pot, plugin) và thư mục tải mặc định được lưu trong thư mục data cạnh file chạy.")
                 .size(12)
                 .color(TEXT_MUTED),
             iced::widget::space::horizontal(),

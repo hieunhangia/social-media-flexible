@@ -10,7 +10,7 @@ use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use smf_core::tools::{
     BGUTIL_POT_PLUGIN_FILENAME, BinariesStatus, BinaryStatus, TOOLS_SUBDIR, YTDLP_PLUGINS_SUBDIR,
-    platform_exe_name, probe_all_binaries, probe_binary,
+    app_data_dir_in_dir, platform_exe_name, probe_all_binaries, probe_binary,
 };
 use tokio::io::{AsyncWriteExt, BufWriter as TokioBufWriter};
 use tokio::sync::mpsc;
@@ -233,7 +233,7 @@ pub fn target_tools_dir() -> Result<PathBuf, String> {
     let dir = exe
         .parent()
         .ok_or_else(|| "Không xác định được thư mục chứa ứng dụng.".to_owned())?;
-    Ok(dir.join(TOOLS_SUBDIR))
+    Ok(app_data_dir_in_dir(dir).join(TOOLS_SUBDIR))
 }
 
 pub fn spec_for_current_platform(id: ToolId) -> Result<ToolSpec, &'static str> {
@@ -331,7 +331,7 @@ struct PreparedContext {
 fn prepare_context() -> Result<PreparedContext, String> {
     let tools_dir = target_tools_dir()?;
     std::fs::create_dir_all(&tools_dir)
-        .map_err(|e| format_io_error("Không tạo được thư mục tools cạnh ứng dụng", &e))?;
+        .map_err(|e| format_io_error("Không tạo được thư mục data/tools cạnh ứng dụng", &e))?;
 
     let download_client = Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
@@ -796,7 +796,7 @@ where
     let total_bytes = resp.content_length();
     let raw_file = tokio::fs::File::create(&download_tmp.path)
         .await
-        .map_err(|e| format_io_error("Không ghi được vào thư mục tools cạnh ứng dụng", &e))?;
+        .map_err(|e| format_io_error("Không ghi được vào thư mục data/tools cạnh ứng dụng", &e))?;
     let mut writer = TokioBufWriter::with_capacity(IO_BUFFER_BYTES, raw_file);
 
     let mut downloaded: u64 = 0;
@@ -873,7 +873,7 @@ where
     }
 
     atomic_replace(&staged_guard.path, &dest_path)
-        .map_err(|e| format_io_error("Không cài đặt được công cụ vào thư mục tools", &e))?;
+        .map_err(|e| format_io_error("Không cài đặt được công cụ vào thư mục data/tools", &e))?;
     let _ = staged_guard.into_path();
 
     Ok(fingerprint)

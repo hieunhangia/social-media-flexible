@@ -61,9 +61,24 @@ pub fn platform_exe_name(base_name: &str) -> String {
     }
 }
 
+pub const APP_DATA_SUBDIR: &str = "data";
 pub const TOOLS_SUBDIR: &str = "tools";
 pub const YTDLP_PLUGINS_SUBDIR: &str = "yt-dlp-plugins";
 pub const BGUTIL_POT_PLUGIN_FILENAME: &str = "bgutil-ytdlp-pot-provider-rs.zip";
+
+pub fn resolve_app_data_dir() -> PathBuf {
+    if let Ok(current_exe) = std::env::current_exe()
+        && let Some(exe_dir) = current_exe.parent()
+    {
+        return app_data_dir_in_dir(exe_dir);
+    }
+
+    PathBuf::from(APP_DATA_SUBDIR)
+}
+
+pub fn app_data_dir_in_dir(exe_dir: &Path) -> PathBuf {
+    exe_dir.join(APP_DATA_SUBDIR)
+}
 
 pub fn resolve_bundled_tool_path(base_name: &str) -> String {
     if let Ok(current_exe) = std::env::current_exe()
@@ -72,7 +87,11 @@ pub fn resolve_bundled_tool_path(base_name: &str) -> String {
         return bundled_tool_path_in_dir(exe_dir, base_name);
     }
 
-    platform_exe_name(base_name)
+    PathBuf::from(APP_DATA_SUBDIR)
+        .join(TOOLS_SUBDIR)
+        .join(platform_exe_name(base_name))
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub fn resolve_bundled_ytdlp_plugins_dir() -> PathBuf {
@@ -82,11 +101,13 @@ pub fn resolve_bundled_ytdlp_plugins_dir() -> PathBuf {
         return bundled_ytdlp_plugins_dir_in_dir(exe_dir);
     }
 
-    PathBuf::from(TOOLS_SUBDIR).join(YTDLP_PLUGINS_SUBDIR)
+    PathBuf::from(APP_DATA_SUBDIR)
+        .join(TOOLS_SUBDIR)
+        .join(YTDLP_PLUGINS_SUBDIR)
 }
 
 pub fn bundled_tool_path_in_dir(exe_dir: &Path, base_name: &str) -> String {
-    exe_dir
+    app_data_dir_in_dir(exe_dir)
         .join(TOOLS_SUBDIR)
         .join(platform_exe_name(base_name))
         .to_string_lossy()
@@ -94,7 +115,9 @@ pub fn bundled_tool_path_in_dir(exe_dir: &Path, base_name: &str) -> String {
 }
 
 pub fn bundled_ytdlp_plugins_dir_in_dir(exe_dir: &Path) -> PathBuf {
-    exe_dir.join(TOOLS_SUBDIR).join(YTDLP_PLUGINS_SUBDIR)
+    app_data_dir_in_dir(exe_dir)
+        .join(TOOLS_SUBDIR)
+        .join(YTDLP_PLUGINS_SUBDIR)
 }
 
 pub async fn probe_binary(program: &str, version_arg: &str) -> BinaryStatus {
