@@ -130,6 +130,8 @@ pub fn extract_direct(
             primary,
             audio,
             output_ext,
+            available_at_epoch_secs: None,
+            requires_ytdlp_downloader: false,
         });
     }
 

@@ -49,9 +49,12 @@ RUN set -eu; \
         amd64) ytdlp_url="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" ;; \
         *) echo "Unsupported TARGETARCH: ${arch}" >&2; exit 1 ;; \
     esac; \
-    mkdir -p /app/bin /app/.cache/deno /app/.cache/yt-dlp /data/work /data/files; \
+    mkdir -p /app/bin /app/.cache/deno /app/.cache/yt-dlp /etc/yt-dlp/plugins /data/work /data/files; \
     curl -fsSL "${ytdlp_url}" -o /app/bin/yt-dlp; \
-    chmod 755 /app/bin/yt-dlp
+    chmod 755 /app/bin/yt-dlp; \
+    curl -fsSL "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip" \
+        -o /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip; \
+    python3 -c "import zipfile, sys; z = zipfile.ZipFile('/etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip'); names = z.namelist(); assert any(n.startswith('yt_dlp_plugins/') for n in names), f'Invalid plugin zip: {names[:10]}'"
 
 RUN python3 -m venv /app/venv \
     && /app/venv/bin/pip install --no-cache-dir --upgrade gallery-dl \
@@ -80,6 +83,10 @@ ENV HOME=/app \
     GALLERY_DL_PATH=/app/bin/gallery-dl \
     FFMPEG_PATH=ffmpeg \
     DENO_PATH=deno \
+    YTDLP_POT_PROVIDER_URL="" \
+    YTDLP_COOKIES_FILE="" \
+    YTDLP_PROXY="" \
+    YOUTUBE_PLAYER_CLIENTS="" \
     FILE_TTL_SECONDS=3600 \
     CLEANUP_INTERVAL_SECONDS=60 \
     MAX_STORAGE_MB=20480 \

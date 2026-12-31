@@ -87,6 +87,7 @@ pub fn detect_input_badge(raw_input: &str) -> &'static str {
         Platform::Facebook => "Facebook",
         Platform::Instagram => "Instagram",
         Platform::Tiktok => "TikTok",
+        Platform::Youtube => "YouTube",
         Platform::Unknown => "Web / yt-dlp",
     }
 }
@@ -123,6 +124,14 @@ mod tests {
         assert_eq!(
             detect_input_badge("https://www.tiktok.com/@u/video/1"),
             "TikTok"
+        );
+        assert_eq!(
+            detect_input_badge("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            "YouTube"
+        );
+        assert_eq!(
+            detect_input_badge("https://youtu.be/dQw4w9WgXcQ"),
+            "YouTube"
         );
     }
 }

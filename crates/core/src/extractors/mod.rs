@@ -15,5 +15,8 @@ pub use types::ExtractedTrack;
 pub use types::ExtractionResult;
 pub use types::TrackDelivery;
 pub use types::sanitize_filename;
+pub use ytdlp::YtdlpArgOptions;
+pub use ytdlp::YtdlpConfig;
+pub use ytdlp::download_with_ytdlp_native;
 pub use ytdlp::extract_with_ytdlp;
 pub use ytdlp::parse_ytdlp_json;

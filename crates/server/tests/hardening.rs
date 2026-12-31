@@ -160,6 +160,7 @@ fn make_state(
         gallery_dl_path: "definitely-missing-gallery-dl".to_string(),
         ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
         deno_path: "definitely-missing-deno".to_string(),
+        ytdlp: Default::default(),
         allowed_origins: Vec::new(),
         public_base_url: None,
         file_ttl_seconds: 3600,
@@ -714,4 +715,250 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     }
     assert!(updated_ids.contains(&expired_id));
     assert!(updated_ids.contains(&quota_old_id));
+}
+
+#[test]
+fn app_config_parses_and_validates_youtube_env_vars() {
+    let cfg = AppConfig::from_lookup(|key| match key {
+        "API_TOKEN" => Some("strong-secret".to_owned()),
+        "YTDLP_COOKIES_FILE" => Some("/data/cookies/youtube.txt".to_owned()),
+        "YTDLP_POT_PROVIDER_URL" => Some("http://bgutil-provider:4416/".to_owned()),
+        "YTDLP_PROXY" => Some("socks5h://127.0.0.1:1080".to_owned()),
+        "YOUTUBE_PLAYER_CLIENTS" => Some("tv_downgraded,web".to_owned()),
+        _ => None,
+    })
+    .expect("valid youtube env vars");
+
+    assert_eq!(
+        cfg.ytdlp.cookies_file.as_deref(),
+        Some(Path::new("/data/cookies/youtube.txt"))
+    );
+    assert_eq!(
+        cfg.ytdlp.pot_provider_url.as_deref(),
+        Some("http://bgutil-provider:4416")
+    );
+    assert_eq!(cfg.ytdlp.proxy.as_deref(), Some("socks5h://127.0.0.1:1080"));
+    assert_eq!(
+        cfg.ytdlp.youtube_player_clients.as_deref(),
+        Some("tv_downgraded,web")
+    );
+    assert_eq!(cfg.to_engine_config().ytdlp, cfg.ytdlp);
+
+    let bad_pot = AppConfig::from_lookup(|key| match key {
+        "API_TOKEN" => Some("strong-secret".to_owned()),
+        "YTDLP_POT_PROVIDER_URL" => Some("ftp://bad".to_owned()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert!(matches!(bad_pot, AppError::BadRequest(_)));
+
+    let bad_proxy = AppConfig::from_lookup(|key| match key {
+        "API_TOKEN" => Some("strong-secret".to_owned()),
+        "YTDLP_PROXY" => Some("not-a-proxy".to_owned()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert!(matches!(bad_proxy, AppError::BadRequest(_)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gallery_dl() {
+    use std::os::unix::fs::PermissionsExt;
+
+    async fn wait_terminal(manager: &smf_core::JobManager, id: Uuid) -> smf_core::core::models::Job {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let job = manager.get_job(id).await.expect("get job");
+            if matches!(
+                job.status,
+                JobStatus::Completed | JobStatus::Failed | JobStatus::Canceled
+            ) {
+                return job;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for job {id} (status={:?})",
+                job.status
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    // 1. available_at wait + Tier-1 success
+    let dir = TempDir::new("smf-yt-e2e");
+    let temp_dir = dir.path().join("work");
+    let storage_dir = dir.path().join("files");
+    std::fs::create_dir_all(&temp_dir).expect("temp");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = Router::new()
+        .route(
+            "/ok.mp4",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "video/mp4")],
+                    b"YT_TIER1_BYTES".to_vec(),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/forbid.mp4",
+            get(|| async { StatusCode::FORBIDDEN.into_response() }),
+        );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let avail_ts = (now_epoch_ms() / 1000) + 1;
+    let ytdlp_ok = dir.path().join("yt-ok.sh");
+    std::fs::write(
+        &ytdlp_ok,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s' '{{\"title\":\"YT Wait\",\"ext\":\"mp4\",\"url\":\"http://{addr}/ok.mp4\",\"available_at\":{avail_ts}}}'\n"
+        ),
+    )
+    .expect("write ok");
+    let mut perms = std::fs::metadata(&ytdlp_ok).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&ytdlp_ok, perms).expect("chmod");
+
+    let (state1, storage1) = make_state(
+        temp_dir.clone(),
+        storage_dir.clone(),
+        ytdlp_ok.to_string_lossy().into_owned(),
+    );
+    let started = std::time::Instant::now();
+    let job1 = state1
+        .manager
+        .submit_job(CreateJobInput {
+            source_url: "https://www.youtube.com/watch?v=wait1".to_owned(),
+            title: None,
+            direct_items: None,
+            cookies: None,
+        })
+        .await
+        .expect("submit wait job");
+    let done1 = wait_terminal(&state1.manager, job1.id).await;
+    assert_eq!(done1.status, JobStatus::Completed);
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "expected available_at wait before Tier-1 fetch"
+    );
+    assert_eq!(done1.output_files.len(), 1);
+    assert!(storage1.contains_key(&done1.output_files[0].storage_key));
+
+    // 2. Tier-1 returns 403 -> automatic Tier-2 native yt-dlp fallback succeeds
+    let ytdlp_fb = dir.path().join("yt-fb.sh");
+    std::fs::write(
+        &ytdlp_fb,
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -eu\n\
+             if [[ \"$*\" == *\"--dump-single-json\"* ]]; then\n\
+               printf '%s' '{{\"title\":\"YT Fallback\",\"ext\":\"mp4\",\"url\":\"http://{addr}/forbid.mp4\"}}'\n\
+               exit 0\n\
+             fi\n\
+             out_tmpl=\"\"\n\
+             prev=\"\"\n\
+             for a in \"$@\"; do\n\
+               if [ \"$prev\" = \"-o\" ]; then out_tmpl=\"$a\"; fi\n\
+               prev=\"$a\"\n\
+             done\n\
+             out_file=\"$(dirname \"$out_tmpl\")/media.mkv\"\n\
+             mkdir -p \"$(dirname \"$out_file\")\"\n\
+             printf 'YT_TIER2_BYTES' > \"$out_file\"\n\
+             echo \"SMF_FILE|$out_file\"\n"
+        ),
+    )
+    .expect("write fb");
+    let mut fperms = std::fs::metadata(&ytdlp_fb).expect("meta").permissions();
+    fperms.set_mode(0o755);
+    std::fs::set_permissions(&ytdlp_fb, fperms).expect("chmod");
+
+    let (state2, storage2) = make_state(
+        dir.path().join("work2"),
+        dir.path().join("files2"),
+        ytdlp_fb.to_string_lossy().into_owned(),
+    );
+    let job2 = state2
+        .manager
+        .submit_job(CreateJobInput {
+            source_url: "https://youtu.be/fb403".to_owned(),
+            title: None,
+            direct_items: None,
+            cookies: None,
+        })
+        .await
+        .expect("submit fb job");
+    let done2 = wait_terminal(&state2.manager, job2.id).await;
+    assert_eq!(done2.status, JobStatus::Completed, "err={:?}", done2.error_message);
+    assert_eq!(done2.output_files.len(), 1);
+    assert_eq!(done2.output_files[0].filename, "YT_Fallback.mkv");
+    assert!(storage2.contains_key(&done2.output_files[0].storage_key));
+
+    // 3. YouTube bot-check failure skips gallery-dl completely
+    let gdl_marker = dir.path().join("gdl_called");
+    let ytdlp_bot = dir.path().join("yt-bot.sh");
+    let gdl_spy = dir.path().join("gdl-spy.sh");
+    std::fs::write(
+        &ytdlp_bot,
+        "#!/usr/bin/env bash\necho \"ERROR: [youtube] Sign in to confirm you're not a bot\" >&2\nexit 1\n",
+    )
+    .expect("write bot");
+    std::fs::write(
+        &gdl_spy,
+        format!("#!/usr/bin/env bash\ntouch '{}'\nexit 1\n", gdl_marker.display()),
+    )
+    .expect("write spy");
+    for p in [&ytdlp_bot, &gdl_spy] {
+        let mut mp = std::fs::metadata(p).expect("meta").permissions();
+        mp.set_mode(0o755);
+        std::fs::set_permissions(p, mp).expect("chmod");
+    }
+
+    let storage3 = Arc::new(FaultInjectStorage::new(dir.path().join("files3")));
+    std::fs::create_dir_all(dir.path().join("files3")).expect("files3");
+    let cfg3 = AppConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        api_token: "hardening-test-token".to_owned(),
+        temp_dir: dir.path().join("work3"),
+        storage_dir: dir.path().join("files3"),
+        db_path: PathBuf::from(":memory:"),
+        ytdlp_path: ytdlp_bot.to_string_lossy().into_owned(),
+        gallery_dl_path: gdl_spy.to_string_lossy().into_owned(),
+        ffmpeg_path: "missing-ffmpeg".to_owned(),
+        deno_path: "missing-deno".to_owned(),
+        ytdlp: Default::default(),
+        allowed_origins: Vec::new(),
+        public_base_url: None,
+        file_ttl_seconds: 3600,
+        cleanup_interval_seconds: 60,
+        max_storage_mb: 20480,
+    };
+    let state3 = AppState::new(cfg3, SqliteStore::open_in_memory().expect("db"), storage3)
+        .expect("state3");
+    let job3 = state3
+        .manager
+        .submit_job(CreateJobInput {
+            source_url: "https://www.youtube.com/watch?v=bot".to_owned(),
+            title: None,
+            direct_items: None,
+            cookies: None,
+        })
+        .await
+        .expect("submit bot job");
+    let done3 = wait_terminal(&state3.manager, job3.id).await;
+    assert_eq!(done3.status, JobStatus::Failed);
+    assert!(!gdl_marker.exists(), "gallery-dl must not be invoked for YouTube");
+    let err_msg = done3.error_message.unwrap_or_default();
+    assert!(err_msg.contains("not a bot"));
+    assert!(!err_msg.contains("gallery-dl"));
+
+    server.abort();
 }

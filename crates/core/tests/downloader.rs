@@ -2593,3 +2593,183 @@ async fn buggy_206_without_content_range_falls_back_to_full_get() {
     assert_eq!(res.bytes_written, payload.len() as u64);
     assert_eq!(std::fs::read(&dest).expect("read"), *payload);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn download_split_manifests_runs_single_ffmpeg_remux_with_per_track_headers() {
+    use smf_core::downloaders::{SplitManifestDownloadRequest, download_split_manifests};
+    use std::os::unix::fs::PermissionsExt;
+
+    let video_seg = Arc::new(b"VIDEO_SEG_BYTES_".to_vec());
+    let audio_seg = Arc::new(b"AUDIO_SEG_BYTES_".to_vec());
+    let v_seg_c = Arc::clone(&video_seg);
+    let a_seg_c = Arc::clone(&audio_seg);
+
+    let router = Router::new()
+        .route(
+            "/video.m3u8",
+            axum::routing::get(|headers: HeaderMap| async move {
+                if headers.get("x-track").and_then(|v| v.to_str().ok()) != Some("video") {
+                    return (StatusCode::FORBIDDEN, "missing video header".to_owned());
+                }
+                (
+                    StatusCode::OK,
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\n/vseg/1\n#EXT-X-ENDLIST\n".to_owned(),
+                )
+            }),
+        )
+        .route(
+            "/audio.m3u8",
+            axum::routing::get(|headers: HeaderMap| async move {
+                if headers.get("x-track").and_then(|v| v.to_str().ok()) != Some("audio") {
+                    return (StatusCode::FORBIDDEN, "missing audio header".to_owned());
+                }
+                (
+                    StatusCode::OK,
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\n/aseg/1\n#EXT-X-ENDLIST\n".to_owned(),
+                )
+            }),
+        )
+        .route(
+            "/vseg/{id}",
+            axum::routing::get(move |headers: HeaderMap| {
+                let bytes = (*v_seg_c).clone();
+                async move {
+                    if headers.get("x-track").and_then(|v| v.to_str().ok()) != Some("video") {
+                        return (StatusCode::FORBIDDEN, Vec::new());
+                    }
+                    (StatusCode::OK, bytes)
+                }
+            }),
+        )
+        .route(
+            "/aseg/{id}",
+            axum::routing::get(move |headers: HeaderMap| {
+                let bytes = (*a_seg_c).clone();
+                async move {
+                    if headers.get("x-track").and_then(|v| v.to_str().ok()) != Some("audio") {
+                        return (StatusCode::FORBIDDEN, Vec::new());
+                    }
+                    (StatusCode::OK, bytes)
+                }
+            }),
+        );
+
+    let base_url = spawn_server(router).await;
+    let dir = TempDirGuard::new("split-manifest-1pass");
+    let count_file = dir.path().join("ffmpeg_count");
+    let output = dir.path().join("final.mp4");
+    let mock_ffmpeg = dir.path().join("mock-ffmpeg.sh");
+
+    let script = format!(
+        "#!/usr/bin/env bash\n\
+         set -eu\n\
+         echo x >> '{count}'\n\
+         inputs=()\n\
+         prev=\"\"\n\
+         for a in \"$@\"; do\n\
+           if [ \"$prev\" = \"-i\" ]; then inputs+=(\"$a\"); fi\n\
+           prev=\"$a\"\n\
+         done\n\
+         if [ \"${{#inputs[@]}}\" -ne 2 ]; then\n\
+           echo \"expected exactly 2 inputs, got ${{#inputs[@]}}\" >&2\n\
+           exit 1\n\
+         fi\n\
+         out=\"${{@: -1}}\"\n\
+         cat \"${{inputs[0]}}\" \"${{inputs[1]}}\" > \"$out\"\n",
+        count = count_file.display()
+    );
+    std::fs::write(&mock_ffmpeg, script).expect("write mock ffmpeg");
+    let mut perms = std::fs::metadata(&mock_ffmpeg).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_ffmpeg, perms).expect("chmod");
+
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport");
+    let (_h, token) = cancel_pair();
+    download_split_manifests(
+        &transport,
+        &smf_core::downloaders::ManifestRunnerConfig::default(),
+        mock_ffmpeg.to_str().expect("utf8"),
+        SplitManifestDownloadRequest {
+            video_url: format!("{base_url}/video.m3u8"),
+            video_headers: HashMap::from([("X-Track".to_owned(), "video".to_owned())]),
+            audio_url: format!("{base_url}/audio.m3u8"),
+            audio_headers: HashMap::from([("X-Track".to_owned(), "audio".to_owned())]),
+            output_path: output.clone(),
+        },
+        token,
+        None,
+        None,
+    )
+    .await
+    .expect("split manifests should complete in 1 ffmpeg pass");
+
+    let invocations = std::fs::read_to_string(&count_file)
+        .expect("count")
+        .lines()
+        .count();
+    assert_eq!(invocations, 1, "expected exactly 1 ffmpeg pass, got {invocations}");
+    let combined = std::fs::read(&output).expect("read output");
+    assert_eq!(combined, b"VIDEO_SEG_BYTES_AUDIO_SEG_BYTES_");
+}
+
+#[tokio::test]
+async fn transport_pool_with_http_proxy_routes_requests_and_disables_http3() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+    let proxy_addr = listener.local_addr().expect("addr");
+    let seen_target = Arc::new(Mutex::new(String::new()));
+    let seen_c = Arc::clone(&seen_target);
+
+    let proxy_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            if let Ok(n) = stream.read(&mut buf).await {
+                let first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                *seen_c.lock().await = first_line;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nPROXY_OK!";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let pool = TransportPool::new(TransportConfig {
+        proxy: Some(format!("http://{proxy_addr}")),
+        ..Default::default()
+    })
+    .expect("proxied transport pool");
+
+    assert!(pool.has_proxy());
+    assert!(pool.http3_pool().is_none(), "HTTP/3 must be disabled when proxied");
+
+    let body = pool
+        .bulk_client()
+        .get("http://example.test/file")
+        .send()
+        .await
+        .expect("proxied GET")
+        .text()
+        .await
+        .expect("body text");
+    assert_eq!(body, "PROXY_OK!");
+    let seen = seen_target.lock().await.clone();
+    assert!(
+        seen.starts_with("GET http://example.test/file "),
+        "expected absolute-form HTTP proxy request, got: {seen}"
+    );
+    let _ = proxy_task.await;
+
+    // Non-HTTP proxy scheme must be rejected by TransportPool.
+    let err = TransportPool::new(TransportConfig {
+        proxy: Some("socks5h://127.0.0.1:1080".to_owned()),
+        ..Default::default()
+    })
+    .err()
+    .expect("socks proxy must be rejected by TransportPool");
+    assert!(matches!(err, AppError::BadRequest(_)));
+}

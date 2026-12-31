@@ -124,6 +124,10 @@ pub enum Message {
     DraftGalleryDlChanged(String),
     DraftFfmpegChanged(String),
     DraftDenoChanged(String),
+    DraftCookiesBrowserChanged(String),
+    DraftCookiesFileChanged(String),
+    DraftPotProviderUrlChanged(String),
+    DraftProxyChanged(String),
     PickDownloadFolder,
     FolderPicked(Option<PathBuf>),
     SaveSettings,
@@ -141,6 +145,10 @@ pub struct DesktopApp {
     draft_gallery_dl: String,
     draft_ffmpeg: String,
     draft_deno: String,
+    draft_cookies_browser: String,
+    draft_cookies_file: String,
+    draft_pot_provider_url: String,
+    draft_proxy: String,
     settings_open: bool,
     store: SqliteStore,
     storage: Arc<LocalFileStorage>,
@@ -238,6 +246,10 @@ fn boot() -> (DesktopApp, Task<Message>) {
         draft_gallery_dl: settings.gallery_dl_path.clone(),
         draft_ffmpeg: settings.ffmpeg_path.clone(),
         draft_deno: settings.deno_path.clone(),
+        draft_cookies_browser: settings.cookies_from_browser.clone(),
+        draft_cookies_file: settings.cookies_file.clone(),
+        draft_pot_provider_url: settings.pot_provider_url.clone(),
+        draft_proxy: settings.proxy.clone(),
         settings,
         settings_open: false,
         store,
@@ -531,6 +543,10 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                 state.draft_gallery_dl = state.settings.gallery_dl_path.clone();
                 state.draft_ffmpeg = state.settings.ffmpeg_path.clone();
                 state.draft_deno = state.settings.deno_path.clone();
+                state.draft_cookies_browser = state.settings.cookies_from_browser.clone();
+                state.draft_cookies_file = state.settings.cookies_file.clone();
+                state.draft_pot_provider_url = state.settings.pot_provider_url.clone();
+                state.draft_proxy = state.settings.proxy.clone();
             }
             Task::none()
         }
@@ -552,6 +568,22 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
         }
         Message::DraftDenoChanged(v) => {
             state.draft_deno = v;
+            Task::none()
+        }
+        Message::DraftCookiesBrowserChanged(v) => {
+            state.draft_cookies_browser = v;
+            Task::none()
+        }
+        Message::DraftCookiesFileChanged(v) => {
+            state.draft_cookies_file = v;
+            Task::none()
+        }
+        Message::DraftPotProviderUrlChanged(v) => {
+            state.draft_pot_provider_url = v;
+            Task::none()
+        }
+        Message::DraftProxyChanged(v) => {
+            state.draft_proxy = v;
             Task::none()
         }
         Message::PickDownloadFolder => {
@@ -597,6 +629,10 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                 gallery_dl_path: state.draft_gallery_dl.trim().to_owned(),
                 ffmpeg_path: state.draft_ffmpeg.trim().to_owned(),
                 deno_path: state.draft_deno.trim().to_owned(),
+                cookies_from_browser: state.draft_cookies_browser.trim().to_owned(),
+                cookies_file: state.draft_cookies_file.trim().to_owned(),
+                pot_provider_url: state.draft_pot_provider_url.trim().to_owned(),
+                proxy: state.draft_proxy.trim().to_owned(),
             };
 
             if let Err(err) = std::fs::create_dir_all(&new_settings.download_dir) {
@@ -858,12 +894,49 @@ fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
     ]
     .spacing(10);
 
+    let yt_grid_1 = row![
+        labeled_input(
+            "Cookies trình duyệt (tuỳ chọn: chrome, firefox, edge, brave)",
+            "vd: firefox",
+            &state.draft_cookies_browser,
+            Message::DraftCookiesBrowserChanged,
+        ),
+        labeled_input(
+            "File cookies.txt (tuỳ chọn)",
+            "/đường/dẫn/cookies.txt",
+            &state.draft_cookies_file,
+            Message::DraftCookiesFileChanged,
+        ),
+    ]
+    .spacing(10);
+
+    let yt_grid_2 = row![
+        labeled_input(
+            "PO Token URL (tuỳ chọn, cho YouTube)",
+            "http://127.0.0.1:4416",
+            &state.draft_pot_provider_url,
+            Message::DraftPotProviderUrlChanged,
+        ),
+        labeled_input(
+            "Proxy (tuỳ chọn)",
+            "http://user:pass@host:port",
+            &state.draft_proxy,
+            Message::DraftProxyChanged,
+        ),
+    ]
+    .spacing(10);
+
     let panel = column![
         text("Cài đặt ứng dụng cục bộ (không cần API token)").size(15),
         text("Thư mục lưu file tải về").size(12).color(TEXT_MUTED),
         folder_row,
         tools_grid_1,
         tools_grid_2,
+        text("Tùy chọn YouTube / Cookies (tuỳ chọn)")
+            .size(12)
+            .color(TEXT_MUTED),
+        yt_grid_1,
+        yt_grid_2,
         row![
             text("Lưu ý: Đặt công cụ vào thư mục ./bin cạnh file chạy hoặc cài trong PATH.")
                 .size(12)

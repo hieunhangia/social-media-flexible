@@ -1,9 +1,16 @@
 services:
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    restart: unless-stopped
+    init: true
+
   app:
     build:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    depends_on:
+      - bgutil-provider
     ports:
       - "${APP_PORT:-8787}:8787"
     environment:
@@ -16,12 +23,19 @@ services:
       TEMP_DIR: /data/work
       STORAGE_DIR: /data/files
       DB_PATH: /data/social_media_flexible.db
+      YTDLP_POT_PROVIDER_URL: ${YTDLP_POT_PROVIDER_URL:-http://bgutil-provider:4416}
+      YTDLP_COOKIES_FILE: ${YTDLP_COOKIES_FILE:-}
+      YTDLP_PROXY: ${YTDLP_PROXY:-}
+      YOUTUBE_PLAYER_CLIENTS: ${YOUTUBE_PLAYER_CLIENTS:-}
       FILE_TTL_SECONDS: ${FILE_TTL_SECONDS:-3600}
       CLEANUP_INTERVAL_SECONDS: ${CLEANUP_INTERVAL_SECONDS:-60}
       MAX_STORAGE_MB: ${MAX_STORAGE_MB:-20480}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - app_data:/data
+      # Optional: mount a read-only YouTube Netscape cookies.txt exported from a secondary account
+      # and set YTDLP_COOKIES_FILE=/data/cookies/youtube.txt in .env
+      # - ./youtube-cookies.txt:/data/cookies/youtube.txt:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/health"]
       interval: 30s

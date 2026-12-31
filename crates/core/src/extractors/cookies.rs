@@ -123,8 +123,22 @@ pub struct EphemeralCookieFile {
 
 impl EphemeralCookieFile {
     pub fn create(cookies: &[CookieItem]) -> Result<Self, AppError> {
-        let path = std::env::temp_dir().join(format!("smf-cookies-{}.txt", Uuid::new_v4()));
         let content = format_netscape_cookies(cookies);
+        Self::write_bytes(content.as_bytes())
+    }
+
+    pub fn copy_from_path(src: &Path) -> Result<Self, AppError> {
+        let bytes = std::fs::read(src).map_err(|err| {
+            AppError::BadRequest(format!(
+                "configured cookies file is unreadable '{}': {err}",
+                src.display()
+            ))
+        })?;
+        Self::write_bytes(&bytes)
+    }
+
+    fn write_bytes(bytes: &[u8]) -> Result<Self, AppError> {
+        let path = std::env::temp_dir().join(format!("smf-cookies-{}.txt", Uuid::new_v4()));
 
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -134,7 +148,7 @@ impl EphemeralCookieFile {
             .open(&path)
             .map_err(|err| AppError::Internal(format!("failed to create cookie file: {err}")))?;
 
-        if let Err(err) = file.write_all(content.as_bytes()) {
+        if let Err(err) = file.write_all(bytes) {
             let _ = std::fs::remove_file(&path);
             return Err(AppError::Internal(format!(
                 "failed to write cookie file: {err}"

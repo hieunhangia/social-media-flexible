@@ -29,6 +29,7 @@ fn test_state() -> AppState {
             gallery_dl_path: "nonexistent-gallery-dl".to_string(),
             ffmpeg_path: "nonexistent-ffmpeg".to_string(),
             deno_path: "nonexistent-deno".to_string(),
+            ytdlp: Default::default(),
             allowed_origins: Vec::new(),
             public_base_url: None,
             file_ttl_seconds: 3600,

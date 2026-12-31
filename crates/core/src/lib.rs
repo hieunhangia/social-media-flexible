@@ -7,3 +7,4 @@ pub mod tools;
 
 pub use core::error::AppError;
 pub use core::manager::{CreateJobInput, EngineConfig, JobEvent, JobManager, StorageLayout};
+pub use extractors::YtdlpConfig;

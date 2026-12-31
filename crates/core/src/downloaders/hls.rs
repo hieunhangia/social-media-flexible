@@ -39,6 +39,15 @@ pub struct ManifestDownloadRequest {
     pub headers: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SplitManifestDownloadRequest {
+    pub video_url: String,
+    pub video_headers: HashMap<String, String>,
+    pub audio_url: String,
+    pub audio_headers: HashMap<String, String>,
+    pub output_path: PathBuf,
+}
+
 enum ResolvedManifest {
     NativeSingleTrack {
         plan: TrackPlan,
@@ -195,6 +204,7 @@ pub async fn download_manifest(
                 runner_cfg,
                 ffmpeg_path,
                 &req_headers,
+                &req_headers,
                 video,
                 audio,
                 &req.output_path,
@@ -304,6 +314,135 @@ pub async fn download_manifest(
             .await
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_split_manifests(
+    transport: &TransportPool,
+    runner_cfg: &ManifestRunnerConfig,
+    ffmpeg_path: &str,
+    req: SplitManifestDownloadRequest,
+    cancel: CancelToken,
+    on_progress: Option<ProgressCallback>,
+    on_remux_start: Option<PhaseCallback>,
+) -> Result<PathBuf, AppError> {
+    if cancel.is_canceled() {
+        return Err(AppError::Canceled(
+            "split manifest download canceled before start".into(),
+        ));
+    }
+
+    let v_url = req.video_url.trim();
+    let a_url = req.audio_url.trim();
+    if !(v_url.starts_with("http://") || v_url.starts_with("https://")) {
+        return Err(AppError::BadRequest(
+            "video manifest URL must use http:// or https://".into(),
+        ));
+    }
+    if !(a_url.starts_with("http://") || a_url.starts_with("https://")) {
+        return Err(AppError::BadRequest(
+            "audio manifest URL must use http:// or https://".into(),
+        ));
+    }
+
+    if let Some(parent) = req.output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent).await.map_err(|err| {
+            AppError::ExternalTool(format!("failed to create output directory: {err}"))
+        })?;
+    }
+
+    let v_headers = build_reqwest_headers(&req.video_headers)?;
+    let a_headers = build_reqwest_headers(&req.audio_headers)?;
+
+    let (v_resolved, a_resolved) = tokio::try_join!(
+        resolve_manifest(transport, v_url, &v_headers, &cancel),
+        resolve_manifest(transport, a_url, &a_headers, &cancel),
+    )?;
+
+    // Fast path: 1 ffmpeg pass, balanced 8 video + 4 audio concurrency, native HTTP/3 QUIC+BBR.
+    if let (
+        ResolvedManifest::NativeSingleTrack { plan: video_plan },
+        ResolvedManifest::NativeSingleTrack { plan: audio_plan },
+    ) = (v_resolved, a_resolved)
+    {
+        return run_split_tracks(
+            transport,
+            runner_cfg,
+            ffmpeg_path,
+            &v_headers,
+            &a_headers,
+            video_plan,
+            audio_plan,
+            &req.output_path,
+            cancel,
+            on_progress,
+            on_remux_start,
+        )
+        .await;
+    }
+
+    // Fallback when either playlist is live/multi-variant/ffmpeg-only.
+    let video_temp = make_temp_output_path(&req.output_path, "split_v").with_extension("mp4");
+    let audio_temp = make_temp_output_path(&req.output_path, "split_a").with_extension("m4a");
+    remove_file_if_exists(&video_temp).await;
+    remove_file_if_exists(&audio_temp).await;
+
+    let dl_res = tokio::try_join!(
+        download_manifest(
+            transport,
+            runner_cfg,
+            ffmpeg_path,
+            ManifestDownloadRequest {
+                url: req.video_url,
+                output_path: video_temp.clone(),
+                headers: req.video_headers,
+            },
+            cancel.clone(),
+            on_progress,
+            None,
+        ),
+        download_manifest(
+            transport,
+            runner_cfg,
+            ffmpeg_path,
+            ManifestDownloadRequest {
+                url: req.audio_url,
+                output_path: audio_temp.clone(),
+                headers: req.audio_headers,
+            },
+            cancel.clone(),
+            None,
+            None,
+        ),
+    );
+    if let Err(err) = dl_res {
+        remove_file_if_exists(&video_temp).await;
+        remove_file_if_exists(&audio_temp).await;
+        return Err(err);
+    }
+
+    if let Some(cb) = on_remux_start {
+        cb();
+    }
+    let remux_res = remux_lossless(
+        ffmpeg_path,
+        RemuxRequest {
+            video_path: video_temp.clone(),
+            audio_path: audio_temp.clone(),
+            output_path: req.output_path.clone(),
+            delete_inputs: true,
+        },
+        cancel,
+    )
+    .await;
+    if let Err(err) = remux_res {
+        remove_file_if_exists(&video_temp).await;
+        remove_file_if_exists(&audio_temp).await;
+        return Err(err);
+    }
+    remux_res
 }
 
 async fn resolve_manifest(

@@ -26,24 +26,31 @@ use crate::core::models::JobPatch;
 use crate::core::models::JobStatus;
 use crate::core::models::MediaKind;
 use crate::core::models::NewJobRecord;
+use crate::core::models::Platform;
 use crate::core::models::StoredFile;
 use crate::core::models::detect_platform;
 use crate::core::models::now_epoch_ms;
 use crate::core::zip_store::compute_file_size_and_crc32;
+use crate::downloaders::DownloadConfig;
 use crate::downloaders::DownloadRequest;
 use crate::downloaders::ManifestDownloadRequest;
 use crate::downloaders::ManifestRunnerConfig;
 use crate::downloaders::ProgressCallback;
 use crate::downloaders::RemuxRequest;
 use crate::downloaders::SegmentedDownloader;
+use crate::downloaders::SplitManifestDownloadRequest;
 use crate::downloaders::download_manifest;
+use crate::downloaders::download_split_manifests;
+use crate::downloaders::is_http_proxy_url;
 use crate::downloaders::remux_lossless;
 use crate::extractors::CookieItem;
 use crate::extractors::ExtractedMedia;
 use crate::extractors::ExtractedTrack;
 use crate::extractors::ExtractionResult;
 use crate::extractors::TrackDelivery;
+use crate::extractors::YtdlpConfig;
 use crate::extractors::build_cookie_header_for_url;
+use crate::extractors::download_with_ytdlp_native;
 use crate::extractors::extract_direct;
 use crate::extractors::extract_with_gallery_dl;
 use crate::extractors::extract_with_ytdlp;
@@ -55,7 +62,7 @@ const BROADCAST_INTERVAL: Duration = Duration::from_millis(250);
 const PERSIST_INTERVAL: Duration = Duration::from_secs(1);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
-const GLOBAL_CONNECTION_BUDGET: usize = 24;
+const GLOBAL_CONNECTION_BUDGET: usize = 32;
 const ALBUM_ITEM_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +100,7 @@ pub struct EngineConfig {
     pub gallery_dl_path: String,
     pub ffmpeg_path: String,
     pub deno_path: String,
+    pub ytdlp: YtdlpConfig,
     /// `None` keeps downloaded files permanently (desktop mode).
     pub file_ttl_seconds: Option<u64>,
     pub storage_layout: StorageLayout,
@@ -114,11 +122,23 @@ struct JobManagerInner {
     store: SqliteStore,
     file_storage: Arc<dyn FileStorage>,
     downloader: SegmentedDownloader,
+    proxied_downloader: Option<SegmentedDownloader>,
     global_permits: Arc<Semaphore>,
     semaphore: Arc<Semaphore>,
     active_runs: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
     job_work_locks: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
     events_tx: broadcast::Sender<JobEvent>,
+}
+
+impl JobManagerInner {
+    fn downloader_for_lane(&self, lane: JobLane) -> &SegmentedDownloader {
+        if lane == JobLane::Server
+            && let Some(ref proxied) = self.proxied_downloader
+        {
+            return proxied;
+        }
+        &self.downloader
+    }
 }
 
 struct ScratchDirGuard {
@@ -174,12 +194,34 @@ impl JobManager {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let global_permits = Arc::new(Semaphore::new(GLOBAL_CONNECTION_BUDGET));
         let downloader = downloader.with_global_permits(Arc::clone(&global_permits));
+        let proxied_downloader = config
+            .ytdlp
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| is_http_proxy_url(p))
+            .and_then(|proxy_url| {
+                match SegmentedDownloader::new_with_proxy(
+                    DownloadConfig::default(),
+                    Some(proxy_url.to_owned()),
+                ) {
+                    Ok(dl) => Some(dl.with_global_permits(Arc::clone(&global_permits))),
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "Failed to initialize HTTP-proxied downloader; YouTube will fall back to native yt-dlp"
+                        );
+                        None
+                    }
+                }
+            });
         Self {
             inner: Arc::new(JobManagerInner {
                 config,
                 store,
                 file_storage,
                 downloader,
+                proxied_downloader,
                 global_permits,
                 semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
                 active_runs: Arc::new(Mutex::new(HashMap::new())),
@@ -633,13 +675,14 @@ async fn run_job(
         return;
     }
 
-    let extracted_res = match pre_extracted {
+    let is_youtube_server = job.platform == Platform::Youtube && job.lane == JobLane::Server;
+    let (extracted_res, fallback_cookies) = match pre_extracted {
         Some(mut res) => {
             if let Some(cookie_list) = cookies.as_deref() {
                 attach_cookies_to_extraction(&mut res, cookie_list);
             }
             drop(cookies);
-            Ok(res)
+            (Ok(res), None)
         }
         None => {
             let res = match extract_with_ytdlp(
@@ -647,7 +690,8 @@ async fn run_job(
                 &inner.config.deno_path,
                 &job.source_url,
                 cookies.as_deref(),
-                Some(inner.downloader.transport()),
+                &inner.config.ytdlp,
+                Some(inner.downloader_for_lane(JobLane::Server).transport()),
                 cancel.clone(),
             )
             .await
@@ -655,6 +699,7 @@ async fn run_job(
                 Ok(res) => Ok(res),
                 Err(err)
                     if !cancel.is_canceled()
+                        && job.platform != Platform::Youtube
                         && !matches!(err, AppError::Canceled(_) | AppError::BadRequest(_)) =>
                 {
                     match extract_with_gallery_dl(
@@ -679,8 +724,13 @@ async fn run_job(
                 }
                 Err(err) => Err(err),
             };
-            drop(cookies);
-            res
+            let kept = if is_youtube_server {
+                cookies
+            } else {
+                drop(cookies);
+                None
+            };
+            (res, kept)
         }
     };
 
@@ -783,12 +833,16 @@ async fn run_job(
             match process_and_commit_item(
                 Arc::clone(&inner),
                 job.id,
+                job.source_url.clone(),
+                job.platform,
+                job.lane,
                 job_title.clone(),
                 short_id.clone(),
                 work_dir.clone(),
                 idx,
                 total_items,
                 item,
+                fallback_cookies,
                 want_inline_crc,
                 resumable,
                 Arc::clone(&progress_slots[idx]),
@@ -803,6 +857,7 @@ async fn run_job(
             }
         }
     } else {
+        drop(fallback_cookies);
         let mut join_set: tokio::task::JoinSet<Result<(usize, StoredFile), (AppError, bool)>> =
             tokio::task::JoinSet::new();
         let mut iter = items.into_iter().enumerate();
@@ -813,6 +868,9 @@ async fn run_job(
             {
                 let inner_c = Arc::clone(&inner);
                 let job_id = job.id;
+                let source_url_c = job.source_url.clone();
+                let platform_c = job.platform;
+                let lane_c = job.lane;
                 let title_c = job_title.clone();
                 let short_c = short_id.clone();
                 let work_c = work_dir.clone();
@@ -825,12 +883,16 @@ async fn run_job(
                     let stored = process_and_commit_item(
                         inner_c,
                         job_id,
+                        source_url_c,
+                        platform_c,
+                        lane_c,
                         title_c,
                         short_c,
                         work_c,
                         idx,
                         total_items,
                         item,
+                        None,
                         want_inline_crc,
                         resumable,
                         slot_c,
@@ -941,12 +1003,16 @@ async fn run_job(
 async fn process_and_commit_item(
     inner: Arc<JobManagerInner>,
     job_id: Uuid,
+    source_url: String,
+    platform: Platform,
+    lane: JobLane,
     job_title: Option<String>,
     short_id: String,
     work_dir: PathBuf,
     idx: usize,
     total_items: usize,
     item: ExtractedMedia,
+    fallback_cookies: Option<Vec<CookieItem>>,
     want_inline_crc: bool,
     resumable: bool,
     atomics: Arc<TrackProgressAtomics>,
@@ -958,38 +1024,114 @@ async fn process_and_commit_item(
         return Err((AppError::Canceled("download canceled".to_owned()), false));
     }
 
-    let display_filename = build_display_filename(&item.filename_stem, &item.output_ext);
-    let local_path = work_dir.join(format!("item_{idx:03}_{display_filename}"));
+    let filename_stem = item.filename_stem.clone();
+    let mut display_filename = build_display_filename(&filename_stem, &item.output_ext);
+    let mut local_path = work_dir.join(format!("item_{idx:03}_{display_filename}"));
+    let can_use_ytdlp_native =
+        platform == Platform::Youtube && lane == JobLane::Server && total_items == 1;
+    let proxy_missing_for_http = platform == Platform::Youtube
+        && lane == JobLane::Server
+        && inner
+            .config
+            .ytdlp
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .is_some_and(is_http_proxy_url)
+        && inner.proxied_downloader.is_none();
 
-    let inline_crc: Option<u32> = if item.audio.is_some() {
-        download_and_remux_item(
+    let inline_crc: Option<u32> = if (item.requires_ytdlp_downloader || proxy_missing_for_http)
+        && can_use_ytdlp_native
+    {
+        let (new_name, new_path) = run_ytdlp_native_for_item(
             &inner,
+            &source_url,
             &work_dir,
-            &short_id,
             idx,
-            item,
-            &local_path,
-            resumable,
+            &filename_stem,
+            &item.output_ext,
+            fallback_cookies.as_deref(),
             Arc::clone(&atomics),
             Arc::clone(&remux_notify),
             &cancel,
         )
         .await
         .map_err(|e| (e, false))?;
+        display_filename = new_name;
+        local_path = new_path;
         None
     } else {
-        download_single_item(
-            &inner,
-            item,
-            &local_path,
-            want_inline_crc,
-            resumable,
-            Arc::clone(&atomics),
-            Arc::clone(&remux_notify),
-            &cancel,
-        )
-        .await
-        .map_err(|e| (e, false))?
+        wait_until_available(item.available_at_epoch_secs, &cancel)
+            .await
+            .map_err(|e| (e, false))?;
+
+        let tier1_res = if item.audio.is_some() {
+            download_and_remux_item(
+                &inner,
+                lane,
+                &work_dir,
+                &short_id,
+                idx,
+                item.clone(),
+                &local_path,
+                resumable,
+                Arc::clone(&atomics),
+                Arc::clone(&remux_notify),
+                &cancel,
+            )
+            .await
+            .map(|()| None)
+        } else {
+            download_single_item(
+                &inner,
+                lane,
+                item.clone(),
+                &local_path,
+                want_inline_crc,
+                resumable,
+                Arc::clone(&atomics),
+                Arc::clone(&remux_notify),
+                &cancel,
+            )
+            .await
+        };
+
+        match tier1_res {
+            Ok(crc) => crc,
+            Err(err)
+                if can_use_ytdlp_native && !cancel.is_canceled() && is_http_403_error(&err) =>
+            {
+                tracing::warn!(
+                    job_id = %job_id,
+                    %err,
+                    "Tier-1 YouTube download returned HTTP 403; falling back to native yt-dlp"
+                );
+                cleanup_item_partials(&work_dir, &short_id, idx, &local_path, &item).await;
+                atomics.downloaded.store(0, Ordering::Relaxed);
+                atomics.total.store(0, Ordering::Relaxed);
+                atomics.speed.store(0, Ordering::Relaxed);
+
+                let (new_name, new_path) = run_ytdlp_native_for_item(
+                    &inner,
+                    &source_url,
+                    &work_dir,
+                    idx,
+                    &filename_stem,
+                    &item.output_ext,
+                    fallback_cookies.as_deref(),
+                    Arc::clone(&atomics),
+                    Arc::clone(&remux_notify),
+                    &cancel,
+                )
+                .await
+                .map_err(|e| (e, false))?;
+                display_filename = new_name;
+                local_path = new_path;
+                None
+            }
+            Err(err) => return Err((err, false)),
+        }
     };
 
     if cancel.is_canceled() {
@@ -1078,6 +1220,7 @@ async fn process_and_commit_item(
 #[allow(clippy::too_many_arguments)]
 async fn download_and_remux_item(
     inner: &Arc<JobManagerInner>,
+    lane: JobLane,
     target_dir: &Path,
     short_id: &str,
     idx: usize,
@@ -1093,6 +1236,39 @@ async fn download_and_remux_item(
             "missing audio track for remux".to_owned(),
         ));
     };
+
+    let dl = inner.downloader_for_lane(lane);
+
+    // Fast path for split manifests (e.g. YouTube visionos/web_safari HLS):
+    // 1 ffmpeg pass instead of 3, balanced 8 video + 4 audio concurrency, native HTTP/3 QUIC+BBR.
+    if item.primary.delivery == TrackDelivery::ManifestFfmpeg
+        && audio_track.delivery == TrackDelivery::ManifestFfmpeg
+    {
+        let runner_cfg = ManifestRunnerConfig {
+            global_permits: Some(Arc::clone(&inner.global_permits)),
+            ..Default::default()
+        };
+        let notify = Arc::clone(&remux_notify);
+        return download_split_manifests(
+            dl.transport(),
+            &runner_cfg,
+            &inner.config.ffmpeg_path,
+            SplitManifestDownloadRequest {
+                video_url: item.primary.url,
+                video_headers: item.primary.headers,
+                audio_url: audio_track.url,
+                audio_headers: audio_track.headers,
+                output_path: final_path.to_path_buf(),
+            },
+            cancel.clone(),
+            Some(atomics.callback()),
+            Some(Arc::new(move || {
+                notify.notify_one();
+            })),
+        )
+        .await
+        .map(|_| ());
+    }
 
     let video_temp = target_dir.join(format!(".{short_id}_{idx}_v.{}", item.primary.ext));
     let audio_temp = target_dir.join(format!(".{short_id}_{idx}_a.{}", audio_track.ext));
@@ -1152,24 +1328,9 @@ async fn download_and_remux_item(
         Arc::clone(&atomics),
     );
 
-    let v_req = DownloadRequest {
-        url: item.primary.url,
-        dest_path: video_temp.clone(),
-        headers: item.primary.headers,
-        compute_crc32: false,
-        resume: resumable,
-    };
-    let a_req = DownloadRequest {
-        url: audio_track.url,
-        dest_path: audio_temp.clone(),
-        headers: audio_track.headers,
-        compute_crc32: false,
-        resume: resumable,
-    };
-
     let dl_res = tokio::try_join!(
-        inner.downloader.download(v_req, cancel.clone(), Some(v_cb)),
-        inner.downloader.download(a_req, cancel.clone(), Some(a_cb)),
+        download_track_to_path(inner, dl, item.primary, &video_temp, resumable, v_cb, cancel),
+        download_track_to_path(inner, dl, audio_track, &audio_temp, resumable, a_cb, cancel),
     );
 
     if let Err(err) = dl_res {
@@ -1209,9 +1370,162 @@ async fn download_and_remux_item(
     Ok(())
 }
 
+async fn download_track_to_path(
+    inner: &Arc<JobManagerInner>,
+    dl: &SegmentedDownloader,
+    track: ExtractedTrack,
+    dest_path: &Path,
+    resumable: bool,
+    on_progress: ProgressCallback,
+    cancel: &CancelToken,
+) -> Result<(), AppError> {
+    if track.delivery == TrackDelivery::ManifestFfmpeg {
+        let runner_cfg = ManifestRunnerConfig {
+            global_permits: Some(Arc::clone(&inner.global_permits)),
+            ..Default::default()
+        };
+        download_manifest(
+            dl.transport(),
+            &runner_cfg,
+            &inner.config.ffmpeg_path,
+            ManifestDownloadRequest {
+                url: track.url,
+                output_path: dest_path.to_path_buf(),
+                headers: track.headers,
+            },
+            cancel.clone(),
+            Some(on_progress),
+            None,
+        )
+        .await
+        .map(|_| ())
+    } else {
+        let req = DownloadRequest {
+            url: track.url,
+            dest_path: dest_path.to_path_buf(),
+            headers: track.headers,
+            compute_crc32: false,
+            resume: resumable,
+        };
+        dl.download(req, cancel.clone(), Some(on_progress))
+            .await
+            .map(|_| ())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ytdlp_native_for_item(
+    inner: &Arc<JobManagerInner>,
+    source_url: &str,
+    work_dir: &Path,
+    idx: usize,
+    filename_stem: &str,
+    default_ext: &str,
+    cookies: Option<&[CookieItem]>,
+    atomics: Arc<TrackProgressAtomics>,
+    remux_notify: Arc<tokio::sync::Notify>,
+    cancel: &CancelToken,
+) -> Result<(String, PathBuf), AppError> {
+    let sub_dir = work_dir.join(format!("ytdlp_{idx:03}"));
+    let _ = tokio::fs::remove_dir_all(&sub_dir).await;
+    let notify = Arc::clone(&remux_notify);
+
+    let produced = download_with_ytdlp_native(
+        &inner.config.ytdlp_path,
+        &inner.config.deno_path,
+        &inner.config.ffmpeg_path,
+        source_url,
+        &sub_dir,
+        cookies,
+        &inner.config.ytdlp,
+        cancel.clone(),
+        Some(atomics.callback()),
+        Some(Arc::new(move || {
+            notify.notify_one();
+        })),
+    )
+    .await;
+
+    let produced_path = match produced {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = tokio::fs::remove_dir_all(&sub_dir).await;
+            return Err(err);
+        }
+    };
+
+    let actual_ext = produced_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_ext.to_owned());
+
+    let final_filename = build_display_filename(filename_stem, &actual_ext);
+    let final_local_path = work_dir.join(format!("item_{idx:03}_{final_filename}"));
+    remove_file_if_exists(&final_local_path).await;
+
+    if let Err(err) = tokio::fs::rename(&produced_path, &final_local_path).await {
+        let _ = tokio::fs::remove_dir_all(&sub_dir).await;
+        return Err(AppError::Internal(format!(
+            "failed to move yt-dlp output file: {err}"
+        )));
+    }
+    let _ = tokio::fs::remove_dir_all(&sub_dir).await;
+    Ok((final_filename, final_local_path))
+}
+
+async fn wait_until_available(
+    available_at_epoch_secs: Option<i64>,
+    cancel: &CancelToken,
+) -> Result<(), AppError> {
+    let Some(avail_secs) = available_at_epoch_secs else {
+        return Ok(());
+    };
+    let now_secs = now_epoch_ms() / 1000;
+    if avail_secs <= now_secs {
+        return Ok(());
+    }
+    let wait_secs = (avail_secs - now_secs).saturating_add(1).min(120) as u64;
+    tracing::info!(
+        wait_secs,
+        avail_secs,
+        "Waiting for YouTube stream available_at pre-playback delay"
+    );
+    tokio::select! {
+        _ = cancel.cancelled() => Err(AppError::Canceled("download canceled".to_owned())),
+        _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => Ok(()),
+    }
+}
+
+fn is_http_403_error(err: &AppError) -> bool {
+    let AppError::Download(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("403") || lower.contains("forbidden")
+}
+
+async fn cleanup_item_partials(
+    work_dir: &Path,
+    short_id: &str,
+    idx: usize,
+    local_path: &Path,
+    item: &ExtractedMedia,
+) {
+    remove_temp_with_part(local_path).await;
+    let video_temp = work_dir.join(format!(".{short_id}_{idx}_v.{}", item.primary.ext));
+    remove_temp_with_part(&video_temp).await;
+    if let Some(ref audio) = item.audio {
+        let audio_temp = work_dir.join(format!(".{short_id}_{idx}_a.{}", audio.ext));
+        remove_temp_with_part(&audio_temp).await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_single_item(
     inner: &Arc<JobManagerInner>,
+    lane: JobLane,
     item: ExtractedMedia,
     final_path: &Path,
     compute_crc32: bool,
@@ -1220,6 +1534,7 @@ async fn download_single_item(
     remux_notify: Arc<tokio::sync::Notify>,
     cancel: &CancelToken,
 ) -> Result<Option<u32>, AppError> {
+    let dl = inner.downloader_for_lane(lane);
     if item.primary.delivery == TrackDelivery::ManifestFfmpeg {
         let runner_cfg = ManifestRunnerConfig {
             global_permits: Some(Arc::clone(&inner.global_permits)),
@@ -1227,7 +1542,7 @@ async fn download_single_item(
         };
         let notify = Arc::clone(&remux_notify);
         download_manifest(
-            inner.downloader.transport(),
+            dl.transport(),
             &runner_cfg,
             &inner.config.ffmpeg_path,
             ManifestDownloadRequest {
@@ -1252,9 +1567,7 @@ async fn download_single_item(
             resume: resumable,
         };
 
-        inner
-            .downloader
-            .download(req, cancel.clone(), Some(atomics.callback()))
+        dl.download(req, cancel.clone(), Some(atomics.callback()))
             .await
             .map(|res| res.crc32)
     }

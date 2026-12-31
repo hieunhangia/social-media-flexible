@@ -556,6 +556,12 @@ input[type="password"]:focus {
   border-color: #e4e4e7;
 }
 
+.badge.platform-youtube {
+  color: #b91c1c;
+  background: #fef2f2;
+  border-color: #fecaca;
+}
+
 .badge.status-queued {
   color: var(--text-secondary);
   background: var(--neutral-bg);

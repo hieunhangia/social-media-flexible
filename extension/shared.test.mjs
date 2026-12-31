@@ -10,6 +10,7 @@ import {
   decodeCaptureHash,
   summarizeCaptureMedia,
 } from "../web/capture-payload.js";
+import { detectPlatformClient, friendlyErrorMessage } from "../web/format.js";
 import {
   CAPTURE_BASE_URL,
   DESKTOP_CODE_PREFIX,
@@ -310,4 +311,27 @@ test("build-extension.mjs outputs clean Chromium and Firefox MV3 packages withou
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
+});
+
+test("web/format.js detects YouTube and distinguishes bot-check errors from private/login errors", () => {
+  assert.equal(detectPlatformClient("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "youtube");
+  assert.equal(detectPlatformClient("https://youtu.be/dQw4w9WgXcQ"), "youtube");
+  assert.equal(detectPlatformClient("https://music.youtube.com/watch?v=abc"), "youtube");
+  assert.equal(detectPlatformClient("https://www.youtube-nocookie.com/embed/abc"), "youtube");
+  assert.equal(detectPlatformClient("https://notyoutube.com/watch?v=abc"), "unknown");
+
+  const botMsg = friendlyErrorMessage(
+    "yt-dlp exited with status 1: ERROR: [youtube] Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies",
+  );
+  assert.ok(botMsg.includes("bot"));
+  assert.ok(botMsg.includes("PO Token"));
+  assert.ok(!botMsg.includes("riêng tư"));
+
+  const curlyBotMsg = friendlyErrorMessage(
+    "Sign in to confirm you’re not a bot",
+  );
+  assert.ok(curlyBotMsg.includes("PO Token"));
+
+  const privMsg = friendlyErrorMessage("ERROR: Private video. Sign in if you've been granted access");
+  assert.ok(privMsg.includes("riêng tư"));
 });

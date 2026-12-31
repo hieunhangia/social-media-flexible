@@ -26,6 +26,7 @@ use crate::downloaders::transport::{
 use crate::downloaders::{DEFAULT_USER_AGENT, safe_url_host};
 
 const INITIAL_PROBE_CAP: u64 = 512 * 1024;
+const COLD_START_MAX_BLOCK: u64 = 2 * 1024 * 1024;
 const MIN_SPLIT_CAP: u64 = 256 * 1024;
 const ALIGN_BOUNDARY: u64 = 64 * 1024;
 const CHECKPOINT_SAVE_INTERVAL: Duration = Duration::from_secs(2);
@@ -59,10 +60,10 @@ pub struct DownloadConfig {
 impl Default for DownloadConfig {
     fn default() -> Self {
         Self {
-            initial_connections: 4,
+            initial_connections: 6,
             max_connections: 16,
             min_segment_size: 256 * 1024,
-            max_block_size: 4 * 1024 * 1024,
+            max_block_size: 8 * 1024 * 1024,
             max_retries: 4,
             connect_timeout: Duration::from_secs(15),
             read_timeout: Duration::from_secs(30),
@@ -110,10 +111,18 @@ struct InitialProbeOutcome {
 
 impl SegmentedDownloader {
     pub fn new(config: DownloadConfig) -> Result<Self, AppError> {
+        Self::new_with_proxy(config, None)
+    }
+
+    pub fn new_with_proxy(
+        config: DownloadConfig,
+        proxy: Option<String>,
+    ) -> Result<Self, AppError> {
         let transport = TransportPool::new(TransportConfig {
             connect_timeout: config.connect_timeout,
             read_timeout: config.read_timeout,
             bulk_pool_max_idle: config.max_connections.max(16).saturating_mul(2),
+            proxy,
         })?;
         Ok(Self {
             transport,
@@ -810,7 +819,7 @@ impl SegmentedDownloader {
         let downloaded = Arc::new(AtomicU64::new(initial_completed));
         let max_conns = self.config.max_connections.max(1);
         let init_conns = self.config.initial_connections.clamp(1, max_conns);
-        let target_conns = Arc::new(AtomicUsize::new(init_conns));
+        let mut aimd = AimdController::new(init_conns, max_conns);
         let peak_conns = Arc::new(AtomicUsize::new(1));
         let min_seg = self.config.min_segment_size.max(1024);
         let min_split = min_seg.clamp(1024, MIN_SPLIT_CAP);
@@ -897,7 +906,6 @@ impl SegmentedDownloader {
         let mut last_aimd = Instant::now();
         let mut last_checkpoint = Instant::now();
         let mut speed_est = SpeedEstimator::new();
-        let mut prev_aimd_bps = 0u64;
         let mut retry_pause_until: Option<Instant> = None;
         let mut first_err: Option<AppError> = None;
         let mut active_workers = 1usize;
@@ -969,8 +977,7 @@ impl SegmentedDownloader {
                     match joined {
                         Some(Ok(WorkerOutcome::Done)) => {}
                         Some(Ok(WorkerOutcome::RetryableThrottle { retry_after })) => {
-                            let cur = target_conns.load(Ordering::Relaxed);
-                            target_conns.store((cur / 2).max(1), Ordering::Relaxed);
+                            aimd.on_throttle();
                             let pause = retry_after.unwrap_or(Duration::from_millis(400));
                             retry_pause_until = Some(Instant::now() + pause);
                         }
@@ -1011,26 +1018,18 @@ impl SegmentedDownloader {
                         last_aimd = now;
                         let cur_bytes = downloaded.load(Ordering::Relaxed);
                         let cur_bps = speed_est.record(cur_bytes);
-                        let (errs, pending_ra) = {
+                        let (errs, pending_ra, has_pending_work) = {
                             let mut st = scheduler.lock().unwrap_or_else(|e| e.into_inner());
                             let e = st.errors_in_window;
                             st.errors_in_window = 0;
-                            (e, st.last_retry_after.take())
+                            (e, st.last_retry_after.take(), !st.pending.is_empty())
                         };
-                        let cur_target = target_conns.load(Ordering::Relaxed);
-                        if errs > 0 {
-                            let reduced = (cur_target / 2).max(1);
-                            target_conns.store(reduced, Ordering::Relaxed);
-                            if let Some(ra) = pending_ra {
-                                retry_pause_until = Some(now + ra);
-                            }
-                        } else if prev_aimd_bps > 0
-                            && (cur_bps as f64) >= (prev_aimd_bps as f64) * 1.12
-                            && cur_target < max_conns
+                        aimd.on_interval(cur_bps, errs, has_pending_work);
+                        if errs > 0
+                            && let Some(ra) = pending_ra
                         {
-                            target_conns.store((cur_target + 2).min(max_conns), Ordering::Relaxed);
+                            retry_pause_until = Some(now + ra);
                         }
-                        prev_aimd_bps = cur_bps;
                     }
 
                     // Periodic atomic checkpoint save.
@@ -1048,7 +1047,7 @@ impl SegmentedDownloader {
             // Spawn new workers (from pending queue or ETA work-stealing / hedging) up to target_conns.
             let paused = retry_pause_until.is_some_and(|until| Instant::now() < until);
             if !paused {
-                let desired = target_conns.load(Ordering::Relaxed);
+                let desired = aimd.target();
                 spawn_needed = desired.saturating_sub(active_workers);
                 for _ in 0..spawn_needed {
                     let permit = match self.acquire_extra_permit(active_workers) {
@@ -1218,16 +1217,97 @@ fn update_peak(peak: &AtomicUsize, current: usize) {
     }
 }
 
-fn adaptive_block_size(total_bps: u64, active_workers: usize, min_seg: u64, max_block: u64) -> u64 {
-    if total_bps == 0 {
-        return min_seg;
+struct AimdController {
+    init_conns: usize,
+    max_conns: usize,
+    target_conns: usize,
+    baseline_bps: u64,
+    probing: bool,
+    cooldown_ticks: u32,
+}
+
+impl AimdController {
+    fn new(init_conns: usize, max_conns: usize) -> Self {
+        let max_c = max_conns.max(1);
+        let init_c = init_conns.clamp(1, max_c);
+        Self {
+            init_conns: init_c,
+            max_conns: max_c,
+            target_conns: init_c,
+            baseline_bps: 0,
+            probing: false,
+            cooldown_ticks: 0,
+        }
     }
-    let per_worker = total_bps / (active_workers.max(1) as u64);
-    let clamped = per_worker.clamp(min_seg, max_block.max(min_seg));
-    if clamped >= ALIGN_BOUNDARY {
-        (clamped / ALIGN_BOUNDARY) * ALIGN_BOUNDARY
+
+    fn target(&self) -> usize {
+        self.target_conns
+    }
+
+    fn on_throttle(&mut self) -> usize {
+        self.target_conns = (self.target_conns / 2).max(1);
+        self.probing = false;
+        self.baseline_bps = 0;
+        self.cooldown_ticks = 4;
+        self.target_conns
+    }
+
+    fn on_interval(&mut self, cur_bps: u64, errs: usize, has_pending_work: bool) -> usize {
+        if errs > 0 {
+            return self.on_throttle();
+        }
+        if self.probing {
+            let improved =
+                cur_bps.saturating_mul(100) >= self.baseline_bps.saturating_mul(108);
+            if improved && self.target_conns < self.max_conns && has_pending_work {
+                self.baseline_bps = cur_bps;
+                self.target_conns = (self.target_conns + 2).min(self.max_conns);
+            } else if improved {
+                self.baseline_bps = cur_bps;
+                self.probing = false;
+            } else {
+                let regressed =
+                    cur_bps.saturating_mul(100) < self.baseline_bps.saturating_mul(95);
+                let step_back = if regressed { 2 } else { 1 };
+                self.target_conns = self
+                    .target_conns
+                    .saturating_sub(step_back)
+                    .max(self.init_conns);
+                self.probing = false;
+                self.cooldown_ticks = 5;
+            }
+        } else if self.cooldown_ticks > 0 {
+            self.cooldown_ticks -= 1;
+        } else if cur_bps > 0 && self.target_conns < self.max_conns && has_pending_work {
+            self.baseline_bps = cur_bps;
+            self.target_conns = (self.target_conns + 2).min(self.max_conns);
+            self.probing = true;
+        }
+        self.target_conns
+    }
+}
+
+fn adaptive_block_size(
+    total_bps: u64,
+    active_workers: usize,
+    min_seg: u64,
+    max_block: u64,
+    remaining_bytes: u64,
+) -> u64 {
+    let max_b = max_block.max(min_seg);
+    let raw = if total_bps == 0 {
+        let cold_cap = max_b.min(COLD_START_MAX_BLOCK);
+        let divisor = (active_workers.max(4) as u64).saturating_mul(4);
+        (remaining_bytes / divisor).clamp(min_seg, cold_cap.max(min_seg))
     } else {
-        clamped
+        let per_worker = total_bps / (active_workers.max(1) as u64);
+        // Target ~2 seconds per Range request to amortize RTT while staying <= max_block (8 MiB).
+        per_worker.saturating_mul(2).clamp(min_seg, max_b)
+    };
+    if raw >= ALIGN_BOUNDARY {
+        (raw / ALIGN_BOUNDARY) * ALIGN_BOUNDARY
+    } else {
+        raw
     }
 }
 
@@ -1245,8 +1325,8 @@ fn claim_next_task(
 
     // 1. Prefer pulling an adaptive-sized block from the pending queue (100% Keep-Alive reuse).
     if let Some((p_start, p_end)) = st.pending.pop_front() {
-        let block_size = adaptive_block_size(total_bps, active_workers, min_seg, max_block);
         let p_len = p_end.saturating_sub(p_start).saturating_add(1);
+        let block_size = adaptive_block_size(total_bps, active_workers, min_seg, max_block, p_len);
         let assign_end = if p_len > block_size.saturating_add(min_seg / 2) {
             let e = p_start + block_size - 1;
             st.pending.push_front((e + 1, p_end));
@@ -1904,4 +1984,68 @@ fn is_retryable_status(status: StatusCode) -> bool {
     status == StatusCode::REQUEST_TIMEOUT
         || status == StatusCode::TOO_MANY_REQUESTS
         || status.is_server_error()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aimd_controller_ramps_proactively_to_max_and_stops_on_saturation() {
+        let mut aimd = AimdController::new(6, 16);
+        assert_eq!(aimd.target(), 6);
+
+        // First tick starts probing: 6 -> 8
+        assert_eq!(aimd.on_interval(10_000_000, 0, true), 8);
+        // Sustained >=8% growth keeps ramping all the way to max=16
+        assert_eq!(aimd.on_interval(11_000_000, 0, true), 10);
+        assert_eq!(aimd.on_interval(12_000_000, 0, true), 12);
+        assert_eq!(aimd.on_interval(13_500_000, 0, true), 14);
+        assert_eq!(aimd.on_interval(15_000_000, 0, true), 16);
+        // At max: stays at 16 and clears probing
+        assert_eq!(aimd.on_interval(17_000_000, 0, true), 16);
+
+        // Saturated probe steps back by 1 and enters cooldown
+        let mut sat = AimdController::new(6, 16);
+        assert_eq!(sat.on_interval(10_000_000, 0, true), 8);
+        assert_eq!(sat.on_interval(10_200_000, 0, true), 7);
+        for _ in 0..5 {
+            assert_eq!(sat.on_interval(10_200_000, 0, true), 7);
+        }
+        // After cooldown expires, probes again
+        assert_eq!(sat.on_interval(10_200_000, 0, true), 9);
+        // Contention regression (<95% of baseline) steps back by 2
+        assert_eq!(sat.on_interval(9_000_000, 0, true), 7);
+
+        // Throttle halves target and triggers cooldown
+        assert_eq!(sat.on_throttle(), 3);
+        for _ in 0..4 {
+            assert_eq!(sat.on_interval(5_000_000, 0, true), 3);
+        }
+        assert_eq!(sat.on_interval(5_000_000, 0, true), 5);
+    }
+
+    #[test]
+    fn adaptive_block_size_cold_start_and_scaling() {
+        let min_seg = 256 * 1024;
+        let max_block = 8 * 1024 * 1024;
+
+        // Cold start on 200 MiB file jumps straight to 2 MiB blocks
+        assert_eq!(
+            adaptive_block_size(0, 1, min_seg, max_block, 200 * 1024 * 1024),
+            2 * 1024 * 1024
+        );
+        // Cold start on small 16 KiB unit-test file preserves min_seg (1024)
+        assert_eq!(adaptive_block_size(0, 1, 1024, 4096, 16 * 1024), 1024);
+
+        // Warm scaling targets ~2s per request and caps at 8 MiB (below YouTube's 10 MiB cliff)
+        assert_eq!(
+            adaptive_block_size(12 * 1024 * 1024, 6, min_seg, max_block, 200 * 1024 * 1024),
+            4 * 1024 * 1024
+        );
+        assert_eq!(
+            adaptive_block_size(60 * 1024 * 1024, 6, min_seg, max_block, 200 * 1024 * 1024),
+            8 * 1024 * 1024
+        );
+    }
 }

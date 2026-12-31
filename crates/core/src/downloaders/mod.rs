@@ -31,8 +31,9 @@ pub(crate) fn safe_url_host(url: &str) -> &str {
 
 pub use dns::{CachedMultiIpResolver, DEFAULT_DNS_CACHE_TTL};
 pub use hls::{
-    ManifestDownloadRequest, ManifestFormat, build_manifest_ffmpeg_args, build_pipe_ffmpeg_args,
-    download_manifest, parse_media_playlist, strip_disguised_ts_prefix,
+    ManifestDownloadRequest, ManifestFormat, SplitManifestDownloadRequest,
+    build_manifest_ffmpeg_args, build_pipe_ffmpeg_args, download_manifest,
+    download_split_manifests, parse_media_playlist, strip_disguised_ts_prefix,
 };
 pub use http::{
     DownloadConfig, DownloadProgress, DownloadRequest, DownloadResult, ProgressCallback,
@@ -44,7 +45,7 @@ pub use manifest_runner::{
 };
 pub use remux::{RemuxRequest, remux_lossless};
 pub use speed::SpeedEstimator;
-pub use transport::{TransportConfig, TransportPool, parse_retry_after};
+pub use transport::{TransportConfig, TransportPool, is_http_proxy_url, parse_retry_after};
 
 #[cfg(test)]
 mod tests {

@@ -43,6 +43,7 @@ fn test_config(token: &str, allowed_origins: Vec<String>, base: &std::path::Path
         gallery_dl_path: "definitely-missing-gallery-dl-binary".to_string(),
         ffmpeg_path: "definitely-missing-ffmpeg-binary".to_string(),
         deno_path: "definitely-missing-deno-binary".to_string(),
+        ytdlp: Default::default(),
         allowed_origins,
         public_base_url: None,
         file_ttl_seconds: 3600,
@@ -118,6 +119,30 @@ fn detect_platform_handles_valid_and_spoofed_urls() {
     );
     assert_eq!(
         detect_platform("https://tiktok.com.evil.com"),
+        Platform::Unknown
+    );
+    assert_eq!(
+        detect_platform("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+        Platform::Youtube
+    );
+    assert_eq!(
+        detect_platform("https://youtu.be/dQw4w9WgXcQ"),
+        Platform::Youtube
+    );
+    assert_eq!(
+        detect_platform("https://music.youtube.com/watch?v=abc"),
+        Platform::Youtube
+    );
+    assert_eq!(
+        detect_platform("https://www.youtube-nocookie.com/embed/abc"),
+        Platform::Youtube
+    );
+    assert_eq!(
+        detect_platform("https://notyoutube.com/watch?v=abc"),
+        Platform::Unknown
+    );
+    assert_eq!(
+        detect_platform("https://youtube.com.evil.com/watch?v=abc"),
         Platform::Unknown
     );
     assert_eq!(detect_platform("not a url"), Platform::Unknown);

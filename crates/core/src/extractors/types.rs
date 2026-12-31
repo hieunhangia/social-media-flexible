@@ -48,6 +48,10 @@ pub struct ExtractedMedia {
     pub primary: ExtractedTrack,
     pub audio: Option<ExtractedTrack>,
     pub output_ext: String,
+    #[serde(default)]
+    pub available_at_epoch_secs: Option<i64>,
+    #[serde(default)]
+    pub requires_ytdlp_downloader: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

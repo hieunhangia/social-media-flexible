@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use smf_core::EngineConfig;
 use smf_core::StorageLayout;
+use smf_core::YtdlpConfig;
 use smf_core::core::error::AppError;
 
 const DEFAULT_HOST: &str = "0.0.0.0";
@@ -34,6 +35,7 @@ pub struct AppConfig {
     pub gallery_dl_path: String,
     pub ffmpeg_path: String,
     pub deno_path: String,
+    pub ytdlp: YtdlpConfig,
     pub allowed_origins: Vec<String>,
     pub public_base_url: Option<String>,
     pub file_ttl_seconds: u64,
@@ -87,6 +89,25 @@ impl AppConfig {
         let ffmpeg_path =
             non_empty("FFMPEG_PATH").unwrap_or_else(|| DEFAULT_FFMPEG_PATH.to_owned());
         let deno_path = non_empty("DENO_PATH").unwrap_or_else(|| DEFAULT_DENO_PATH.to_owned());
+
+        let cookies_file = non_empty("YTDLP_COOKIES_FILE").map(PathBuf::from);
+        let pot_provider_url = match non_empty("YTDLP_POT_PROVIDER_URL") {
+            Some(raw) => Some(validate_http_url("YTDLP_POT_PROVIDER_URL", &raw)?),
+            None => None,
+        };
+        let proxy = match non_empty("YTDLP_PROXY") {
+            Some(raw) => Some(validate_proxy_url("YTDLP_PROXY", &raw)?),
+            None => None,
+        };
+        let youtube_player_clients = non_empty("YOUTUBE_PLAYER_CLIENTS");
+        let ytdlp = YtdlpConfig {
+            cookies_file,
+            cookies_from_browser: None,
+            pot_provider_url,
+            proxy,
+            youtube_player_clients,
+        };
+
         let allowed_origins = lookup("ALLOWED_ORIGINS")
             .unwrap_or_default()
             .split(',')
@@ -143,6 +164,7 @@ impl AppConfig {
             gallery_dl_path,
             ffmpeg_path,
             deno_path,
+            ytdlp,
             allowed_origins,
             public_base_url,
             file_ttl_seconds,
@@ -158,6 +180,7 @@ impl AppConfig {
             gallery_dl_path: self.gallery_dl_path.clone(),
             ffmpeg_path: self.ffmpeg_path.clone(),
             deno_path: self.deno_path.clone(),
+            ytdlp: self.ytdlp.clone(),
             file_ttl_seconds: Some(self.file_ttl_seconds),
             storage_layout: StorageLayout::JobScoped,
             compute_album_crc32: true,
@@ -222,6 +245,20 @@ fn validate_http_url(name: &str, raw: &str) -> Result<String, AppError> {
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return Err(AppError::BadRequest(format!(
             "{name} must start with http:// or https://"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_proxy_url(name: &str, raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let valid = ["http://", "https://", "socks4://", "socks4a://", "socks5://", "socks5h://"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix));
+    if !valid {
+        return Err(AppError::BadRequest(format!(
+            "{name} must start with http://, https://, socks4://, socks4a://, socks5://, or socks5h://"
         )));
     }
     Ok(trimmed.to_owned())

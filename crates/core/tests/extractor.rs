@@ -10,8 +10,11 @@ use smf_core::core::models::Platform;
 use smf_core::extractors::CookieItem;
 use smf_core::extractors::EphemeralCookieFile;
 use smf_core::extractors::TrackDelivery;
+use smf_core::extractors::YtdlpArgOptions;
+use smf_core::extractors::YtdlpConfig;
 use smf_core::extractors::build_cookie_header_for_url;
 use smf_core::extractors::cookies::format_netscape_cookies;
+use smf_core::extractors::download_with_ytdlp_native;
 use smf_core::extractors::extract_direct;
 use smf_core::extractors::extract_with_ytdlp;
 use smf_core::extractors::gallery_dl::build_gallery_dl_args;
@@ -21,6 +24,8 @@ use smf_core::extractors::sanitize_filename;
 use smf_core::extractors::types::choose_remux_container;
 use smf_core::extractors::types::infer_extension_from_url;
 use smf_core::extractors::ytdlp::build_ytdlp_args;
+use smf_core::extractors::ytdlp::build_ytdlp_download_args;
+use smf_core::extractors::ytdlp::parse_ytdlp_progress_line;
 
 #[test]
 fn sanitize_filename_handles_reserved_forbidden_dots_and_utf8() {
@@ -493,7 +498,13 @@ fn parse_ytdlp_json_errors_on_invalid_json_and_missing_url() {
 
 #[test]
 fn build_ytdlp_args_with_and_without_cookie_file_and_impersonate() {
-    let without = build_ytdlp_args("https://www.tiktok.com/@a/video/1", "deno", None, false);
+    let without = build_ytdlp_args(
+        "https://www.tiktok.com/@a/video/1",
+        &YtdlpArgOptions {
+            deno_path: "deno",
+            ..Default::default()
+        },
+    );
     let without_strs: Vec<String> = without
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
@@ -516,6 +527,7 @@ fn build_ytdlp_args_with_and_without_cookie_file_and_impersonate() {
     assert!(rc_idx < sep_without);
     assert!(!without_strs.contains(&"--cookies".to_owned()));
     assert!(!without_strs.contains(&"--impersonate".to_owned()));
+    assert!(!without_strs.contains(&"--force-ipv4".to_owned()));
     assert_eq!(without_strs[without_strs.len() - 2], "--");
     assert_eq!(
         without_strs[without_strs.len() - 1],
@@ -524,9 +536,12 @@ fn build_ytdlp_args_with_and_without_cookie_file_and_impersonate() {
 
     let with_cookie = build_ytdlp_args(
         "https://www.facebook.com/reel/1",
-        "/usr/local/bin/deno",
-        Some(Path::new("/tmp/cookies.txt")),
-        true,
+        &YtdlpArgOptions {
+            deno_path: "/usr/local/bin/deno",
+            cookie_file: Some(Path::new("/tmp/cookies.txt")),
+            impersonate: true,
+            ..Default::default()
+        },
     );
     let with_strs: Vec<String> = with_cookie
         .into_iter()
@@ -787,6 +802,7 @@ async fn extract_with_ytdlp_retries_impersonate_and_tiktok_cookieless() {
         "deno",
         "https://www.tiktok.com/@creator/video/123",
         Some(&cookies),
+        &YtdlpConfig::default(),
         None,
         token,
     )
@@ -815,6 +831,7 @@ async fn extract_with_ytdlp_precanceled_and_missing_binary() {
         "deno",
         "https://www.facebook.com/reel/1",
         None,
+        &YtdlpConfig::default(),
         None,
         token,
     )
@@ -838,6 +855,7 @@ async fn extract_with_ytdlp_precanceled_and_missing_binary() {
         "deno",
         "https://www.facebook.com/reel/1",
         Some(&cookies),
+        &YtdlpConfig::default(),
         None,
         token2,
     )
@@ -882,6 +900,7 @@ async fn extract_with_ytdlp_caches_impersonate_hint_across_calls() {
         "deno",
         "https://www.tiktok.com/@a/video/1",
         None,
+        &YtdlpConfig::default(),
         Some(&transport),
         t1,
     )
@@ -896,6 +915,7 @@ async fn extract_with_ytdlp_caches_impersonate_hint_across_calls() {
         "deno",
         "https://www.tiktok.com/@a/video/2",
         None,
+        &YtdlpConfig::default(),
         Some(&transport),
         t2,
     )
@@ -908,6 +928,543 @@ async fn extract_with_ytdlp_caches_impersonate_hint_across_calls() {
     assert!(!calls[0].contains("--impersonate"));
     assert!(calls[1].contains("--impersonate chrome"));
     assert!(calls[2].contains("--impersonate chrome"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_ytdlp_args_youtube_options_and_no_impersonate() {
+    let args: Vec<String> = build_ytdlp_args(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        &YtdlpArgOptions {
+            deno_path: "deno",
+            cookie_file: None,
+            cookies_from_browser: Some("firefox"),
+            impersonate: true, // MUST be ignored for YouTube
+            force_ipv4: true,
+            pot_provider_url: Some("http://bgutil-provider:4416"),
+            youtube_player_clients: Some("tv_downgraded,web"),
+            proxy: Some("http://127.0.0.1:8080"),
+        },
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+
+    assert!(args.contains(&"--force-ipv4".to_owned()));
+    assert!(!args.contains(&"--impersonate".to_owned()));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--extractor-args", "youtubepot-bgutilhttp:base_url=http://bgutil-provider:4416"])
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--extractor-args", "youtube:player_client=tv_downgraded,web"])
+    );
+    assert!(args.windows(2).any(|w| w == ["--proxy", "http://127.0.0.1:8080"]));
+    assert!(args.windows(2).any(|w| w == ["--cookies-from-browser", "firefox"]));
+
+    // cookie_file takes precedence over cookies_from_browser
+    let with_file: Vec<String> = build_ytdlp_args(
+        "https://youtu.be/dQw4w9WgXcQ",
+        &YtdlpArgOptions {
+            deno_path: "deno",
+            cookie_file: Some(Path::new("/tmp/ephemeral.txt")),
+            cookies_from_browser: Some("chrome"),
+            ..Default::default()
+        },
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    assert!(with_file.windows(2).any(|w| w == ["--cookies", "/tmp/ephemeral.txt"]));
+    assert!(!with_file.contains(&"--cookies-from-browser".to_owned()));
+}
+
+#[test]
+fn parse_ytdlp_json_available_at_split_hls_mixed_and_json_fragments() {
+    // 1. available_at takes max across video + audio
+    let avail_raw = r#"{
+        "title": "Monetized YT",
+        "available_at": 1798683500,
+        "requested_formats": [
+            {
+                "url": "https://rr1.googlevideo.com/v.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "vcodec": "av01",
+                "acodec": "none",
+                "available_at": 1798683572
+            },
+            {
+                "url": "https://rr1.googlevideo.com/a.webm",
+                "ext": "webm",
+                "protocol": "https",
+                "vcodec": "none",
+                "acodec": "opus",
+                "available_at": 1798683560.4
+            }
+        ]
+    }"#;
+    let avail = parse_ytdlp_json("https://www.youtube.com/watch?v=dQw4w9WgXcQ", avail_raw)
+        .expect("parse available_at");
+    assert_eq!(avail.platform, Platform::Youtube);
+    assert_eq!(avail.items[0].available_at_epoch_secs, Some(1798683572));
+    assert!(!avail.items[0].requires_ytdlp_downloader);
+    assert_eq!(avail.items[0].primary.delivery, TrackDelivery::DirectHttp);
+    assert_eq!(
+        avail.items[0].audio.as_ref().map(|a| a.delivery),
+        Some(TrackDelivery::DirectHttp)
+    );
+
+    // 2. Split m3u8_native video + audio in requested_formats
+    let split_hls = r#"{
+        "title": "Split HLS YT",
+        "requested_formats": [
+            {
+                "url": "https://manifest.googlevideo.com/v1080/index.m3u8",
+                "ext": "mp4",
+                "protocol": "m3u8_native",
+                "vcodec": "avc1",
+                "acodec": "none",
+                "height": 1080
+            },
+            {
+                "url": "https://manifest.googlevideo.com/a128/index.m3u8",
+                "ext": "mp4",
+                "protocol": "m3u8_native",
+                "vcodec": "none",
+                "acodec": "mp4a"
+            }
+        ]
+    }"#;
+    let hls_res = parse_ytdlp_json("https://youtu.be/abc", split_hls).expect("split hls");
+    assert_eq!(hls_res.items[0].primary.delivery, TrackDelivery::ManifestFfmpeg);
+    let hls_audio = hls_res.items[0].audio.as_ref().expect("audio manifest kept");
+    assert_eq!(hls_audio.delivery, TrackDelivery::ManifestFfmpeg);
+    assert_eq!(hls_audio.ext, "m4a");
+    assert_eq!(hls_res.items[0].output_ext, "mp4");
+
+    // 3. Mixed https video + m3u8_native audio
+    let mixed = r#"{
+        "title": "Mixed YT",
+        "requested_formats": [
+            {
+                "url": "https://rr1.googlevideo.com/v.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "vcodec": "avc1",
+                "acodec": "none"
+            },
+            {
+                "url": "https://manifest.googlevideo.com/a.m3u8",
+                "ext": "mp4",
+                "protocol": "m3u8_native",
+                "vcodec": "none",
+                "acodec": "mp4a"
+            }
+        ]
+    }"#;
+    let mixed_res = parse_ytdlp_json("https://www.youtube.com/watch?v=mix", mixed).expect("mixed");
+    assert_eq!(mixed_res.items[0].primary.delivery, TrackDelivery::DirectHttp);
+    assert_eq!(
+        mixed_res.items[0].audio.as_ref().map(|a| a.delivery),
+        Some(TrackDelivery::ManifestFfmpeg)
+    );
+
+    // 4. JSON fragments (http_dash_segments without .mpd URL) -> requires_ytdlp_downloader
+    let frags = r#"{
+        "title": "Dashy YT",
+        "requested_formats": [
+            {
+                "url": "https://rr1.googlevideo.com/videoplayback?id=1",
+                "ext": "mp4",
+                "protocol": "http_dash_segments",
+                "fragments": [{"path": "frag1"}],
+                "vcodec": "avc1",
+                "acodec": "none",
+                "available_at": 1798683999
+            },
+            {
+                "url": "https://rr1.googlevideo.com/audioplayback?id=1",
+                "ext": "m4a",
+                "protocol": "https",
+                "vcodec": "none",
+                "acodec": "mp4a"
+            }
+        ]
+    }"#;
+    let frags_res = parse_ytdlp_json("https://www.youtube.com/watch?v=frag", frags).expect("frags");
+    assert!(frags_res.items[0].requires_ytdlp_downloader);
+    assert_eq!(frags_res.items[0].available_at_epoch_secs, Some(1798683999));
+
+    // 5. Fallback skips DRM/storyboard and deprioritizes MISSING POT / DAMAGED
+    let fallback = r#"{
+        "title": "Filtered Formats",
+        "formats": [
+            {
+                "url": "https://i.ytimg.com/sb.mhtml",
+                "protocol": "mhtml",
+                "vcodec": "images",
+                "height": 2160
+            },
+            {
+                "url": "https://rr1.googlevideo.com/drm.mp4",
+                "protocol": "https",
+                "has_drm": true,
+                "height": 2160,
+                "vcodec": "avc1",
+                "acodec": "mp4a"
+            },
+            {
+                "url": "https://rr1.googlevideo.com/missingpot.mp4",
+                "protocol": "https",
+                "height": 1080,
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "format_note": "1080p, MISSING POT"
+            },
+            {
+                "url": "https://rr1.googlevideo.com/clean720.mp4",
+                "protocol": "https",
+                "height": 720,
+                "vcodec": "avc1",
+                "acodec": "mp4a",
+                "format_note": "720p"
+            }
+        ]
+    }"#;
+    let fb_res =
+        parse_ytdlp_json("https://www.youtube.com/watch?v=clean", fallback).expect("fallback");
+    assert_eq!(
+        fb_res.items[0].primary.url,
+        "https://rr1.googlevideo.com/clean720.mp4"
+    );
+
+    // 6. Manifest fallback pairs split video+audio manifests
+    let split_man_fb = r#"{
+        "title": "Manifest Split FB",
+        "formats": [
+            {
+                "url": "https://manifest.googlevideo.com/muxed360.m3u8",
+                "protocol": "m3u8_native",
+                "height": 360,
+                "vcodec": "avc1",
+                "acodec": "mp4a"
+            },
+            {
+                "url": "https://manifest.googlevideo.com/v1080.m3u8",
+                "protocol": "m3u8_native",
+                "height": 1080,
+                "vcodec": "avc1",
+                "acodec": "none"
+            },
+            {
+                "url": "https://manifest.googlevideo.com/a128.m3u8",
+                "protocol": "m3u8_native",
+                "vcodec": "none",
+                "acodec": "mp4a"
+            }
+        ]
+    }"#;
+    let smf_res = parse_ytdlp_json("https://www.youtube.com/watch?v=hls", split_man_fb)
+        .expect("split manifest fallback");
+    assert_eq!(
+        smf_res.items[0].primary.url,
+        "https://manifest.googlevideo.com/v1080.m3u8"
+    );
+    assert_eq!(
+        smf_res.items[0].audio.as_ref().map(|a| a.url.as_str()),
+        Some("https://manifest.googlevideo.com/a128.m3u8")
+    );
+    assert_eq!(smf_res.items[0].primary.delivery, TrackDelivery::ManifestFfmpeg);
+    assert_eq!(
+        smf_res.items[0].audio.as_ref().map(|a| a.delivery),
+        Some(TrackDelivery::ManifestFfmpeg)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ephemeral_cookie_file_copy_from_path_is_isolated_and_cleaned() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("smf-cookie-copy-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let src = dir.join("readonly_cookies.txt");
+    let content = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n";
+    std::fs::write(&src, content).expect("write src");
+    let mut perms = std::fs::metadata(&src).expect("meta").permissions();
+    perms.set_mode(0o444);
+    std::fs::set_permissions(&src, perms).expect("chmod");
+
+    let copied_path = {
+        let eph = EphemeralCookieFile::copy_from_path(&src).expect("copy cookie file");
+        let p = eph.path().to_path_buf();
+        assert_ne!(p, src);
+        assert_eq!(std::fs::read_to_string(&p).expect("read copy"), content);
+        let mode = std::fs::metadata(&p).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        p
+    };
+    assert!(!copied_path.exists());
+    assert!(src.exists());
+    assert_eq!(std::fs::read_to_string(&src).expect("src intact"), content);
+
+    let missing_err = EphemeralCookieFile::copy_from_path(&dir.join("missing.txt"))
+        .err()
+        .expect("missing must fail");
+    assert!(matches!(missing_err, AppError::BadRequest(_)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn extract_with_ytdlp_youtube_skips_impersonate_and_falls_back_from_ipv4() {
+    use smf_core::downloaders::{TransportConfig, TransportPool};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("smf-yt-ipv4-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let log_file = dir.join("calls.log");
+    let script_path = dir.join("mock-yt-dlp-yt.sh");
+
+    let script = format!(
+        "#!/usr/bin/env bash\n\
+         echo \"$*\" >> '{log}'\n\
+         if [[ \"$*\" == *\"--force-ipv4\"* ]]; then\n\
+           echo 'ERROR: [youtube] Network is unreachable' >&2\n\
+           exit 1\n\
+         fi\n\
+         printf '%s' '{{\"title\":\"yt_v6_ok\",\"ext\":\"mp4\",\"url\":\"https://rr1.googlevideo.com/ok.mp4\"}}'\n",
+        log = log_file.display(),
+    );
+    std::fs::write(&script_path, script).expect("write mock");
+    let mut perms = std::fs::metadata(&script_path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).expect("chmod");
+
+    let transport = TransportPool::new(TransportConfig::default()).expect("transport");
+    let (_h, t) = cancel_pair();
+    let res = extract_with_ytdlp(
+        script_path.to_str().expect("utf8"),
+        "deno",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        None,
+        &YtdlpConfig::default(),
+        Some(&transport),
+        t,
+    )
+    .await
+    .expect("should succeed after IPv4 fallback");
+    assert_eq!(res.items[0].filename_stem, "yt_v6_ok");
+    assert!(!transport.host_needs_impersonate("www.youtube.com"));
+
+    let calls: Vec<String> = std::fs::read_to_string(&log_file)
+        .expect("log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(calls.len(), 2, "expected 2 calls, got: {calls:?}");
+    assert!(calls[0].contains("--force-ipv4") && !calls[0].contains("--impersonate"));
+    assert!(!calls[1].contains("--force-ipv4") && !calls[1].contains("--impersonate"));
+
+    // Verify 403 / bot-check on YouTube NEVER retries with --impersonate chrome
+    let bot_log = dir.join("bot_calls.log");
+    let bot_script = dir.join("mock-yt-bot.sh");
+    std::fs::write(
+        &bot_script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             echo \"$*\" >> '{log}'\n\
+             echo \"ERROR: [youtube] Sign in to confirm you're not a bot\" >&2\n\
+             exit 1\n",
+            log = bot_log.display()
+        ),
+    )
+    .expect("write bot mock");
+    let mut bperms = std::fs::metadata(&bot_script).expect("meta").permissions();
+    bperms.set_mode(0o755);
+    std::fs::set_permissions(&bot_script, bperms).expect("chmod");
+
+    let (_h2, t2) = cancel_pair();
+    let err = extract_with_ytdlp(
+        bot_script.to_str().expect("utf8"),
+        "deno",
+        "https://www.youtube.com/watch?v=bot123",
+        None,
+        &YtdlpConfig::default(),
+        Some(&transport),
+        t2,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("not a bot"));
+    let bot_calls: Vec<String> = std::fs::read_to_string(&bot_log)
+        .expect("bot log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(bot_calls.len(), 1, "YouTube must not retry with --impersonate");
+    assert!(!transport.host_needs_impersonate("www.youtube.com"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ytdlp_progress_parser_and_native_download_mock() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    let p = parse_ytdlp_progress_line("SMF_PROG|1024|4096|NA|512.7").expect("progress");
+    assert_eq!(p.downloaded_bytes, 1024);
+    assert_eq!(p.total_bytes, Some(4096));
+    assert_eq!(p.speed_bps, 513);
+
+    let p_est = parse_ytdlp_progress_line("SMF_PROG|2048|None|8192|NA").expect("est progress");
+    assert_eq!(p_est.downloaded_bytes, 2048);
+    assert_eq!(p_est.total_bytes, Some(8192));
+    assert_eq!(p_est.speed_bps, 0);
+    assert!(parse_ytdlp_progress_line("other line").is_none());
+
+    let dir = std::env::temp_dir().join(format!("smf-yt-native-{}", uuid::Uuid::new_v4()));
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&dir).expect("dir");
+
+    let dl_args: Vec<String> = build_ytdlp_download_args(
+        "https://www.youtube.com/watch?v=abc",
+        &out_dir,
+        "/usr/bin/ffmpeg",
+        &YtdlpArgOptions {
+            deno_path: "deno",
+            force_ipv4: true,
+            ..Default::default()
+        },
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    assert!(dl_args.contains(&"--no-simulate".to_owned()));
+    assert!(dl_args.contains(&"--no-mtime".to_owned()));
+    assert!(dl_args.contains(&"--progress".to_owned()));
+    assert!(dl_args.windows(2).any(|w| w == ["--concurrent-fragments", "8"]));
+    assert!(dl_args.windows(2).any(|w| w == ["--http-chunk-size", "8M"]));
+    assert!(dl_args.windows(2).any(|w| w == ["--buffer-size", "64K"]));
+    assert!(dl_args.windows(2).any(|w| w == ["--ffmpeg-location", "/usr/bin/ffmpeg"]));
+
+    let script = dir.join("mock-yt-dl.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -eu\n\
+             mkdir -p '{out}'\n\
+             echo 'SMF_PROG|512|1024|NA|256' >&2\n\
+             echo 'SMF_POST|started'\n\
+             printf 'FAKE_VIDEO_DATA' > '{out}/media.mkv'\n\
+             echo 'SMF_FILE|{out}/media.mkv'\n",
+            out = out_dir.display()
+        ),
+    )
+    .expect("write script");
+    let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let seen_dl = Arc::new(AtomicU64::new(0));
+    let seen_remux = Arc::new(AtomicBool::new(false));
+    let seen_dl_c = Arc::clone(&seen_dl);
+    let seen_remux_c = Arc::clone(&seen_remux);
+
+    let (_h, t) = cancel_pair();
+    let result = download_with_ytdlp_native(
+        script.to_str().expect("utf8"),
+        "deno",
+        "ffmpeg",
+        "https://www.youtube.com/watch?v=abc",
+        &out_dir,
+        None,
+        &YtdlpConfig::default(),
+        t,
+        Some(Arc::new(move |prog| {
+            seen_dl_c.store(prog.downloaded_bytes, Ordering::Relaxed);
+        })),
+        Some(Arc::new(move || {
+            seen_remux_c.store(true, Ordering::Relaxed);
+        })),
+    )
+    .await
+    .expect("native download should succeed");
+
+    assert_eq!(result, out_dir.join("media.mkv"));
+    assert_eq!(std::fs::read(&result).expect("read"), b"FAKE_VIDEO_DATA");
+    assert_eq!(seen_dl.load(Ordering::Relaxed), 512);
+    assert!(seen_remux.load(Ordering::Relaxed));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn extract_with_ytdlp_http_proxy_stays_tier1_while_socks_uses_native_ytdlp() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("smf-yt-proxy-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let script = dir.join("mock-yt-proxy.sh");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env bash\nprintf '%s' '{\"title\":\"proxy_ok\",\"ext\":\"mp4\",\"url\":\"https://rr1.googlevideo.com/ok.mp4\"}'\n",
+    )
+    .expect("write script");
+    let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let (_h1, t1) = cancel_pair();
+    let http_res = extract_with_ytdlp(
+        script.to_str().expect("utf8"),
+        "deno",
+        "https://www.youtube.com/watch?v=httpproxy",
+        None,
+        &YtdlpConfig {
+            proxy: Some("http://127.0.0.1:8080".to_owned()),
+            ..Default::default()
+        },
+        None,
+        t1,
+    )
+    .await
+    .expect("http proxy extract");
+    assert!(
+        !http_res.items[0].requires_ytdlp_downloader,
+        "HTTP proxy should stay on fast multi-connection Rust downloader"
+    );
+
+    let (_h2, t2) = cancel_pair();
+    let socks_res = extract_with_ytdlp(
+        script.to_str().expect("utf8"),
+        "deno",
+        "https://www.youtube.com/watch?v=socksproxy",
+        None,
+        &YtdlpConfig {
+            proxy: Some("socks5h://127.0.0.1:1080".to_owned()),
+            ..Default::default()
+        },
+        None,
+        t2,
+    )
+    .await
+    .expect("socks proxy extract");
+    assert!(
+        socks_res.items[0].requires_ytdlp_downloader,
+        "SOCKS proxy must route through native yt-dlp downloader"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

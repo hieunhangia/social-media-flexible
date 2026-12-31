@@ -13,6 +13,7 @@ pub enum Platform {
     Facebook,
     Instagram,
     Tiktok,
+    Youtube,
     Unknown,
 }
 
@@ -22,6 +23,7 @@ impl Platform {
             Self::Facebook => "facebook",
             Self::Instagram => "instagram",
             Self::Tiktok => "tiktok",
+            Self::Youtube => "youtube",
             Self::Unknown => "unknown",
         }
     }
@@ -35,6 +37,7 @@ impl FromStr for Platform {
             "facebook" => Ok(Self::Facebook),
             "instagram" => Ok(Self::Instagram),
             "tiktok" => Ok(Self::Tiktok),
+            "youtube" => Ok(Self::Youtube),
             "unknown" => Ok(Self::Unknown),
             other => Err(format!("unknown platform: {other}")),
         }
@@ -271,6 +274,11 @@ pub fn detect_platform(url: &str) -> Platform {
         Platform::Instagram
     } else if matches_domain(&normalized, "tiktok.com") {
         Platform::Tiktok
+    } else if matches_domain(&normalized, "youtube.com")
+        || matches_domain(&normalized, "youtu.be")
+        || matches_domain(&normalized, "youtube-nocookie.com")
+    {
+        Platform::Youtube
     } else {
         Platform::Unknown
     }

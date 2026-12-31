@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use smf_core::EngineConfig;
 use smf_core::StorageLayout;
+use smf_core::YtdlpConfig;
 use smf_core::tools::resolve_tool_path;
 
 use crate::platform::default_data_dir;
@@ -22,6 +23,10 @@ pub struct DesktopSettings {
     pub gallery_dl_path: String,
     pub ffmpeg_path: String,
     pub deno_path: String,
+    pub cookies_from_browser: String,
+    pub cookies_file: String,
+    pub pot_provider_url: String,
+    pub proxy: String,
 }
 
 impl Default for DesktopSettings {
@@ -32,6 +37,10 @@ impl Default for DesktopSettings {
             gallery_dl_path: String::new(),
             ffmpeg_path: String::new(),
             deno_path: String::new(),
+            cookies_from_browser: String::new(),
+            cookies_file: String::new(),
+            pot_provider_url: String::new(),
+            proxy: String::new(),
         }
     }
 }
@@ -105,6 +114,13 @@ impl DesktopSettings {
             gallery_dl_path: self.resolved_gallery_dl(),
             ffmpeg_path: self.resolved_ffmpeg(),
             deno_path: self.resolved_deno(),
+            ytdlp: YtdlpConfig {
+                cookies_file: non_empty(&self.cookies_file).map(PathBuf::from),
+                cookies_from_browser: non_empty(&self.cookies_from_browser).map(ToOwned::to_owned),
+                pot_provider_url: non_empty(&self.pot_provider_url).map(ToOwned::to_owned),
+                proxy: non_empty(&self.proxy).map(ToOwned::to_owned),
+                youtube_player_clients: None,
+            },
             file_ttl_seconds: None,
             storage_layout: StorageLayout::DirectSave,
             compute_album_crc32: false,
@@ -138,6 +154,10 @@ mod tests {
             gallery_dl_path: String::new(),
             ffmpeg_path: "/custom/ffmpeg".to_owned(),
             deno_path: String::new(),
+            cookies_from_browser: "firefox".to_owned(),
+            cookies_file: "/tmp/yt-cookies.txt".to_owned(),
+            pot_provider_url: "http://127.0.0.1:4416".to_owned(),
+            proxy: "http://127.0.0.1:8080".to_owned(),
         };
         cfg.save_to(&settings_file).expect("save settings");
 
@@ -148,9 +168,40 @@ mod tests {
         assert_eq!(engine.temp_dir, dl_dir.join(WORK_SUBDIR));
         assert_eq!(engine.ytdlp_path, "/custom/yt-dlp");
         assert_eq!(engine.ffmpeg_path, "/custom/ffmpeg");
+        assert_eq!(
+            engine.ytdlp.cookies_from_browser.as_deref(),
+            Some("firefox")
+        );
+        assert_eq!(
+            engine.ytdlp.cookies_file.as_deref(),
+            Some(Path::new("/tmp/yt-cookies.txt"))
+        );
+        assert_eq!(
+            engine.ytdlp.pot_provider_url.as_deref(),
+            Some("http://127.0.0.1:4416")
+        );
+        assert_eq!(engine.ytdlp.proxy.as_deref(), Some("http://127.0.0.1:8080"));
         assert_eq!(engine.file_ttl_seconds, None);
         assert_eq!(engine.storage_layout, StorageLayout::DirectSave);
         assert!(!engine.compute_album_crc32);
+
+        // Verify backwards-compatible deserialization of older settings.json lacking YouTube fields.
+        let legacy_file = base.join("legacy_settings.json");
+        std::fs::write(
+            &legacy_file,
+            serde_json::json!({
+                "download_dir": dl_dir,
+                "ytdlp_path": "/old/yt-dlp"
+            })
+            .to_string(),
+        )
+        .expect("write legacy settings");
+        let legacy_loaded = DesktopSettings::load_from(&legacy_file);
+        assert_eq!(legacy_loaded.ytdlp_path, "/old/yt-dlp");
+        assert_eq!(legacy_loaded.cookies_from_browser, "");
+        assert_eq!(legacy_loaded.cookies_file, "");
+        assert_eq!(legacy_loaded.pot_provider_url, "");
+        assert_eq!(legacy_loaded.proxy, "");
 
         let _ = std::fs::remove_dir_all(&base);
     }

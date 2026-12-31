@@ -1,6 +1,6 @@
 # social-media-flexible
 
-Công cụ tải video và ảnh tốc độ cao từ Facebook, Instagram, TikTok và các luồng HLS/DASH. Mã nguồn được tổ chức thành **Cargo workspace 3 crate dùng chung 100% engine tải lõi**:
+Công cụ tải video và ảnh tốc độ cao từ YouTube, Facebook, Instagram, TikTok và các luồng HLS/DASH. Mã nguồn được tổ chức thành **Cargo workspace 3 crate dùng chung 100% engine tải lõi**:
 
 - **`crates/core` (`smf-core`)**: Toàn bộ engine dùng chung — HLS 12-luồng pipe trực tiếp vào `ffmpeg` (không `.segments.ts`, không pass 2 `+faststart`), bộ tải đa luồng 8 kết nối, trình trích xuất `yt-dlp` / `gallery-dl` / `deno`, giải mã mã `smf1:...` từ extension, SQLite, và `LocalFileStorage` atomic `rename()`. Không chứa mã xác thực, HTTP server hay GUI.
 - **`crates/server` (`smf-server`, bin `social-media-flexible`)**: Bản triển khai Docker Compose / VPS (1 container duy nhất), có xác thực `API_TOKEN`, CORS, link tải ký số HMAC hết hạn 1 giờ, Web UI nhúng sẵn (`web/`).
@@ -69,6 +69,12 @@ Biến môi trường chính (xem [`.env.example`](.env.example)):
 | `MAX_STORAGE_MB` | Không | `20480` | Giới hạn dung lượng tối đa (MB). |
 | `ALLOWED_ORIGINS` | Nên đặt | *(trống)* | Danh sách origin HTTPS được phép CORS. |
 | `PUBLIC_BASE_URL` | Không | *(trống)* | URL công khai của app cho link `/dl/*`. |
+
+## Tải video YouTube ổn định (Desktop & VPS)
+
+- **Chờ `available_at` & đồng bộ IPv4 (fix lỗi `403 Forbidden`):** YouTube thường gắn thời gian chờ quảng cáo trước khi phát (`available_at`) và khóa URL `googlevideo.com` theo IP. Engine tự động dùng `--force-ipv4` (tự fallback nếu mạng chỉ có IPv6), đợi tới `available_at + 1s`, hỗ trợ ghép luồng HLS tách hình/tiếng (`visionos`/`web_safari`) và tự động chuyển sang tải bằng `yt-dlp` gốc nếu CDN vẫn trả `403`.
+- **Server / VPS (PO Token sidecar):** `docker-compose.yml` tích hợp sẵn container `bgutil-provider` (`brainicism/bgutil-ytdlp-pot-provider`) nội bộ (không mở port ra ngoài) cùng plugin trong `/etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip` để xử lý yêu cầu PO Token của YouTube.
+- **Tùy chọn khi IP VPS bị YouTube chặn bot:** Có thể gắn file `cookies.txt` (dùng tài khoản phụ, định dạng Netscape — app tự sao chép ra file tạm `0600` mỗi tác vụ nên tương thích mount `:ro`) qua `YTDLP_COOKIES_FILE`, hoặc cấu hình residential proxy qua `YTDLP_PROXY`, hoặc ghi đè `YOUTUBE_PLAYER_CLIENTS`. Trên **ứng dụng Desktop**, các tùy chọn tương ứng có sẵn trong **Cài đặt** (hỗ trợ lấy cookie trực tiếp từ `chrome`/`firefox`/`edge`/`brave`).
 
 ## Cài đặt tiện ích mở rộng (Extension)
 

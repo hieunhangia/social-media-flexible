@@ -1,13 +1,20 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::Map;
 use serde_json::Value;
+use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
+use tokio::io::BufReader;
 
 use crate::core::cancel::CancelToken;
 use crate::core::error::AppError;
@@ -15,8 +22,12 @@ use crate::core::models::JobLane;
 use crate::core::models::MediaKind;
 use crate::core::models::Platform;
 use crate::core::models::detect_platform;
+use crate::downloaders::DownloadProgress;
+use crate::downloaders::PhaseCallback;
+use crate::downloaders::ProgressCallback;
 use crate::downloaders::safe_url_host;
 use crate::downloaders::transport::TransportPool;
+use crate::downloaders::transport::is_http_proxy_url;
 use crate::extractors::cookies::EphemeralCookieFile;
 use crate::extractors::types::CookieItem;
 use crate::extractors::types::ExtractedMedia;
@@ -32,22 +43,40 @@ use crate::extractors::types::sanitize_filename;
 use crate::extractors::types::strip_query_and_fragment;
 
 const MAX_STEM_LEN: usize = 80;
-const YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
+const YTDLP_TIMEOUT: Duration = Duration::from_secs(90);
+const YTDLP_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 const STDERR_EXCERPT_CHARS: usize = 500;
 const FORMAT_SELECTOR: &str = "bv*[protocol=https]+ba[protocol=https]/b[protocol=https]/bv*+ba/b";
+const NATIVE_FORMAT_SELECTOR: &str = "bv*+ba/b";
 
-pub fn build_ytdlp_args(
-    source_url: &str,
-    deno_path: &str,
-    cookie_file: Option<&Path>,
-    impersonate: bool,
-) -> Vec<OsString> {
-    let deno_trimmed = deno_path.trim();
-    let js_runtime = if deno_trimmed.is_empty() || deno_trimmed == "deno" {
-        "deno".to_owned()
-    } else {
-        format!("deno:{deno_trimmed}")
-    };
+const PROG_PREFIX: &str = "SMF_PROG|";
+const POST_PREFIX: &str = "SMF_POST|";
+const FILE_PREFIX: &str = "SMF_FILE|";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct YtdlpConfig {
+    pub cookies_file: Option<PathBuf>,
+    pub cookies_from_browser: Option<String>,
+    pub pot_provider_url: Option<String>,
+    pub proxy: Option<String>,
+    pub youtube_player_clients: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct YtdlpArgOptions<'a> {
+    pub deno_path: &'a str,
+    pub cookie_file: Option<&'a Path>,
+    pub cookies_from_browser: Option<&'a str>,
+    pub impersonate: bool,
+    pub force_ipv4: bool,
+    pub pot_provider_url: Option<&'a str>,
+    pub youtube_player_clients: Option<&'a str>,
+    pub proxy: Option<&'a str>,
+}
+
+pub fn build_ytdlp_args(source_url: &str, opts: &YtdlpArgOptions<'_>) -> Vec<OsString> {
+    let is_youtube = detect_platform(source_url) == Platform::Youtube;
+    let js_runtime = format_js_runtime(opts.deno_path);
 
     let mut args = vec![
         OsString::from("--dump-single-json"),
@@ -62,19 +91,119 @@ pub fn build_ytdlp_args(
         OsString::from(FORMAT_SELECTOR),
     ];
 
-    if impersonate {
+    if opts.force_ipv4 {
+        args.push(OsString::from("--force-ipv4"));
+    }
+
+    if is_youtube {
+        push_youtube_extractor_args(&mut args, opts.pot_provider_url, opts.youtube_player_clients);
+    }
+
+    if let Some(proxy) = trimmed_non_empty(opts.proxy) {
+        args.push(OsString::from("--proxy"));
+        args.push(OsString::from(proxy));
+    }
+
+    if opts.impersonate && !is_youtube {
         args.push(OsString::from("--impersonate"));
         args.push(OsString::from("chrome"));
     }
 
-    if let Some(path) = cookie_file {
-        args.push(OsString::from("--cookies"));
-        args.push(path.as_os_str().to_os_string());
-    }
+    push_cookie_args(&mut args, opts.cookie_file, opts.cookies_from_browser);
 
     args.push(OsString::from("--"));
     args.push(OsString::from(source_url));
     args
+}
+
+pub fn build_ytdlp_download_args(
+    source_url: &str,
+    output_dir: &Path,
+    ffmpeg_path: &str,
+    opts: &YtdlpArgOptions<'_>,
+) -> Vec<OsString> {
+    let is_youtube = detect_platform(source_url) == Platform::Youtube;
+    let js_runtime = format_js_runtime(opts.deno_path);
+    let output_template = output_dir.join("media.%(ext)s");
+
+    let mut args = vec![
+        OsString::from("--no-warnings"),
+        OsString::from("--no-playlist"),
+        OsString::from("--no-simulate"),
+        OsString::from("--newline"),
+        OsString::from("--progress"),
+        OsString::from("--no-mtime"),
+        OsString::from("--js-runtimes"),
+        OsString::from(js_runtime),
+        OsString::from("--remote-components"),
+        OsString::from("ejs:github"),
+    ];
+
+    let ffmpeg_trimmed = ffmpeg_path.trim();
+    if !ffmpeg_trimmed.is_empty() {
+        args.push(OsString::from("--ffmpeg-location"));
+        args.push(OsString::from(ffmpeg_trimmed));
+    }
+
+    args.extend([
+        OsString::from("--concurrent-fragments"),
+        OsString::from("8"),
+        OsString::from("--http-chunk-size"),
+        OsString::from("8M"),
+        OsString::from("--buffer-size"),
+        OsString::from("64K"),
+        OsString::from("-f"),
+        OsString::from(NATIVE_FORMAT_SELECTOR),
+        OsString::from("--progress-template"),
+        OsString::from(
+            "download:SMF_PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
+        ),
+        OsString::from("--progress-template"),
+        OsString::from("postprocess:SMF_POST|%(progress.status)s"),
+        OsString::from("--print"),
+        OsString::from("after_move:SMF_FILE|%(filepath)s"),
+        OsString::from("-o"),
+        output_template.into_os_string(),
+    ]);
+
+    if opts.force_ipv4 {
+        args.push(OsString::from("--force-ipv4"));
+    }
+
+    if is_youtube {
+        push_youtube_extractor_args(&mut args, opts.pot_provider_url, opts.youtube_player_clients);
+    }
+
+    if let Some(proxy) = trimmed_non_empty(opts.proxy) {
+        args.push(OsString::from("--proxy"));
+        args.push(OsString::from(proxy));
+    }
+
+    push_cookie_args(&mut args, opts.cookie_file, opts.cookies_from_browser);
+
+    args.push(OsString::from("--"));
+    args.push(OsString::from(source_url));
+    args
+}
+
+pub fn parse_ytdlp_progress_line(line: &str) -> Option<DownloadProgress> {
+    let rest = line.trim().strip_prefix(PROG_PREFIX)?;
+    let mut parts = rest.split('|');
+    let downloaded_raw = parts.next()?;
+    let total_raw = parts.next()?;
+    let total_est_raw = parts.next()?;
+    let speed_raw = parts.next()?;
+
+    let downloaded_bytes = parse_optional_u64_field(downloaded_raw).unwrap_or(0);
+    let total_bytes =
+        parse_optional_u64_field(total_raw).or_else(|| parse_optional_u64_field(total_est_raw));
+    let speed_bps = parse_optional_u64_field(speed_raw).unwrap_or(0);
+
+    Some(DownloadProgress {
+        downloaded_bytes,
+        total_bytes,
+        speed_bps,
+    })
 }
 
 pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionResult, AppError> {
@@ -87,6 +216,7 @@ pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionRe
 
     let root_title = non_empty_str(root_obj.get("title"));
     let root_headers = extract_headers(root_obj.get("http_headers"));
+    let root_available_at = extract_available_at(root_obj);
 
     let entries: Vec<&Map<String, Value>> = match root_obj.get("entries").and_then(Value::as_array)
     {
@@ -106,7 +236,10 @@ pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionRe
             .or_else(|| root_title.clone())
             .or_else(|| non_empty_str(entry.get("id")));
         let entry_headers = merge_headers(&root_headers, entry.get("http_headers"));
-        let item = resolve_entry(entry, entry_title, &entry_headers)?;
+        let mut item = resolve_entry(entry, entry_title, &entry_headers)?;
+        if item.available_at_epoch_secs.is_none() {
+            item.available_at_epoch_secs = root_available_at;
+        }
         items.push(item);
     }
 
@@ -147,6 +280,7 @@ pub async fn extract_with_ytdlp(
     deno_path: &str,
     source_url: &str,
     cookies: Option<&[CookieItem]>,
+    ytdlp_cfg: &YtdlpConfig,
     transport: Option<&TransportPool>,
     cancel: CancelToken,
 ) -> Result<ExtractionResult, AppError> {
@@ -160,46 +294,77 @@ pub async fn extract_with_ytdlp(
         return Err(AppError::Canceled("yt-dlp extraction canceled".to_owned()));
     }
 
+    let platform = detect_platform(source_url);
+    let is_youtube = platform == Platform::Youtube;
+    let has_proxy = ytdlp_cfg
+        .proxy
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
+    let has_non_http_proxy = ytdlp_cfg
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .is_some_and(|p| !is_http_proxy_url(p));
     let host = safe_url_host(source_url);
-    let hint_impersonate = transport.is_some_and(|t| t.host_needs_impersonate(host));
-    let has_cookies = cookies.is_some_and(|c| !c.is_empty());
-    let cookie_file = match cookies {
-        Some(list) if !list.is_empty() => Some(EphemeralCookieFile::create(list)?),
-        _ => None,
-    };
+    let hint_impersonate = !is_youtube && transport.is_some_and(|t| t.host_needs_impersonate(host));
+    let has_request_cookies = cookies.is_some_and(|c| !c.is_empty());
+    let force_ipv4 = is_youtube && !has_proxy;
+
+    let (cookie_file, cookies_from_browser) = resolve_cookie_source(cookies, ytdlp_cfg)?;
     let cookie_path = cookie_file.as_ref().map(EphemeralCookieFile::path);
 
-    // Attempt 1: use cached impersonate hint immediately if this host previously required it.
-    let mut last_err = match run_ytdlp_once(
-        ytdlp_path,
+    let base_opts = YtdlpArgOptions {
         deno_path,
-        source_url,
-        cookie_path,
-        hint_impersonate,
-        &cancel,
-    )
-    .await
-    {
-        Ok(res) => return Ok(res),
+        cookie_file: cookie_path,
+        cookies_from_browser,
+        impersonate: hint_impersonate,
+        force_ipv4,
+        pot_provider_url: ytdlp_cfg.pot_provider_url.as_deref(),
+        youtube_player_clients: ytdlp_cfg.youtube_player_clients.as_deref(),
+        proxy: ytdlp_cfg.proxy.as_deref(),
+    };
+
+    // Attempt 1: run with configured options (force IPv4 for direct YouTube; cached impersonate for others).
+    let mut last_err = match run_ytdlp_once(ytdlp_path, source_url, &base_opts, &cancel).await {
+        Ok(mut res) => {
+            mark_proxied_youtube_items(&mut res, is_youtube, has_non_http_proxy);
+            return Ok(res);
+        }
         Err(err) => err,
     };
 
-    // Attempt 2: retry with --impersonate chrome on bot-block / 403 / 429 style errors.
-    if !hint_impersonate
+    // Attempt 2 (YouTube IPv6-only fallback): retry without --force-ipv4 on IPv4 network errors.
+    if force_ipv4
+        && let AppError::ExternalTool(ref msg) = last_err
+        && !cancel.is_canceled()
+        && is_ipv4_network_error(msg)
+    {
+        let retry_opts = YtdlpArgOptions {
+            force_ipv4: false,
+            ..base_opts.clone()
+        };
+        match run_ytdlp_once(ytdlp_path, source_url, &retry_opts, &cancel).await {
+            Ok(mut res) => {
+                mark_proxied_youtube_items(&mut res, is_youtube, has_non_http_proxy);
+                return Ok(res);
+            }
+            Err(err) => last_err = err,
+        }
+    }
+
+    // Attempt 2 (non-YouTube): retry with --impersonate chrome on bot-block / 403 / 429 style errors.
+    if !is_youtube
+        && !hint_impersonate
         && let AppError::ExternalTool(ref msg) = last_err
         && !cancel.is_canceled()
         && should_retry_with_impersonate(msg)
     {
-        match run_ytdlp_once(
-            ytdlp_path,
-            deno_path,
-            source_url,
-            cookie_path,
-            true,
-            &cancel,
-        )
-        .await
-        {
+        let imp_opts = YtdlpArgOptions {
+            impersonate: true,
+            ..base_opts.clone()
+        };
+        match run_ytdlp_once(ytdlp_path, source_url, &imp_opts, &cancel).await {
             Ok(res) => {
                 if let Some(t) = transport {
                     t.mark_host_needs_impersonate(host);
@@ -213,11 +378,17 @@ pub async fn extract_with_ytdlp(
     // Attempt 3: TikTok cookie-less retry with --impersonate chrome.
     if let AppError::ExternalTool(ref msg) = last_err
         && !cancel.is_canceled()
-        && detect_platform(source_url) == Platform::Tiktok
-        && has_cookies
+        && platform == Platform::Tiktok
+        && has_request_cookies
         && should_retry_without_cookies(msg)
     {
-        let res = run_ytdlp_once(ytdlp_path, deno_path, source_url, None, true, &cancel).await?;
+        let cookieless_opts = YtdlpArgOptions {
+            cookie_file: None,
+            cookies_from_browser: None,
+            impersonate: true,
+            ..base_opts
+        };
+        let res = run_ytdlp_once(ytdlp_path, source_url, &cookieless_opts, &cancel).await?;
         if let Some(t) = transport {
             t.mark_host_needs_impersonate(host);
         }
@@ -227,19 +398,321 @@ pub async fn extract_with_ytdlp(
     Err(last_err)
 }
 
-async fn run_ytdlp_once(
+#[allow(clippy::too_many_arguments)]
+pub async fn download_with_ytdlp_native(
     ytdlp_path: &str,
     deno_path: &str,
+    ffmpeg_path: &str,
     source_url: &str,
-    cookie_file: Option<&Path>,
-    impersonate: bool,
+    output_dir: &Path,
+    cookies: Option<&[CookieItem]>,
+    ytdlp_cfg: &YtdlpConfig,
+    cancel: CancelToken,
+    on_progress: Option<ProgressCallback>,
+    on_remux_start: Option<PhaseCallback>,
+) -> Result<PathBuf, AppError> {
+    if !is_http_url(source_url) {
+        return Err(AppError::BadRequest(format!(
+            "invalid source URL: {source_url}"
+        )));
+    }
+    if cancel.is_canceled() {
+        return Err(AppError::Canceled("yt-dlp download canceled".to_owned()));
+    }
+
+    tokio::fs::create_dir_all(output_dir).await.map_err(|err| {
+        AppError::ExternalTool(format!(
+            "failed to create yt-dlp output directory '{}': {err}",
+            output_dir.display()
+        ))
+    })?;
+
+    let is_youtube = detect_platform(source_url) == Platform::Youtube;
+    let has_proxy = ytdlp_cfg
+        .proxy
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
+    let force_ipv4 = is_youtube && !has_proxy;
+
+    let (cookie_file, cookies_from_browser) = resolve_cookie_source(cookies, ytdlp_cfg)?;
+    let cookie_path = cookie_file.as_ref().map(EphemeralCookieFile::path);
+
+    let base_opts = YtdlpArgOptions {
+        deno_path,
+        cookie_file: cookie_path,
+        cookies_from_browser,
+        impersonate: false,
+        force_ipv4,
+        pot_provider_url: ytdlp_cfg.pot_provider_url.as_deref(),
+        youtube_player_clients: ytdlp_cfg.youtube_player_clients.as_deref(),
+        proxy: ytdlp_cfg.proxy.as_deref(),
+    };
+
+    let first_res = run_ytdlp_download_once(
+        ytdlp_path,
+        ffmpeg_path,
+        source_url,
+        output_dir,
+        &base_opts,
+        &cancel,
+        on_progress.clone(),
+        on_remux_start.clone(),
+    )
+    .await;
+
+    match first_res {
+        Ok(path) => Ok(path),
+        Err(AppError::ExternalTool(ref msg))
+            if force_ipv4 && !cancel.is_canceled() && is_ipv4_network_error(msg) =>
+        {
+            clear_dir_contents(output_dir).await;
+            let retry_opts = YtdlpArgOptions {
+                force_ipv4: false,
+                ..base_opts
+            };
+            run_ytdlp_download_once(
+                ytdlp_path,
+                ffmpeg_path,
+                source_url,
+                output_dir,
+                &retry_opts,
+                &cancel,
+                on_progress,
+                on_remux_start,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ytdlp_download_once(
+    ytdlp_path: &str,
+    ffmpeg_path: &str,
+    source_url: &str,
+    output_dir: &Path,
+    opts: &YtdlpArgOptions<'_>,
+    cancel: &CancelToken,
+    on_progress: Option<ProgressCallback>,
+    on_remux_start: Option<PhaseCallback>,
+) -> Result<PathBuf, AppError> {
+    if cancel.is_canceled() {
+        return Err(AppError::Canceled("yt-dlp download canceled".to_owned()));
+    }
+
+    let args = build_ytdlp_download_args(source_url, output_dir, ffmpeg_path, opts);
+    let mut command = crate::tools::new_background_command(ytdlp_path);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = command
+        .spawn()
+        .map_err(|err| AppError::ExternalTool(format!("failed to spawn yt-dlp: {err}")))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let printed_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let stderr_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let remux_fired = Arc::new(AtomicBool::new(false));
+
+    let stdout_task = {
+        let printed_path = Arc::clone(&printed_path);
+        let on_progress = on_progress.clone();
+        let on_remux_start = on_remux_start.clone();
+        let remux_fired = Arc::clone(&remux_fired);
+        tokio::spawn(async move {
+            let Some(pipe) = stdout_pipe else {
+                return;
+            };
+            let mut lines = BufReader::new(pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if handle_shared_stream_line(&line, &on_progress, &on_remux_start, &remux_fired) {
+                    continue;
+                }
+                if let Some(raw_path) = line.trim().strip_prefix(FILE_PREFIX) {
+                    let trimmed = raw_path.trim();
+                    if !trimmed.is_empty() {
+                        *printed_path.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+        })
+    };
+
+    let stderr_task = {
+        let stderr_buf = Arc::clone(&stderr_buf);
+        let on_progress = on_progress.clone();
+        let on_remux_start = on_remux_start.clone();
+        let remux_fired = Arc::clone(&remux_fired);
+        tokio::spawn(async move {
+            let Some(pipe) = stderr_pipe else {
+                return;
+            };
+            let mut lines = BufReader::new(pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if handle_shared_stream_line(&line, &on_progress, &on_remux_start, &remux_fired) {
+                    continue;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let mut guard = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.chars().count() < STDERR_EXCERPT_CHARS {
+                    if !guard.is_empty() {
+                        guard.push('\n');
+                    }
+                    let remaining = STDERR_EXCERPT_CHARS.saturating_sub(guard.chars().count());
+                    let chunk: String = trimmed.chars().take(remaining).collect();
+                    guard.push_str(&chunk);
+                }
+            }
+        })
+    };
+
+    let status = tokio::select! {
+        wait_res = child.wait() => {
+            wait_res.map_err(|err| {
+                stdout_task.abort();
+                stderr_task.abort();
+                AppError::ExternalTool(format!("failed waiting for yt-dlp download: {err}"))
+            })?
+        }
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            clear_dir_contents(output_dir).await;
+            return Err(AppError::Canceled("yt-dlp download canceled".to_owned()));
+        }
+        _ = tokio::time::sleep(YTDLP_DOWNLOAD_TIMEOUT) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            clear_dir_contents(output_dir).await;
+            return Err(AppError::ExternalTool("yt-dlp download timed out".to_owned()));
+        }
+    };
+
+    let _ = stdout_task.await;
+    let _ = stderr_task.await;
+
+    if !status.success() {
+        let excerpt = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let message = if excerpt.trim().is_empty() {
+            format!("yt-dlp download exited with status {status}")
+        } else {
+            format!("yt-dlp download exited with status {status}: {}", excerpt.trim())
+        };
+        return Err(AppError::ExternalTool(message));
+    }
+
+    let printed = printed_path
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    resolve_downloaded_file(output_dir, printed).await
+}
+
+fn handle_shared_stream_line(
+    line: &str,
+    on_progress: &Option<ProgressCallback>,
+    on_remux_start: &Option<PhaseCallback>,
+    remux_fired: &AtomicBool,
+) -> bool {
+    let trimmed = line.trim();
+    if let Some(progress) = parse_ytdlp_progress_line(trimmed) {
+        if let Some(cb) = on_progress {
+            cb(progress);
+        }
+        return true;
+    }
+    if trimmed.starts_with(POST_PREFIX) {
+        if !remux_fired.swap(true, Ordering::AcqRel)
+            && let Some(cb) = on_remux_start
+        {
+            cb();
+        }
+        return true;
+    }
+    false
+}
+
+async fn resolve_downloaded_file(
+    output_dir: &Path,
+    printed: Option<PathBuf>,
+) -> Result<PathBuf, AppError> {
+    if let Some(path) = printed
+        && path.is_file()
+        && is_within_dir(&path, output_dir)
+    {
+        return Ok(path);
+    }
+
+    let mut entries = tokio::fs::read_dir(output_dir).await.map_err(|err| {
+        AppError::ExternalTool(format!(
+            "failed to read yt-dlp output directory '{}': {err}",
+            output_dir.display()
+        ))
+    })?;
+
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".part") || name.ends_with(".ytdl") {
+            continue;
+        }
+        return Ok(path);
+    }
+
+    Err(AppError::ExternalTool(
+        "yt-dlp completed without producing an output file".to_owned(),
+    ))
+}
+
+fn is_within_dir(path: &Path, dir: &Path) -> bool {
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canon_path.starts_with(&canon_dir)
+}
+
+async fn clear_dir_contents(dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = tokio::fs::remove_dir_all(&path).await;
+        } else {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
+async fn run_ytdlp_once(
+    ytdlp_path: &str,
+    source_url: &str,
+    opts: &YtdlpArgOptions<'_>,
     cancel: &CancelToken,
 ) -> Result<ExtractionResult, AppError> {
     if cancel.is_canceled() {
         return Err(AppError::Canceled("yt-dlp extraction canceled".to_owned()));
     }
 
-    let args = build_ytdlp_args(source_url, deno_path, cookie_file, impersonate);
+    let args = build_ytdlp_args(source_url, opts);
 
     let mut command = crate::tools::new_background_command(ytdlp_path);
     command
@@ -302,6 +775,113 @@ async fn run_ytdlp_once(
     })?;
 
     parse_ytdlp_json(source_url, &stdout)
+}
+
+fn resolve_cookie_source<'a>(
+    cookies: Option<&[CookieItem]>,
+    ytdlp_cfg: &'a YtdlpConfig,
+) -> Result<(Option<EphemeralCookieFile>, Option<&'a str>), AppError> {
+    if let Some(list) = cookies
+        && !list.is_empty()
+    {
+        return Ok((Some(EphemeralCookieFile::create(list)?), None));
+    }
+    if let Some(path) = ytdlp_cfg
+        .cookies_file
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return Ok((Some(EphemeralCookieFile::copy_from_path(path)?), None));
+    }
+    Ok((None, trimmed_non_empty(ytdlp_cfg.cookies_from_browser.as_deref())))
+}
+
+fn mark_proxied_youtube_items(
+    res: &mut ExtractionResult,
+    is_youtube: bool,
+    has_non_http_proxy: bool,
+) {
+    // Only force native yt-dlp when using a non-HTTP (e.g. SOCKS) proxy; HTTP/HTTPS proxies
+    // are executed directly by the multi-connection Rust downloader in JobManager.
+    if is_youtube && has_non_http_proxy {
+        for item in &mut res.items {
+            item.requires_ytdlp_downloader = true;
+        }
+    }
+}
+
+fn format_js_runtime(deno_path: &str) -> String {
+    let deno_trimmed = deno_path.trim();
+    if deno_trimmed.is_empty() || deno_trimmed == "deno" {
+        "deno".to_owned()
+    } else {
+        format!("deno:{deno_trimmed}")
+    }
+}
+
+fn push_youtube_extractor_args(
+    args: &mut Vec<OsString>,
+    pot_provider_url: Option<&str>,
+    youtube_player_clients: Option<&str>,
+) {
+    if let Some(pot_url) = trimmed_non_empty(pot_provider_url) {
+        args.push(OsString::from("--extractor-args"));
+        args.push(OsString::from(format!(
+            "youtubepot-bgutilhttp:base_url={pot_url}"
+        )));
+    }
+    if let Some(clients) = trimmed_non_empty(youtube_player_clients) {
+        args.push(OsString::from("--extractor-args"));
+        args.push(OsString::from(format!("youtube:player_client={clients}")));
+    }
+}
+
+fn push_cookie_args(
+    args: &mut Vec<OsString>,
+    cookie_file: Option<&Path>,
+    cookies_from_browser: Option<&str>,
+) {
+    if let Some(path) = cookie_file {
+        args.push(OsString::from("--cookies"));
+        args.push(path.as_os_str().to_os_string());
+    } else if let Some(browser) = trimmed_non_empty(cookies_from_browser) {
+        args.push(OsString::from("--cookies-from-browser"));
+        args.push(OsString::from(browser));
+    }
+}
+
+fn trimmed_non_empty(val: Option<&str>) -> Option<&str> {
+    val.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn parse_optional_u64_field(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("na") || s.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if let Ok(v) = s.parse::<u64>() {
+        return Some(v);
+    }
+    let f = s.parse::<f64>().ok()?;
+    if f.is_finite() && f >= 0.0 {
+        Some(f.round() as u64)
+    } else {
+        None
+    }
+}
+
+fn is_ipv4_network_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "network is unreachable",
+        "no route to host",
+        "cannot assign requested address",
+        "failed to resolve",
+        "errno 101",
+        "errno 113",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn should_retry_with_impersonate(msg: &str) -> bool {
@@ -378,29 +958,47 @@ fn resolve_from_requested_formats(
     entry_headers: &HashMap<String, String>,
 ) -> Option<ExtractedMedia> {
     let formats = entry.get("requested_formats").and_then(Value::as_array)?;
-    let valid: Vec<&Map<String, Value>> = formats
-        .iter()
-        .filter_map(Value::as_object)
-        .filter(|fmt| is_direct_format(fmt))
-        .collect();
-
-    if valid.is_empty() {
+    let objs: Vec<&Map<String, Value>> = formats.iter().filter_map(Value::as_object).collect();
+    if objs.is_empty() {
         return None;
     }
 
-    let video_fmt = valid
+    let entry_avail = extract_available_at(entry);
+    let max_avail = objs
+        .iter()
+        .filter_map(|fmt| extract_available_at(fmt))
+        .chain(entry_avail)
+        .max();
+
+    // If any selected format uses JSON fragments (or cannot be mapped cleanly to a direct/manifest
+    // track without dropping audio/video), hand the job off to yt-dlp's native downloader.
+    let any_json_fragments = objs.iter().any(|fmt| is_json_fragments_format(fmt));
+    if any_json_fragments {
+        return Some(build_ytdlp_native_item(objs[0], title, entry_headers, max_avail));
+    }
+
+    let video_fmt = objs
         .iter()
         .copied()
         .find(|fmt| is_present_codec(fmt.get("vcodec")));
-    let audio_fmt = valid
+    let audio_fmt = objs
         .iter()
         .copied()
         .find(|fmt| is_present_codec(fmt.get("acodec")) && is_none_codec(fmt.get("vcodec")));
 
     if let (Some(v), Some(a)) = (video_fmt, audio_fmt) {
-        let primary = build_track(v, MediaKind::Video, entry_headers)?;
-        let audio = build_track(a, MediaKind::Audio, entry_headers)?;
+        let Some(primary) = build_any_track(v, MediaKind::Video, entry_headers) else {
+            return Some(build_ytdlp_native_item(v, title, entry_headers, max_avail));
+        };
+        let Some(audio) = build_any_track(a, MediaKind::Audio, entry_headers) else {
+            return Some(build_ytdlp_native_item(v, title, entry_headers, max_avail));
+        };
         let output_ext = choose_remux_container(&primary.ext, &audio.ext);
+        let avail = extract_available_at(v)
+            .into_iter()
+            .chain(extract_available_at(a))
+            .chain(entry_avail)
+            .max();
         return Some(ExtractedMedia {
             kind: MediaKind::Video,
             title: title.clone(),
@@ -408,12 +1006,16 @@ fn resolve_from_requested_formats(
             primary,
             audio: Some(audio),
             output_ext,
+            available_at_epoch_secs: avail,
+            requires_ytdlp_downloader: false,
         });
     }
 
-    let single = valid[0];
+    let single = objs[0];
     let kind = detect_format_kind(single);
-    let primary = build_track(single, kind, entry_headers)?;
+    let Some(primary) = build_any_track(single, kind, entry_headers) else {
+        return Some(build_ytdlp_native_item(single, title, entry_headers, max_avail));
+    };
     let output_ext = primary.ext.clone();
     Some(ExtractedMedia {
         kind,
@@ -422,7 +1024,40 @@ fn resolve_from_requested_formats(
         primary,
         audio: None,
         output_ext,
+        available_at_epoch_secs: extract_available_at(single).or(entry_avail),
+        requires_ytdlp_downloader: false,
     })
+}
+
+fn build_ytdlp_native_item(
+    fmt: &Map<String, Value>,
+    title: &Option<String>,
+    entry_headers: &HashMap<String, String>,
+    available_at_epoch_secs: Option<i64>,
+) -> ExtractedMedia {
+    let url = fmt
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let kind = detect_format_kind(fmt);
+    let ext = resolve_ext(fmt, &url, kind);
+    let headers = merge_headers(entry_headers, fmt.get("http_headers"));
+    ExtractedMedia {
+        kind,
+        title: title.clone(),
+        filename_stem: String::new(),
+        primary: ExtractedTrack {
+            url,
+            ext: ext.clone(),
+            headers,
+            delivery: TrackDelivery::DirectHttp,
+        },
+        audio: None,
+        output_ext: ext,
+        available_at_epoch_secs,
+        requires_ytdlp_downloader: true,
+    }
 }
 
 fn resolve_from_entry_url(
@@ -430,6 +1065,11 @@ fn resolve_from_entry_url(
     title: &Option<String>,
     entry_headers: &HashMap<String, String>,
 ) -> Option<ExtractedMedia> {
+    if is_json_fragments_format(entry) {
+        let avail = extract_available_at(entry);
+        return Some(build_ytdlp_native_item(entry, title, entry_headers, avail));
+    }
+
     if !is_direct_format(entry) {
         return None;
     }
@@ -464,6 +1104,8 @@ fn resolve_from_entry_url(
         primary,
         audio: None,
         output_ext: final_ext,
+        available_at_epoch_secs: extract_available_at(entry),
+        requires_ytdlp_downloader: false,
     })
 }
 
@@ -482,6 +1124,8 @@ fn resolve_from_formats_fallback(
     if candidates.is_empty() {
         return None;
     }
+
+    let entry_avail = extract_available_at(entry);
 
     let best_progressive = candidates
         .iter()
@@ -507,9 +1151,14 @@ fn resolve_from_formats_fallback(
             None => true,
         };
         if use_split {
-            let primary = build_track(v, MediaKind::Video, entry_headers)?;
-            let audio = build_track(a, MediaKind::Audio, entry_headers)?;
+            let primary = build_direct_track(v, MediaKind::Video, entry_headers)?;
+            let audio = build_direct_track(a, MediaKind::Audio, entry_headers)?;
             let output_ext = choose_remux_container(&primary.ext, &audio.ext);
+            let avail = extract_available_at(v)
+                .into_iter()
+                .chain(extract_available_at(a))
+                .chain(entry_avail)
+                .max();
             return Some(ExtractedMedia {
                 kind: MediaKind::Video,
                 title: title.clone(),
@@ -517,12 +1166,14 @@ fn resolve_from_formats_fallback(
                 primary,
                 audio: Some(audio),
                 output_ext,
+                available_at_epoch_secs: avail,
+                requires_ytdlp_downloader: false,
             });
         }
     }
 
     if let Some(prog) = best_progressive {
-        let primary = build_track(prog, MediaKind::Video, entry_headers)?;
+        let primary = build_direct_track(prog, MediaKind::Video, entry_headers)?;
         let output_ext = primary.ext.clone();
         return Some(ExtractedMedia {
             kind: MediaKind::Video,
@@ -531,11 +1182,13 @@ fn resolve_from_formats_fallback(
             primary,
             audio: None,
             output_ext,
+            available_at_epoch_secs: extract_available_at(prog).or(entry_avail),
+            requires_ytdlp_downloader: false,
         });
     }
 
     if let Some(v) = best_video_only {
-        let primary = build_track(v, MediaKind::Video, entry_headers)?;
+        let primary = build_direct_track(v, MediaKind::Video, entry_headers)?;
         let output_ext = primary.ext.clone();
         return Some(ExtractedMedia {
             kind: MediaKind::Video,
@@ -544,11 +1197,13 @@ fn resolve_from_formats_fallback(
             primary,
             audio: None,
             output_ext,
+            available_at_epoch_secs: extract_available_at(v).or(entry_avail),
+            requires_ytdlp_downloader: false,
         });
     }
 
     if let Some(a) = best_audio_only {
-        let primary = build_track(a, MediaKind::Audio, entry_headers)?;
+        let primary = build_direct_track(a, MediaKind::Audio, entry_headers)?;
         let output_ext = primary.ext.clone();
         return Some(ExtractedMedia {
             kind: MediaKind::Audio,
@@ -557,6 +1212,8 @@ fn resolve_from_formats_fallback(
             primary,
             audio: None,
             output_ext,
+            available_at_epoch_secs: extract_available_at(a).or(entry_avail),
+            requires_ytdlp_downloader: false,
         });
     }
 
@@ -592,37 +1249,100 @@ fn resolve_manifest_fallback(
         candidates.push(entry);
     }
 
-    let best = candidates.into_iter().max_by_key(|fmt| {
-        let has_video = u8::from(!is_none_codec(fmt.get("vcodec")));
-        let has_audio = u8::from(is_present_codec(fmt.get("acodec")));
-        let (height, tbr, filesize) = format_rank(fmt);
-        (has_video, has_audio, height, tbr, filesize)
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let entry_avail = extract_available_at(entry);
+
+    let best_muxed = candidates
+        .iter()
+        .copied()
+        .filter(|fmt| is_present_codec(fmt.get("vcodec")) && is_present_codec(fmt.get("acodec")))
+        .max_by_key(|fmt| format_rank(fmt));
+
+    let best_video_only = candidates
+        .iter()
+        .copied()
+        .filter(|fmt| is_present_codec(fmt.get("vcodec")) && is_none_codec(fmt.get("acodec")))
+        .max_by_key(|fmt| format_rank(fmt));
+
+    let best_audio_only = candidates
+        .iter()
+        .copied()
+        .filter(|fmt| is_present_codec(fmt.get("acodec")) && !is_present_codec(fmt.get("vcodec")))
+        .max_by_key(|fmt| format_rank(fmt));
+
+    if let (Some(v), Some(a)) = (best_video_only, best_audio_only) {
+        let use_split = match best_muxed {
+            Some(mux) => format_height(v) > format_height(mux),
+            None => true,
+        };
+        if use_split {
+            let primary = build_manifest_track(v, MediaKind::Video, entry_headers)?;
+            let audio = build_manifest_track(a, MediaKind::Audio, entry_headers)?;
+            let avail = extract_available_at(v)
+                .into_iter()
+                .chain(extract_available_at(a))
+                .chain(entry_avail)
+                .max();
+            return Some(ExtractedMedia {
+                kind: MediaKind::Video,
+                title: title.clone(),
+                filename_stem: String::new(),
+                primary,
+                audio: Some(audio),
+                output_ext: "mp4".to_owned(),
+                available_at_epoch_secs: avail,
+                requires_ytdlp_downloader: false,
+            });
+        }
+    }
+
+    let best = best_muxed.or_else(|| {
+        candidates.into_iter().max_by_key(|fmt| {
+            let has_video = u8::from(!is_none_codec(fmt.get("vcodec")));
+            let has_audio = u8::from(is_present_codec(fmt.get("acodec")));
+            let (healthy, height, tbr, filesize) = format_rank(fmt);
+            (healthy, has_video, has_audio, height, tbr, filesize)
+        })
     })?;
 
-    let url = best.get("url").and_then(Value::as_str)?;
-    let headers = merge_headers(entry_headers, best.get("http_headers"));
     let kind = if is_none_codec(best.get("vcodec")) && is_present_codec(best.get("acodec")) {
         MediaKind::Audio
     } else {
         MediaKind::Video
     };
+    let primary = build_manifest_track(best, kind, entry_headers)?;
+    let output_ext = primary.ext.clone();
 
     Some(ExtractedMedia {
         kind,
         title: title.clone(),
         filename_stem: String::new(),
-        primary: ExtractedTrack {
-            url: url.to_owned(),
-            ext: "mp4".to_owned(),
-            headers,
-            delivery: TrackDelivery::ManifestFfmpeg,
-        },
+        primary,
         audio: None,
-        output_ext: "mp4".to_owned(),
+        output_ext,
+        available_at_epoch_secs: extract_available_at(best).or(entry_avail),
+        requires_ytdlp_downloader: false,
     })
 }
 
-fn build_track(
+fn build_any_track(
+    fmt: &Map<String, Value>,
+    kind: MediaKind,
+    entry_headers: &HashMap<String, String>,
+) -> Option<ExtractedTrack> {
+    if is_direct_format(fmt) {
+        build_direct_track(fmt, kind, entry_headers)
+    } else if is_manifest_format(fmt) {
+        build_manifest_track(fmt, kind, entry_headers)
+    } else {
+        None
+    }
+}
+
+fn build_direct_track(
     fmt: &Map<String, Value>,
     kind: MediaKind,
     entry_headers: &HashMap<String, String>,
@@ -638,6 +1358,29 @@ fn build_track(
         ext,
         headers,
         delivery: TrackDelivery::DirectHttp,
+    })
+}
+
+fn build_manifest_track(
+    fmt: &Map<String, Value>,
+    kind: MediaKind,
+    entry_headers: &HashMap<String, String>,
+) -> Option<ExtractedTrack> {
+    let url = fmt.get("url").and_then(Value::as_str)?;
+    if !is_http_url(url) {
+        return None;
+    }
+    let ext = if kind == MediaKind::Audio {
+        "m4a".to_owned()
+    } else {
+        "mp4".to_owned()
+    };
+    let headers = merge_headers(entry_headers, fmt.get("http_headers"));
+    Some(ExtractedTrack {
+        url: url.to_owned(),
+        ext,
+        headers,
+        delivery: TrackDelivery::ManifestFfmpeg,
     })
 }
 
@@ -668,7 +1411,55 @@ fn detect_format_kind(fmt: &Map<String, Value>) -> MediaKind {
     MediaKind::Video
 }
 
+fn is_drm_format(fmt: &Map<String, Value>) -> bool {
+    fmt.get("has_drm") == Some(&Value::Bool(true))
+}
+
+fn is_storyboard_or_ignored(fmt: &Map<String, Value>) -> bool {
+    if is_drm_format(fmt) {
+        return true;
+    }
+    if let Some(proto) = fmt.get("protocol").and_then(Value::as_str)
+        && proto.eq_ignore_ascii_case("mhtml")
+    {
+        return true;
+    }
+    if let Some(vcodec) = fmt.get("vcodec").and_then(Value::as_str)
+        && vcodec.eq_ignore_ascii_case("images")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_json_fragments_format(fmt: &Map<String, Value>) -> bool {
+    let is_dash_segments = fmt
+        .get("protocol")
+        .and_then(Value::as_str)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http_dash_segments"));
+    if !is_dash_segments {
+        return false;
+    }
+    let has_fragments = fmt
+        .get("fragments")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if !has_fragments {
+        return false;
+    }
+    match fmt.get("url").and_then(Value::as_str) {
+        Some(url) => {
+            let clean = strip_query_and_fragment(url).to_ascii_lowercase();
+            !clean.ends_with(".mpd") && !clean.ends_with(".m3u8")
+        }
+        None => true,
+    }
+}
+
 fn is_direct_format(fmt: &Map<String, Value>) -> bool {
+    if is_storyboard_or_ignored(fmt) || is_json_fragments_format(fmt) {
+        return false;
+    }
     let Some(url) = fmt.get("url").and_then(Value::as_str) else {
         return false;
     };
@@ -686,6 +1477,9 @@ fn is_direct_format(fmt: &Map<String, Value>) -> bool {
 }
 
 fn is_manifest_format(fmt: &Map<String, Value>) -> bool {
+    if is_drm_format(fmt) || is_json_fragments_format(fmt) {
+        return false;
+    }
     let Some(url) = fmt.get("url").and_then(Value::as_str) else {
         return false;
     };
@@ -716,11 +1510,34 @@ fn is_present_codec(val: Option<&Value>) -> bool {
         .is_some_and(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("none"))
 }
 
+fn extract_available_at(obj: &Map<String, Value>) -> Option<i64> {
+    let val = obj.get("available_at")?;
+    let secs = if let Some(i) = val.as_i64() {
+        i
+    } else {
+        let f = val.as_f64()?;
+        if !f.is_finite() {
+            return None;
+        }
+        f.ceil() as i64
+    };
+    (secs > 0).then_some(secs)
+}
+
 fn format_height(fmt: &Map<String, Value>) -> u64 {
     fmt.get("height").and_then(Value::as_u64).unwrap_or(0)
 }
 
-fn format_rank(fmt: &Map<String, Value>) -> (u64, u64, u64) {
+fn format_is_healthy(fmt: &Map<String, Value>) -> bool {
+    let Some(note) = fmt.get("format_note").and_then(Value::as_str) else {
+        return true;
+    };
+    let upper = note.to_ascii_uppercase();
+    !upper.contains("MISSING POT") && !upper.contains("DAMAGED")
+}
+
+fn format_rank(fmt: &Map<String, Value>) -> (bool, u64, u64, u64) {
+    let healthy = format_is_healthy(fmt);
     let height = format_height(fmt);
     let tbr = fmt
         .get("tbr")
@@ -732,7 +1549,7 @@ fn format_rank(fmt: &Map<String, Value>) -> (u64, u64, u64) {
         .or_else(|| fmt.get("filesize_approx"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    (height, tbr, filesize)
+    (healthy, height, tbr, filesize)
 }
 
 fn non_empty_str(val: Option<&Value>) -> Option<String> {

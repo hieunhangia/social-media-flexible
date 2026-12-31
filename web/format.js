@@ -121,6 +121,13 @@ export function detectPlatformClient(url) {
   if (matchesDomain(normalized, "tiktok.com")) {
     return "tiktok";
   }
+  if (
+    matchesDomain(normalized, "youtube.com") ||
+    matchesDomain(normalized, "youtu.be") ||
+    matchesDomain(normalized, "youtube-nocookie.com")
+  ) {
+    return "youtube";
+  }
   return "unknown";
 }
 
@@ -128,6 +135,7 @@ const PLATFORM_LABELS = Object.freeze({
   facebook: "Facebook",
   instagram: "Instagram",
   tiktok: "TikTok",
+  youtube: "YouTube",
 });
 
 export function platformLabel(platform) {
@@ -201,6 +209,15 @@ export function friendlyErrorMessage(rawMessage) {
   }
   const lower = rawMessage.toLowerCase();
 
+  if (
+    lower.includes("not a bot") ||
+    lower.includes("confirm you're not a bot") ||
+    lower.includes("confirm you’re not a bot") ||
+    lower.includes("po token") ||
+    lower.includes("sabr")
+  ) {
+    return "YouTube đang chặn IP máy chủ (yêu cầu xác minh không phải bot). Hãy cấu hình PO Token hoặc cookies YouTube trên máy chủ, hoặc tải trực tiếp bằng ứng dụng trên máy.";
+  }
   if (lower.includes("private") || lower.includes("login") || lower.includes("cookie") || lower.includes("sign in") || lower.includes("authentication")) {
     return "Nội dung này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập nên chưa thể tải.";
   }
