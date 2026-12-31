@@ -1128,7 +1128,7 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
                 "Thiếu công cụ hỗ trợ tải hoặc xử lý media trên máy chủ. Vui lòng kiểm tra cấu hình máy chủ."
             }
             ClientSurface::Desktop => {
-                "Thiếu công cụ hỗ trợ (yt-dlp, gallery-dl hoặc ffmpeg). Vui lòng kiểm tra lại đường dẫn công cụ trong Cài đặt."
+                "Thiếu công cụ hỗ trợ (yt-dlp, gallery-dl hoặc ffmpeg). Vui lòng đặt các tệp công cụ trong thư mục tools cạnh ứng dụng."
             }
         },
         UserErrorKind::Timeout => {

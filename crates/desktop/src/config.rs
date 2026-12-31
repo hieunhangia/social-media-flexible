@@ -6,7 +6,7 @@ use serde::Serialize;
 use smf_core::EngineConfig;
 use smf_core::StorageLayout;
 use smf_core::YtdlpConfig;
-use smf_core::tools::resolve_tool_path;
+use smf_core::tools::resolve_bundled_tool_path;
 
 use crate::platform::default_data_dir;
 use crate::platform::default_download_dir;
@@ -19,10 +19,6 @@ pub const WORK_SUBDIR: &str = ".smf-work";
 #[serde(default)]
 pub struct DesktopSettings {
     pub download_dir: PathBuf,
-    pub ytdlp_path: String,
-    pub gallery_dl_path: String,
-    pub ffmpeg_path: String,
-    pub deno_path: String,
     pub cookies_from_browser: String,
     pub cookies_file: String,
     pub pot_provider_url: String,
@@ -33,10 +29,6 @@ impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
             download_dir: default_download_dir(),
-            ytdlp_path: String::new(),
-            gallery_dl_path: String::new(),
-            ffmpeg_path: String::new(),
-            deno_path: String::new(),
             cookies_from_browser: String::new(),
             cookies_file: String::new(),
             pot_provider_url: String::new(),
@@ -88,20 +80,20 @@ impl DesktopSettings {
             .map_err(|e| crate::format::format_io_error("Không lưu được tệp cấu hình", &e))
     }
 
-    pub fn resolved_ytdlp(&self) -> String {
-        resolve_tool_path(non_empty(&self.ytdlp_path), "yt-dlp")
+    pub fn resolved_ytdlp() -> String {
+        resolve_bundled_tool_path("yt-dlp")
     }
 
-    pub fn resolved_gallery_dl(&self) -> String {
-        resolve_tool_path(non_empty(&self.gallery_dl_path), "gallery-dl")
+    pub fn resolved_gallery_dl() -> String {
+        resolve_bundled_tool_path("gallery-dl")
     }
 
-    pub fn resolved_ffmpeg(&self) -> String {
-        resolve_tool_path(non_empty(&self.ffmpeg_path), "ffmpeg")
+    pub fn resolved_ffmpeg() -> String {
+        resolve_bundled_tool_path("ffmpeg")
     }
 
-    pub fn resolved_deno(&self) -> String {
-        resolve_tool_path(non_empty(&self.deno_path), "deno")
+    pub fn resolved_deno() -> String {
+        resolve_bundled_tool_path("deno")
     }
 
     pub fn temp_dir(&self) -> PathBuf {
@@ -111,10 +103,10 @@ impl DesktopSettings {
     pub fn to_engine_config(&self) -> EngineConfig {
         EngineConfig {
             temp_dir: self.temp_dir(),
-            ytdlp_path: self.resolved_ytdlp(),
-            gallery_dl_path: self.resolved_gallery_dl(),
-            ffmpeg_path: self.resolved_ffmpeg(),
-            deno_path: self.resolved_deno(),
+            ytdlp_path: Self::resolved_ytdlp(),
+            gallery_dl_path: Self::resolved_gallery_dl(),
+            ffmpeg_path: Self::resolved_ffmpeg(),
+            deno_path: Self::resolved_deno(),
             ytdlp: YtdlpConfig {
                 cookies_file: non_empty(&self.cookies_file).map(PathBuf::from),
                 cookies_from_browser: non_empty(&self.cookies_from_browser).map(ToOwned::to_owned),
@@ -151,10 +143,6 @@ mod tests {
 
         let cfg = DesktopSettings {
             download_dir: dl_dir.clone(),
-            ytdlp_path: "/custom/yt-dlp".to_owned(),
-            gallery_dl_path: String::new(),
-            ffmpeg_path: "/custom/ffmpeg".to_owned(),
-            deno_path: String::new(),
             cookies_from_browser: "firefox".to_owned(),
             cookies_file: "/tmp/yt-cookies.txt".to_owned(),
             pot_provider_url: "http://127.0.0.1:4416".to_owned(),
@@ -167,8 +155,13 @@ mod tests {
 
         let engine = loaded.to_engine_config();
         assert_eq!(engine.temp_dir, dl_dir.join(WORK_SUBDIR));
-        assert_eq!(engine.ytdlp_path, "/custom/yt-dlp");
-        assert_eq!(engine.ffmpeg_path, "/custom/ffmpeg");
+        assert_eq!(engine.ytdlp_path, DesktopSettings::resolved_ytdlp());
+        assert_eq!(
+            engine.gallery_dl_path,
+            DesktopSettings::resolved_gallery_dl()
+        );
+        assert_eq!(engine.ffmpeg_path, DesktopSettings::resolved_ffmpeg());
+        assert_eq!(engine.deno_path, DesktopSettings::resolved_deno());
         assert_eq!(
             engine.ytdlp.cookies_from_browser.as_deref(),
             Some("firefox")
@@ -185,24 +178,6 @@ mod tests {
         assert_eq!(engine.file_ttl_seconds, None);
         assert_eq!(engine.storage_layout, StorageLayout::DirectSave);
         assert!(!engine.compute_album_crc32);
-
-        // Verify backwards-compatible deserialization of older settings.json lacking YouTube fields.
-        let legacy_file = base.join("legacy_settings.json");
-        std::fs::write(
-            &legacy_file,
-            serde_json::json!({
-                "download_dir": dl_dir,
-                "ytdlp_path": "/old/yt-dlp"
-            })
-            .to_string(),
-        )
-        .expect("write legacy settings");
-        let legacy_loaded = DesktopSettings::load_from(&legacy_file);
-        assert_eq!(legacy_loaded.ytdlp_path, "/old/yt-dlp");
-        assert_eq!(legacy_loaded.cookies_from_browser, "");
-        assert_eq!(legacy_loaded.cookies_file, "");
-        assert_eq!(legacy_loaded.pot_provider_url, "");
-        assert_eq!(legacy_loaded.proxy, "");
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -3,7 +3,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use smf_core::capture::build_job_input_from_url;
 use smf_core::core::models::{MediaKind, TrackDelivery};
 use smf_core::storage::{FileStorage, LocalFileStorage};
-use smf_core::tools::resolve_tool_path_in_dir;
+use smf_core::tools::{TOOLS_SUBDIR, bundled_tool_path_in_dir, platform_exe_name};
 use uuid::Uuid;
 
 #[test]
@@ -102,25 +102,25 @@ async fn commit_file_unique_deduplicates_collisions() {
 }
 
 #[test]
-fn resolve_tool_path_in_dir_prefers_sidecar_bin_then_sibling_then_path() {
+fn bundled_tool_path_in_dir_always_targets_tools_subfolder() {
     let base = std::env::temp_dir().join(format!("smf-tool-resolve-{}", Uuid::new_v4()));
     let bin_dir = base.join("bin");
     std::fs::create_dir_all(&bin_dir).expect("bin dir");
 
-    assert_eq!(resolve_tool_path_in_dir(&base, "ffmpeg"), "ffmpeg");
+    let expected = base.join(TOOLS_SUBDIR).join(platform_exe_name("ffmpeg"));
 
-    let sibling = base.join("ffmpeg");
-    std::fs::write(&sibling, b"x").expect("sibling");
+    // Strictly resolves to <exe_dir>/tools/<tool>[.exe], even when missing.
     assert_eq!(
-        resolve_tool_path_in_dir(&base, "ffmpeg"),
-        sibling.to_string_lossy()
+        bundled_tool_path_in_dir(&base, "ffmpeg"),
+        expected.to_string_lossy()
     );
 
-    let sidecar = bin_dir.join("ffmpeg");
-    std::fs::write(&sidecar, b"y").expect("sidecar");
+    // Sibling file next to binary and ./bin/<tool> are both ignored.
+    std::fs::write(base.join(platform_exe_name("ffmpeg")), b"x").expect("sibling");
+    std::fs::write(bin_dir.join(platform_exe_name("ffmpeg")), b"y").expect("bin");
     assert_eq!(
-        resolve_tool_path_in_dir(&base, "ffmpeg"),
-        sidecar.to_string_lossy()
+        bundled_tool_path_in_dir(&base, "ffmpeg"),
+        expected.to_string_lossy()
     );
 
     let _ = std::fs::remove_dir_all(&base);

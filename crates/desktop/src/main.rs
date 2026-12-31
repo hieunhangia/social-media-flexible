@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod deps;
 mod format;
 mod platform;
 

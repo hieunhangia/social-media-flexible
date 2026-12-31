@@ -61,33 +61,24 @@ pub fn platform_exe_name(base_name: &str) -> String {
     }
 }
 
-pub fn resolve_tool_path(configured: Option<&str>, base_name: &str) -> String {
-    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        return raw.to_owned();
-    }
+pub const TOOLS_SUBDIR: &str = "tools";
 
-    let exe_name = platform_exe_name(base_name);
+pub fn resolve_bundled_tool_path(base_name: &str) -> String {
     if let Ok(current_exe) = std::env::current_exe()
         && let Some(exe_dir) = current_exe.parent()
     {
-        return resolve_tool_path_in_dir(exe_dir, &exe_name);
+        return bundled_tool_path_in_dir(exe_dir, base_name);
     }
 
-    exe_name
+    platform_exe_name(base_name)
 }
 
-pub fn resolve_tool_path_in_dir(exe_dir: &Path, exe_name: &str) -> String {
-    let sidecar_bin = exe_dir.join("bin").join(exe_name);
-    if sidecar_bin.is_file() {
-        return sidecar_bin.to_string_lossy().into_owned();
-    }
-
-    let sibling = exe_dir.join(exe_name);
-    if sibling.is_file() {
-        return sibling.to_string_lossy().into_owned();
-    }
-
-    exe_name.to_owned()
+pub fn bundled_tool_path_in_dir(exe_dir: &Path, base_name: &str) -> String {
+    exe_dir
+        .join(TOOLS_SUBDIR)
+        .join(platform_exe_name(base_name))
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub async fn probe_binary(program: &str, version_arg: &str) -> BinaryStatus {

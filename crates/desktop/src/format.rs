@@ -256,7 +256,7 @@ mod tests {
             ("ERROR: only DRM-protected formats", "DRM"),
             ("request timed out after 30s", "Quá thời gian"),
             ("failed to resolve host: dns error", "Kết nối mạng"),
-            ("failed to spawn yt-dlp: No such file", "Cài đặt"),
+            ("failed to spawn yt-dlp: No such file", "thư mục tools"),
             ("interrupted by server restart", "ứng dụng đóng đột ngột"),
         ];
         for (raw, expected_substr) in generic_cases {
@@ -325,7 +325,7 @@ mod tests {
             None,
         );
         assert!(tool_missing.contains("Thiếu công cụ hỗ trợ"));
-        assert!(tool_missing.contains("Cài đặt"));
+        assert!(tool_missing.contains("thư mục tools"));
     }
 
     #[test]

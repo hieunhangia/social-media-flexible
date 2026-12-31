@@ -10,7 +10,7 @@ Công cụ tải video và ảnh tốc độ cao từ YouTube, Facebook, Instagr
 
 - **Không cần API token, không cần cấu hình:** Tải thẳng vào `Downloads/social-media-flexible` (Linux tuân thủ `XDG_DOWNLOAD_DIR` / `user-dirs.dirs`, Windows dùng `%USERPROFILE%\Downloads\social-media-flexible`), file được giữ vĩnh viễn (không hết hạn) và tự động đổi tên `video (2).mp4` nếu trùng tên.
 - **Nhận mọi dạng link & mã từ extension:** Dán URL Facebook / Instagram / TikTok / web (qua `yt-dlp`/`gallery-dl`), link `.m3u8`/`.mpd` (pipe thẳng vào `ffmpeg` đa luồng), link file trực tiếp `.mp4`/`.jpg`/... (8 kết nối), hoặc mã `smf1:...` sao chép từ nút **Copy mã để tải tại app trên máy** trên extension.
-- **Tự tìm công cụ sidecar:** Tự động tìm `ffmpeg`, `yt-dlp`, `gallery-dl`, `deno` theo thứ tự: đường dẫn tùy chỉnh trong Cài đặt → `./bin/` cạnh file chạy → cùng thư mục với file chạy → `PATH` hệ thống. Trên Windows không hiện cửa sổ console đen (`CREATE_NO_WINDOW`).
+- **Bắt buộc tự kiểm tra & tải phụ thuộc vào thư mục `tools/`:** Ứng dụng Desktop chỉ đọc trực tiếp `ffmpeg`, `yt-dlp`, `gallery-dl`, `deno` (đuôi `.exe` trên Windows) nằm trong thư mục **`tools/` cạnh file chạy** — không còn cấu hình đường dẫn thủ công, không có script tải rời, không đọc `./bin/` hay cùng thư mục binary, và không fallback sang `PATH` hệ thống. Khi khởi chạy mà thiếu bất kỳ công cụ bắt buộc nào, app sẽ hiện màn hình thiết lập bắt buộc để tải và giải nén trực tiếp vào `<thư_mục_chứa_binary>/tools/` trước khi mở giao diện chính. Trên Windows không hiện cửa sổ console đen (`CREATE_NO_WINDOW`).
 
 ### Build binary Desktop
 

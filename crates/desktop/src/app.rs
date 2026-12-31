@@ -44,11 +44,19 @@ use smf_core::storage::LocalFileStorage;
 use smf_core::storage::SqliteStore;
 use smf_core::tools::BinariesStatus;
 use smf_core::tools::probe_all_binaries;
-use smf_core::tools::update_ytdlp;
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use crate::config::DesktopSettings;
+use crate::deps::InstallEvent;
+use crate::deps::InstallStage;
+use crate::deps::ToolId;
+use crate::deps::UpdateEvent;
+use crate::deps::check_and_update_all_tools;
+use crate::deps::install_tools;
+use crate::deps::missing_required_tools;
+use crate::deps::spec_for_current_platform;
+use crate::deps::target_tools_dir;
 use crate::format::detect_input_badge;
 use crate::format::format_app_error;
 use crate::format::format_bytes;
@@ -144,10 +152,6 @@ pub enum Message {
     OpenDownloadRoot,
     ToggleSettings,
     DraftDownloadDirChanged(String),
-    DraftYtdlpChanged(String),
-    DraftGalleryDlChanged(String),
-    DraftFfmpegChanged(String),
-    DraftDenoChanged(String),
     DraftCookiesBrowserChanged(String),
     DraftCookiesFileChanged(String),
     DraftPotProviderUrlChanged(String),
@@ -156,8 +160,10 @@ pub enum Message {
     FolderPicked(Option<PathBuf>),
     SaveSettings,
     BinariesProbed(BinariesStatus),
-    UpdateYtdlp,
-    YtdlpUpdated(Result<String, String>),
+    InstallMissingDeps,
+    DepsInstallEvent(InstallEvent),
+    CheckAllDepsUpdates,
+    DepsUpdateEvent(UpdateEvent),
     CloseRequested(window::Id),
     ReadyToExit,
 }
@@ -165,10 +171,6 @@ pub enum Message {
 pub struct DesktopApp {
     settings: DesktopSettings,
     draft_download_dir: String,
-    draft_ytdlp: String,
-    draft_gallery_dl: String,
-    draft_ffmpeg: String,
-    draft_deno: String,
     draft_cookies_browser: String,
     draft_cookies_file: String,
     draft_pot_provider_url: String,
@@ -179,6 +181,9 @@ pub struct DesktopApp {
     manager: JobManager,
     manager_generation: u64,
     binaries: Option<BinariesStatus>,
+    tools_dir: Option<PathBuf>,
+    deps_installing: Option<DepsInstallProgress>,
+    deps_error: Option<String>,
     url_input: String,
     inspecting: bool,
     inspected_raw_input: Option<String>,
@@ -188,9 +193,16 @@ pub struct DesktopApp {
     jobs: HashMap<Uuid, Job>,
     active_filter: FilterTab,
     notice: Option<Notice>,
-    updating_ytdlp: bool,
+    deps_updating: Option<DepsInstallProgress>,
     shutting_down: bool,
     init_error: Option<String>,
+}
+
+struct DepsInstallProgress {
+    tool: ToolId,
+    index: usize,
+    total: usize,
+    stage: InstallStage,
 }
 
 pub fn run() -> iced::Result {
@@ -242,7 +254,6 @@ fn boot() -> (DesktopApp, Task<Message>) {
     let startup_store = store.clone();
     let startup_temp = settings.temp_dir();
     let startup_storage = Arc::clone(&storage);
-    let probe_settings = settings.clone();
 
     let init_tasks = Task::batch([
         Task::perform(
@@ -257,26 +268,11 @@ fn boot() -> (DesktopApp, Task<Message>) {
             },
             Message::JobsRefreshed,
         ),
-        Task::perform(
-            async move {
-                probe_all_binaries(
-                    &probe_settings.resolved_ytdlp(),
-                    &probe_settings.resolved_gallery_dl(),
-                    &probe_settings.resolved_ffmpeg(),
-                    &probe_settings.resolved_deno(),
-                )
-                .await
-            },
-            Message::BinariesProbed,
-        ),
+        probe_binaries_task(),
     ]);
 
     let state = DesktopApp {
         draft_download_dir: settings.download_dir.display().to_string(),
-        draft_ytdlp: settings.ytdlp_path.clone(),
-        draft_gallery_dl: settings.gallery_dl_path.clone(),
-        draft_ffmpeg: settings.ffmpeg_path.clone(),
-        draft_deno: settings.deno_path.clone(),
         draft_cookies_browser: settings.cookies_from_browser.clone(),
         draft_cookies_file: settings.cookies_file.clone(),
         draft_pot_provider_url: settings.pot_provider_url.clone(),
@@ -288,6 +284,9 @@ fn boot() -> (DesktopApp, Task<Message>) {
         manager,
         manager_generation: 1,
         binaries: None,
+        tools_dir: target_tools_dir().ok(),
+        deps_installing: None,
+        deps_error: None,
         url_input: String::new(),
         inspecting: false,
         inspected_raw_input: None,
@@ -300,7 +299,7 @@ fn boot() -> (DesktopApp, Task<Message>) {
             kind: NoticeKind::Error,
             text,
         }),
-        updating_ytdlp: false,
+        deps_updating: None,
         shutting_down: false,
         init_error,
     };
@@ -690,10 +689,6 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             state.settings_open = !state.settings_open;
             if state.settings_open {
                 state.draft_download_dir = state.settings.download_dir.display().to_string();
-                state.draft_ytdlp = state.settings.ytdlp_path.clone();
-                state.draft_gallery_dl = state.settings.gallery_dl_path.clone();
-                state.draft_ffmpeg = state.settings.ffmpeg_path.clone();
-                state.draft_deno = state.settings.deno_path.clone();
                 state.draft_cookies_browser = state.settings.cookies_from_browser.clone();
                 state.draft_cookies_file = state.settings.cookies_file.clone();
                 state.draft_pot_provider_url = state.settings.pot_provider_url.clone();
@@ -703,22 +698,6 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
         }
         Message::DraftDownloadDirChanged(v) => {
             state.draft_download_dir = v;
-            Task::none()
-        }
-        Message::DraftYtdlpChanged(v) => {
-            state.draft_ytdlp = v;
-            Task::none()
-        }
-        Message::DraftGalleryDlChanged(v) => {
-            state.draft_gallery_dl = v;
-            Task::none()
-        }
-        Message::DraftFfmpegChanged(v) => {
-            state.draft_ffmpeg = v;
-            Task::none()
-        }
-        Message::DraftDenoChanged(v) => {
-            state.draft_deno = v;
             Task::none()
         }
         Message::DraftCookiesBrowserChanged(v) => {
@@ -776,10 +755,6 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
 
             let new_settings = DesktopSettings {
                 download_dir: PathBuf::from(trimmed_dir),
-                ytdlp_path: state.draft_ytdlp.trim().to_owned(),
-                gallery_dl_path: state.draft_gallery_dl.trim().to_owned(),
-                ffmpeg_path: state.draft_ffmpeg.trim().to_owned(),
-                deno_path: state.draft_deno.trim().to_owned(),
                 cookies_from_browser: state.draft_cookies_browser.trim().to_owned(),
                 cookies_file: state.draft_cookies_file.trim().to_owned(),
                 pot_provider_url: state.draft_pot_provider_url.trim().to_owned(),
@@ -804,7 +779,7 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             let (new_storage, new_manager) = build_manager(&new_settings, &state.store);
             let old_manager = std::mem::replace(&mut state.manager, new_manager);
             state.storage = new_storage;
-            state.settings = new_settings.clone();
+            state.settings = new_settings;
             state.manager_generation = state.manager_generation.wrapping_add(1);
             state.settings_open = false;
             state.notice = Some(Notice {
@@ -823,77 +798,206 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                     },
                     |_: Option<String>| Message::ActionFinished(Ok(None)),
                 ),
-                Task::perform(
-                    async move {
-                        probe_all_binaries(
-                            &new_settings.resolved_ytdlp(),
-                            &new_settings.resolved_gallery_dl(),
-                            &new_settings.resolved_ffmpeg(),
-                            &new_settings.resolved_deno(),
-                        )
-                        .await
-                    },
-                    Message::BinariesProbed,
-                ),
+                probe_binaries_task(),
             ])
         }
         Message::BinariesProbed(status) => {
             state.binaries = Some(status);
             Task::none()
         }
-        Message::UpdateYtdlp => {
-            if state.updating_ytdlp {
+        Message::InstallMissingDeps => {
+            if state.deps_installing.is_some() {
                 return Task::none();
             }
-            state.updating_ytdlp = true;
-            let ytdlp_path = state.settings.resolved_ytdlp();
-            Task::perform(
-                async move {
-                    update_ytdlp(&ytdlp_path)
-                        .await
-                        .map(|r| r.output)
-                        .map_err(|e| {
-                            format!("Cập nhật yt-dlp thất bại: {}", format_app_error(&e, None))
-                        })
-                },
-                Message::YtdlpUpdated,
-            )
-        }
-        Message::YtdlpUpdated(res) => {
-            state.updating_ytdlp = false;
-            match res {
-                Ok(out) => {
-                    let msg = if out.trim().is_empty() {
-                        "Đã cập nhật yt-dlp.".to_owned()
-                    } else {
-                        out.lines().next().unwrap_or("Đã cập nhật yt-dlp.").to_owned()
-                    };
-                    state.notice = Some(Notice {
-                        kind: NoticeKind::Ok,
-                        text: msg,
-                    });
-                }
-                Err(err) => {
-                    state.notice = Some(Notice {
-                        kind: NoticeKind::Error,
-                        text: err,
-                    });
-                }
+            let Some(binaries) = &state.binaries else {
+                return Task::none();
+            };
+            let missing = missing_required_tools(binaries);
+            if missing.is_empty() {
+                return Task::none();
             }
-            let s = state.settings.clone();
-            Task::perform(
-                async move {
-                    probe_all_binaries(
-                        &s.resolved_ytdlp(),
-                        &s.resolved_gallery_dl(),
-                        &s.resolved_ffmpeg(),
-                        &s.resolved_deno(),
-                    )
-                    .await
+            state.deps_error = None;
+            state.deps_installing = Some(DepsInstallProgress {
+                tool: missing[0],
+                index: 1,
+                total: missing.len(),
+                stage: InstallStage::Downloading {
+                    downloaded: 0,
+                    total: None,
                 },
-                Message::BinariesProbed,
+            });
+
+            Task::run(
+                iced::stream::channel(64, async move |mut output| {
+                    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+                    let worker = tokio::spawn(install_tools(missing, tx));
+                    while let Some(event) = rx.recv().await {
+                        if output.send(event).await.is_err() {
+                            worker.abort();
+                            break;
+                        }
+                    }
+                    let _ = worker.await;
+                }),
+                Message::DepsInstallEvent,
             )
         }
+        Message::DepsInstallEvent(event) => match event {
+            InstallEvent::Progress {
+                tool,
+                index,
+                total,
+                stage,
+            } => {
+                state.deps_installing = Some(DepsInstallProgress {
+                    tool,
+                    index,
+                    total,
+                    stage,
+                });
+                Task::none()
+            }
+            InstallEvent::Failed { tool, message } => {
+                state.deps_installing = None;
+                let formatted = match tool {
+                    Some(t) => format!("{}: {message}", t.display_name()),
+                    None => message.clone(),
+                };
+                state.deps_error = Some(formatted.clone());
+                state.notice = Some(Notice {
+                    kind: NoticeKind::Error,
+                    text: format!("Tải công cụ thất bại: {formatted}"),
+                });
+                probe_binaries_task()
+            }
+            InstallEvent::Finished { installed, skipped } => {
+                state.deps_installing = None;
+                state.deps_error = None;
+                let mut parts = Vec::new();
+                if !installed.is_empty() {
+                    let names: Vec<&str> = installed.iter().map(|t| t.display_name()).collect();
+                    parts.push(format!("Đã tải và cài đặt: {}", names.join(", ")));
+                }
+                if !skipped.is_empty() {
+                    let skip_msgs: Vec<String> = skipped
+                        .iter()
+                        .map(|(t, r)| format!("{} ({r})", t.display_name()))
+                        .collect();
+                    parts.push(format!("Bỏ qua: {}", skip_msgs.join("; ")));
+                }
+                if !parts.is_empty() {
+                    state.notice = Some(Notice {
+                        kind: if skipped.is_empty() {
+                            NoticeKind::Ok
+                        } else {
+                            NoticeKind::Error
+                        },
+                        text: parts.join(". "),
+                    });
+                }
+                probe_binaries_task()
+            }
+        },
+        Message::CheckAllDepsUpdates => {
+            if state.deps_updating.is_some() || state.deps_installing.is_some() {
+                return Task::none();
+            }
+            if state.jobs.values().any(|j| is_active_status(j.status)) {
+                state.notice = Some(Notice {
+                    kind: NoticeKind::Error,
+                    text: "Vui lòng đợi hoặc hủy các tác vụ đang chạy trước khi cập nhật công cụ."
+                        .to_owned(),
+                });
+                return Task::none();
+            }
+            let Some(binaries) = state.binaries.clone() else {
+                return Task::none();
+            };
+            state.deps_updating = Some(DepsInstallProgress {
+                tool: ToolId::Ffmpeg,
+                index: 1,
+                total: ToolId::ALL.len(),
+                stage: InstallStage::Checking,
+            });
+            Task::run(
+                iced::stream::channel(64, async move |mut output| {
+                    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+                    let worker = tokio::spawn(check_and_update_all_tools(binaries, tx));
+                    while let Some(event) = rx.recv().await {
+                        if output.send(event).await.is_err() {
+                            worker.abort();
+                            break;
+                        }
+                    }
+                    let _ = worker.await;
+                }),
+                Message::DepsUpdateEvent,
+            )
+        }
+        Message::DepsUpdateEvent(event) => match event {
+            UpdateEvent::Progress {
+                tool,
+                index,
+                total,
+                stage,
+            } => {
+                state.deps_updating = Some(DepsInstallProgress {
+                    tool,
+                    index,
+                    total,
+                    stage,
+                });
+                Task::none()
+            }
+            UpdateEvent::Finished {
+                updated,
+                up_to_date,
+                skipped,
+                errors,
+            } => {
+                state.deps_updating = None;
+                let mut parts = Vec::new();
+                if !updated.is_empty() {
+                    let names: Vec<&str> = updated.iter().map(|t| t.display_name()).collect();
+                    parts.push(format!("Đã cập nhật: {}", names.join(", ")));
+                }
+                if !up_to_date.is_empty() {
+                    let names: Vec<&str> = up_to_date.iter().map(|t| t.display_name()).collect();
+                    if updated.is_empty() && errors.is_empty() {
+                        parts.push("Tất cả công cụ đều đã là bản mới nhất.".to_owned());
+                    } else {
+                        parts.push(format!("Đã mới nhất: {}", names.join(", ")));
+                    }
+                }
+                if !skipped.is_empty() {
+                    let names: Vec<&str> = skipped.iter().map(|(t, _)| t.display_name()).collect();
+                    parts.push(format!("Bỏ qua (không hỗ trợ): {}", names.join(", ")));
+                }
+                if !errors.is_empty() {
+                    let err_msgs: Vec<String> = errors
+                        .iter()
+                        .map(|(t, e)| match t {
+                            Some(id) => format!("{} ({e})", id.display_name()),
+                            None => e.clone(),
+                        })
+                        .collect();
+                    parts.push(format!("Lỗi: {}", err_msgs.join("; ")));
+                }
+                state.notice = Some(Notice {
+                    kind: if errors.is_empty() {
+                        NoticeKind::Ok
+                    } else {
+                        NoticeKind::Error
+                    },
+                    text: if parts.is_empty() {
+                        "Hoàn tất kiểm tra cập nhật.".to_owned()
+                    } else {
+                        parts.join(". ")
+                    },
+                });
+                probe_binaries_task()
+            }
+        },
         Message::CloseRequested(_id) => {
             if state.shutting_down {
                 return Task::none();
@@ -912,6 +1016,15 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
 }
 
 fn view(state: &DesktopApp) -> Element<'_, Message> {
+    let Some(binaries) = &state.binaries else {
+        return view_startup_checking(state);
+    };
+
+    let missing_required = missing_required_tools(binaries);
+    if state.deps_installing.is_some() || !missing_required.is_empty() {
+        return view_mandatory_deps_gate(state, binaries, &missing_required);
+    }
+
     let header = view_header(state);
     let mut content = column![header].spacing(12);
 
@@ -932,6 +1045,10 @@ fn view(state: &DesktopApp) -> Element<'_, Message> {
         );
     }
 
+    if let Some(progress) = &state.deps_updating {
+        content = content.push(view_deps_update_bar(progress));
+    }
+
     if state.settings_open {
         content = content.push(view_settings_panel(state));
     }
@@ -947,34 +1064,16 @@ fn view(state: &DesktopApp) -> Element<'_, Message> {
 }
 
 fn view_header(state: &DesktopApp) -> Element<'_, Message> {
-    let tool_badges = match &state.binaries {
-        Some(b) => row![
-            tool_badge("ffmpeg", b.ffmpeg.available),
-            tool_badge("yt-dlp", b.yt_dlp.available),
-            tool_badge("gallery-dl", b.gallery_dl.available),
-            tool_badge("deno", b.deno.available),
-        ]
-        .spacing(6),
-        None => row![
-            badge("Đang kiểm tra công cụ...", BG_BADGE_INFO, TEXT_INFO)
-        ]
-        .spacing(6),
-    };
+    let brand = text("social-media-flexible").size(22);
 
-    let brand = column![
-        text("social-media-flexible").size(22),
-        tool_badges,
-    ]
-    .spacing(6);
-
-    let update_btn_label = if state.updating_ytdlp {
-        "Đang cập nhật..."
+    let update_btn_label = if state.deps_updating.is_some() {
+        "Đang kiểm tra..."
     } else {
-        "Cập nhật yt-dlp"
+        "Kiểm tra cập nhật"
     };
     let mut update_btn = button(text(update_btn_label).size(13)).style(button::secondary);
-    if !state.updating_ytdlp {
-        update_btn = update_btn.on_press(Message::UpdateYtdlp);
+    if state.deps_updating.is_none() {
+        update_btn = update_btn.on_press(Message::CheckAllDepsUpdates);
     }
 
     let open_dir_btn = button(text("Mở thư mục tải").size(13))
@@ -1002,6 +1101,235 @@ fn view_header(state: &DesktopApp) -> Element<'_, Message> {
     .into()
 }
 
+fn probe_binaries_task() -> Task<Message> {
+    Task::perform(
+        async move {
+            probe_all_binaries(
+                &DesktopSettings::resolved_ytdlp(),
+                &DesktopSettings::resolved_gallery_dl(),
+                &DesktopSettings::resolved_ffmpeg(),
+                &DesktopSettings::resolved_deno(),
+            )
+            .await
+        },
+        Message::BinariesProbed,
+    )
+}
+
+fn format_progress_stage(progress: &DepsInstallProgress, action_prefix: &str) -> (String, f32) {
+    match &progress.stage {
+        InstallStage::Checking => (
+            format!(
+                "({}/{}) Đang kiểm tra phiên bản {}...",
+                progress.index,
+                progress.total,
+                progress.tool.display_name()
+            ),
+            0.0,
+        ),
+        InstallStage::Downloading { downloaded, total } => match total {
+            Some(t) if *t > 0 => (
+                format!(
+                    "({}/{}) {} {}: {} / {}",
+                    progress.index,
+                    progress.total,
+                    action_prefix,
+                    progress.tool.display_name(),
+                    format_bytes(*downloaded),
+                    format_bytes(*t)
+                ),
+                (*downloaded as f32 / *t as f32).clamp(0.0, 1.0),
+            ),
+            _ => (
+                format!(
+                    "({}/{}) {} {}: {}",
+                    progress.index,
+                    progress.total,
+                    action_prefix,
+                    progress.tool.display_name(),
+                    format_bytes(*downloaded)
+                ),
+                0.0,
+            ),
+        },
+        InstallStage::Extracting => (
+            format!(
+                "({}/{}) Đang giải nén và cài đặt {}...",
+                progress.index,
+                progress.total,
+                progress.tool.display_name()
+            ),
+            1.0,
+        ),
+    }
+}
+
+fn view_deps_update_bar(progress: &DepsInstallProgress) -> Element<'_, Message> {
+    let (detail, ratio) = format_progress_stage(progress, "Đang tải bản mới");
+    container(
+        column![
+            text(detail).size(13).color(TEXT_INFO),
+            progress_bar(0.0..=1.0, ratio),
+        ]
+        .spacing(6),
+    )
+    .padding([8, 12])
+    .width(Length::Fill)
+    .style(|_theme: &Theme| container::Style {
+        background: Some(Background::Color(BG_BADGE_INFO)),
+        border: Border {
+            color: TEXT_INFO.scale_alpha(0.45),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn view_startup_checking(state: &DesktopApp) -> Element<'_, Message> {
+    let dest_label = state
+        .tools_dir
+        .as_ref()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| "thư mục tools cạnh file chạy".to_owned());
+
+    let panel = column![
+        text("social-media-flexible").size(24),
+        text("Đang kiểm tra các công cụ bắt buộc...")
+            .size(14)
+            .color(TEXT_INFO),
+        text(format!("Thư mục công cụ: {dest_label}"))
+            .size(12)
+            .color(TEXT_MUTED),
+    ]
+    .spacing(10)
+    .align_x(Alignment::Center);
+
+    container(container(panel).max_width(520))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .padding(24)
+        .into()
+}
+
+fn view_mandatory_deps_gate<'a>(
+    state: &'a DesktopApp,
+    binaries: &BinariesStatus,
+    missing_required: &[ToolId],
+) -> Element<'a, Message> {
+    let dest_label = state
+        .tools_dir
+        .as_ref()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| "thư mục tools cạnh file chạy".to_owned());
+
+    let tool_entries = [
+        (ToolId::Ffmpeg, binaries.ffmpeg.available),
+        (ToolId::YtDlp, binaries.yt_dlp.available),
+        (ToolId::GalleryDl, binaries.gallery_dl.available),
+        (ToolId::Deno, binaries.deno.available),
+    ];
+
+    let mut status_list = column![].spacing(6);
+    for (tool, available) in tool_entries {
+        let status_badge = if available {
+            badge("Đã có", BG_BADGE_OK, TEXT_OK)
+        } else if let Err(reason) = spec_for_current_platform(tool) {
+            badge(reason, BG_BADGE_WARN, TEXT_WARN)
+        } else {
+            badge("Bắt buộc — còn thiếu", BG_BADGE_ERR, TEXT_ERR)
+        };
+        status_list = status_list.push(
+            row![
+                text(tool.display_name()).size(13),
+                iced::widget::space::horizontal(),
+                status_badge,
+            ]
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let mut panel = column![
+        text("social-media-flexible").size(24),
+        text("Cài đặt công cụ bắt buộc trước khi sử dụng")
+            .size(16)
+            .color(TEXT_WARN),
+        text(
+            "Ứng dụng cần đủ các công cụ hỗ trợ bên dưới để hoạt động. Tất cả sẽ được tải và đặt gọn vào thư mục riêng cạnh file chạy:"
+        )
+        .size(13)
+        .color(TEXT_MUTED),
+        container(text(dest_label).size(12).color(TEXT_INFO))
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(|_theme: &Theme| container::Style {
+                background: Some(Background::Color(BG_JOB)),
+                border: Border {
+                    color: TEXT_INFO.scale_alpha(0.35),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }),
+        status_list,
+    ]
+    .spacing(12);
+
+    if let Some(progress) = &state.deps_installing {
+        let (detail, ratio) = format_progress_stage(progress, "Đang tải");
+
+        panel = panel.push(
+            column![
+                text(detail).size(13).color(TEXT_INFO),
+                progress_bar(0.0..=1.0, ratio),
+            ]
+            .spacing(6),
+        );
+    } else {
+        if let Some(err) = &state.deps_error {
+            panel = panel.push(text(err).size(12).color(TEXT_ERR));
+        }
+
+        let download_label = if state.deps_error.is_some() {
+            "Thử tải lại"
+        } else {
+            "Tải và cài đặt ngay"
+        };
+
+        let mut download_btn = button(text(download_label).size(14))
+            .padding([10, 18])
+            .style(button::primary);
+        if !missing_required.is_empty() {
+            download_btn = download_btn.on_press(Message::InstallMissingDeps);
+        }
+
+        panel = panel.push(
+            row![
+                iced::widget::space::horizontal(),
+                button(text("Thoát").size(13))
+                    .padding([10, 14])
+                    .style(button::secondary)
+                    .on_press(Message::ReadyToExit),
+                download_btn,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let card_box = container(card(panel.into())).max_width(580);
+    container(card_box)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .padding(24)
+        .into()
+}
+
 fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
     let folder_row = row![
         text_input("Đường dẫn thư mục lưu file...", &state.draft_download_dir)
@@ -1014,38 +1342,6 @@ fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-
-    let tools_grid_1 = row![
-        labeled_input(
-            "yt-dlp (để trống = tự tìm)",
-            "yt-dlp",
-            &state.draft_ytdlp,
-            Message::DraftYtdlpChanged,
-        ),
-        labeled_input(
-            "ffmpeg (để trống = tự tìm)",
-            "ffmpeg",
-            &state.draft_ffmpeg,
-            Message::DraftFfmpegChanged,
-        ),
-    ]
-    .spacing(10);
-
-    let tools_grid_2 = row![
-        labeled_input(
-            "gallery-dl (để trống = tự tìm)",
-            "gallery-dl",
-            &state.draft_gallery_dl,
-            Message::DraftGalleryDlChanged,
-        ),
-        labeled_input(
-            "deno (để trống = tự tìm)",
-            "deno",
-            &state.draft_deno,
-            Message::DraftDenoChanged,
-        ),
-    ]
-    .spacing(10);
 
     let yt_grid_1 = row![
         labeled_input(
@@ -1083,15 +1379,13 @@ fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
         text("Cài đặt ứng dụng cục bộ (không cần API token)").size(15),
         text("Thư mục lưu file tải về").size(12).color(TEXT_MUTED),
         folder_row,
-        tools_grid_1,
-        tools_grid_2,
         text("Tùy chọn YouTube / Cookies (tuỳ chọn)")
             .size(12)
             .color(TEXT_MUTED),
         yt_grid_1,
         yt_grid_2,
         row![
-            text("Lưu ý: Đặt công cụ vào thư mục ./bin cạnh file chạy hoặc cài trong PATH.")
+            text("Lưu ý: Các công cụ yt-dlp, ffmpeg, gallery-dl, deno được quản lý trong thư mục tools cạnh file chạy.")
                 .size(12)
                 .color(TEXT_MUTED),
             iced::widget::space::horizontal(),
@@ -1647,14 +1941,6 @@ fn filter_tab<'a>(
         .style(style)
         .on_press(Message::FilterSelected(tab))
         .into()
-}
-
-fn tool_badge(name: &str, ok: bool) -> Element<'static, Message> {
-    if ok {
-        badge(format!("{name}: OK"), BG_BADGE_OK, TEXT_OK)
-    } else {
-        badge(format!("{name}: thiếu"), BG_BADGE_ERR, TEXT_ERR)
-    }
 }
 
 fn badge<'a>(label: impl text::IntoFragment<'a>, bg: Color, fg: Color) -> Element<'a, Message> {
