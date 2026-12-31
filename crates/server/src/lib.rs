@@ -118,13 +118,11 @@ fn serve_asset(path: &str, cache_control: &'static str, req_headers: &HeaderMap)
 pub fn build_router(state: AppState) -> Router {
     let allowed_origins = state.config.allowed_origins.clone();
     let protected_api = Router::new()
+        .route("/api/auth/verify", get(api::auth::verify_auth))
         .route("/api/system/status", get(api::system::system_status))
         .route("/api/system/update-ytdlp", post(api::system::update_ytdlp))
         .route("/api/inspect", post(api::jobs::inspect_media))
-        .route(
-            "/api/jobs",
-            post(api::jobs::create_job).get(api::jobs::list_jobs),
-        )
+        .route("/api/jobs", post(api::jobs::create_job))
         .route(
             "/api/jobs/{id}",
             get(api::jobs::get_job).delete(api::jobs::delete_job),

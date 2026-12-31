@@ -3,6 +3,10 @@ name = "smf-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["sqlite"]
+sqlite = ["dep:rusqlite"]
+
 [dependencies]
 aes = { workspace = true }
 base64 = { workspace = true }
@@ -18,7 +22,7 @@ mime_guess = { workspace = true }
 quinn = { workspace = true }
 reqwest = { workspace = true }
 roxmltree = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, optional = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

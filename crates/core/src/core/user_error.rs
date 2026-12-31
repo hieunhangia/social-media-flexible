@@ -950,7 +950,7 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
     match kind {
         UserErrorKind::YoutubeBotCheck => match surface {
             ClientSurface::Web => {
-                "YouTube đang chặn IP máy chủ (yêu cầu đăng nhập xác minh không phải bot). Hãy sao chép cookie từ extension và dán vào hộp thoại để tải cho phiên này."
+                "YouTube đang chặn IP máy chủ (yêu cầu đăng nhập xác minh không phải bot). Hãy sao chép cookie từ extension và dán vào hộp thoại để lưu trên trình duyệt và tiếp tục tải."
             }
             ClientSurface::Desktop => {
                 "YouTube đang yêu cầu xác minh không phải bot từ mạng hiện tại. Hãy sao chép cookie từ extension và dán vào Cài đặt hoặc thử lại sau."
@@ -961,7 +961,7 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
         }
         UserErrorKind::YoutubeAgeRestricted => match surface {
             ClientSurface::Web => {
-                "Video YouTube này bị giới hạn độ tuổi và cần đăng nhập. Hãy sao chép cookie từ extension và dán vào hộp thoại để tải cho phiên này."
+                "Video YouTube này bị giới hạn độ tuổi và cần đăng nhập. Hãy sao chép cookie từ extension và dán vào hộp thoại để lưu trên trình duyệt và tiếp tục tải."
             }
             ClientSurface::Desktop => {
                 "Video YouTube này bị giới hạn độ tuổi. Hãy sao chép cookie từ extension và dán vào Cài đặt rồi thử lại."

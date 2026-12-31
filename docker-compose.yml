@@ -22,7 +22,6 @@ services:
       DATA_DIR: /data
       TEMP_DIR: /data/work
       STORAGE_DIR: /data/files
-      DB_PATH: /data/social_media_flexible.db
       YOUTUBE_PLAYER_CLIENTS: ${YOUTUBE_PLAYER_CLIENTS:-}
       FILE_TTL_SECONDS: ${FILE_TTL_SECONDS:-3600}
       CLEANUP_INTERVAL_SECONDS: ${CLEANUP_INTERVAL_SECONDS:-60}

@@ -159,7 +159,7 @@ mod tests {
         let settings_file = base.join("settings.json");
         let dl_dir = base.join("downloads");
 
-        let cookie_code = "smfc1:eyJ2IjoxLCJkb21haW4iOiJ5b3V0dWJlLmNvbSIsImNvb2tpZXMiOlt7ImRvbWFpbiI6Ii55b3V0dWJlLmNvbSIsIm5hbWUiOiJTSUQiLCJ2YWx1ZSI6ImFiYzEyMyIsInBhdGgiOiIvIiwic2VjdXJlIjp0cnVlLCJleHBpcmVzIjoxOTAwMDAwMDAwLCJodHRwX29ubHkiOnRydWV9XX0".to_owned();
+        let cookie_code = "smfc1:eyJ2IjoxLCJkb21haW5zIjpbInlvdXR1YmUuY29tIl0sImNvb2tpZXMiOlt7ImRvbWFpbiI6Ii55b3V0dWJlLmNvbSIsIm5hbWUiOiJTSUQiLCJ2YWx1ZSI6ImFiYzEyMyIsInBhdGgiOiIvIiwic2VjdXJlIjp0cnVlLCJleHBpcmVzIjoxOTAwMDAwMDAwLCJodHRwX29ubHkiOnRydWV9XX0".to_owned();
 
         let cfg = DesktopSettings {
             download_dir: dl_dir.clone(),

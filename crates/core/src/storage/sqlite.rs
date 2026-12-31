@@ -19,6 +19,8 @@ use crate::core::models::NewJobRecord;
 use crate::core::models::Platform;
 use crate::core::models::StoredFile;
 use crate::core::models::now_epoch_ms;
+use crate::storage::file_store::BoxFuture;
+use crate::storage::job_store::JobStore;
 
 const SCHEMA_SQL: &str = "
 PRAGMA journal_mode = WAL;
@@ -251,6 +253,33 @@ impl SqliteStore {
         .await
     }
 
+    pub async fn list_terminal_jobs_without_files(&self) -> Result<Vec<Job>, AppError> {
+        self.run_blocking(|conn| {
+            let sql = format!(
+                "SELECT {SELECT_JOB_COLUMNS} FROM jobs
+                 WHERE status IN ('completed', 'failed', 'canceled')
+                   AND output_files_json = '[]'"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|e| {
+                AppError::Storage(format!(
+                    "failed to prepare list_terminal_jobs_without_files: {e}"
+                ))
+            })?;
+
+            let rows = stmt
+                .query_map([], row_to_raw_job)
+                .map_err(|e| AppError::Storage(format!("failed to query terminal jobs: {e}")))?;
+
+            let mut jobs = Vec::new();
+            for row in rows {
+                let raw = row.map_err(|e| AppError::Storage(format!("failed to read row: {e}")))?;
+                jobs.push(raw.into_job()?);
+            }
+            Ok(jobs)
+        })
+        .await
+    }
+
     pub async fn update_job(&self, id: Uuid, patch: JobPatch) -> Result<Job, AppError> {
         self.run_blocking(move |conn| {
             let mut job = get_job_sync(conn, id)?
@@ -361,6 +390,40 @@ impl SqliteStore {
             Ok(updated)
         })
         .await
+    }
+}
+
+impl JobStore for SqliteStore {
+    fn insert_job(&self, input: NewJobRecord) -> BoxFuture<'_, Result<Job, AppError>> {
+        Box::pin(Self::insert_job(self, input))
+    }
+
+    fn get_job(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Job>, AppError>> {
+        Box::pin(Self::get_job(self, id))
+    }
+
+    fn list_jobs(&self, limit: usize, offset: usize) -> BoxFuture<'_, Result<Vec<Job>, AppError>> {
+        Box::pin(Self::list_jobs(self, limit, offset))
+    }
+
+    fn list_jobs_with_stored_files(&self) -> BoxFuture<'_, Result<Vec<Job>, AppError>> {
+        Box::pin(Self::list_jobs_with_stored_files(self))
+    }
+
+    fn list_active_stored_keys(&self) -> BoxFuture<'_, Result<Vec<String>, AppError>> {
+        Box::pin(Self::list_active_stored_keys(self))
+    }
+
+    fn list_terminal_jobs_without_files(&self) -> BoxFuture<'_, Result<Vec<Job>, AppError>> {
+        Box::pin(Self::list_terminal_jobs_without_files(self))
+    }
+
+    fn update_job(&self, id: Uuid, patch: JobPatch) -> BoxFuture<'_, Result<Job, AppError>> {
+        Box::pin(Self::update_job(self, id, patch))
+    }
+
+    fn delete_job(&self, id: Uuid) -> BoxFuture<'_, Result<bool, AppError>> {
+        Box::pin(Self::delete_job(self, id))
     }
 }
 

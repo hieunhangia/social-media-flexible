@@ -8,7 +8,7 @@ name = "social-media-flexible"
 path = "src/main.rs"
 
 [dependencies]
-smf-core = { path = "../core" }
+smf-core = { path = "../core", default-features = false }
 axum = { workspace = true }
 bytes = { workspace = true }
 futures-core = { workspace = true }
@@ -26,5 +26,4 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 http-body-util = { workspace = true }
-rusqlite = { workspace = true }
 tower = { workspace = true }

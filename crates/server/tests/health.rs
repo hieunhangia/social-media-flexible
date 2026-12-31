@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -7,7 +6,6 @@ use axum::http::StatusCode;
 use axum::http::header;
 use http_body_util::BodyExt;
 use smf_core::storage::LocalFileStorage;
-use smf_core::storage::SqliteStore;
 use smf_server::api::state::AppState;
 use smf_server::config::AppConfig;
 use tower::ServiceExt;
@@ -24,7 +22,6 @@ fn test_state() -> AppState {
             api_token: "test-token".to_string(),
             temp_dir: base.join("work"),
             storage_dir,
-            db_path: PathBuf::from(":memory:"),
             ytdlp_path: "nonexistent-yt-dlp".to_string(),
             gallery_dl_path: "nonexistent-gallery-dl".to_string(),
             ffmpeg_path: "nonexistent-ffmpeg".to_string(),
@@ -36,7 +33,6 @@ fn test_state() -> AppState {
             cleanup_interval_seconds: 60,
             max_storage_mb: 20480,
         },
-        SqliteStore::open_in_memory().expect("in-memory sqlite"),
         storage,
     )
     .expect("app state")
@@ -245,8 +241,6 @@ async fn built_js_bundle_has_no_default_token_and_only_ws_query_token() {
     }
 
     assert!(!combined.contains("change-me-local-token"));
-    assert!(!combined.contains("buildJobFileUrl"));
-    assert!(!combined.contains("buildJobArchiveUrl"));
     assert_eq!(combined.matches("?token=").count(), 1); // WebSocket URL only
 }
 
@@ -358,13 +352,8 @@ async fn spa_html_returns_no_cache_etag_and_304() {
 }
 
 #[tokio::test]
-async fn legacy_static_and_missing_assets_return_not_found() {
-    for uri in [
-        "/static/missing.js",
-        "/static/app.js",
-        "/static/styles.css",
-        "/assets/missing.js",
-    ] {
+async fn missing_assets_return_not_found() {
+    for uri in ["/assets/missing.js"] {
         let app = smf_server::build_router(test_state());
         let response = app
             .oneshot(

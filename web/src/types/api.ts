@@ -102,8 +102,8 @@ export interface ApiErrorResponse {
   error: ApiErrorBody;
 }
 
-export interface ListJobsResponse {
-  jobs: ApiJob[];
+export interface VerifyAuthResponse {
+  ok: boolean;
 }
 
 export interface DeleteJobResponse {
@@ -112,10 +112,13 @@ export interface DeleteJobResponse {
 }
 
 export type WsEvent =
-  | { type: "snapshot"; jobs: ApiJob[] }
-  | { type: "job_created"; job: ApiJob }
   | { type: "job_updated"; job: ApiJob }
-  | { type: "job_deleted"; id: string };
+  | { type: "job_deleted"; id: string }
+  | { type: "job_not_found"; id: string };
+
+export type WsClientMessage =
+  | { type: "subscribe"; ids: string[] }
+  | { type: "unsubscribe"; ids: string[] };
 
 export interface DirectMediaItem {
   url: string;

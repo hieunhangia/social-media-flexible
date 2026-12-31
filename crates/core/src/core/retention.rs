@@ -56,7 +56,7 @@ pub async fn prune_storage(
                 .collect();
             match storage.delete_files(&keys).await {
                 Ok(removed_count) => {
-                    if manager.clear_job_outputs(job.id).await?.is_some() {
+                    if manager.evict_pruned_job(job.id, true).await? {
                         expired_files_removed =
                             expired_files_removed.saturating_add(removed_count);
                         jobs_pruned = jobs_pruned.saturating_add(1);
@@ -101,7 +101,7 @@ pub async fn prune_storage(
                 .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes));
             match storage.delete_files(&keys).await {
                 Ok(removed_count) => {
-                    if manager.clear_job_outputs(job.id).await?.is_some() {
+                    if manager.evict_pruned_job(job.id, true).await? {
                         quota_files_removed = quota_files_removed.saturating_add(removed_count);
                         jobs_pruned = jobs_pruned.saturating_add(1);
                         remaining_bytes = remaining_bytes.saturating_sub(job_bytes);
@@ -122,8 +122,15 @@ pub async fn prune_storage(
         current_files = storage.list_files().await?;
     }
 
-    // 3. Orphan pass: delete unreferenced files older than TTL.
+    // 3. Stale terminal jobs without stored files pass: evict from store & clean scratch/checkpoint dirs.
     let cutoff = now.saturating_sub(ttl_ms);
+    for job in manager.list_terminal_jobs_without_files().await? {
+        if job.updated_at_ms <= cutoff && manager.evict_pruned_job(job.id, false).await? {
+            jobs_pruned = jobs_pruned.saturating_add(1);
+        }
+    }
+
+    // 4. Orphan pass: delete unreferenced files older than TTL.
     let active_keys = manager.list_active_stored_keys().await?;
     let mut referenced_keys: HashSet<&str> = HashSet::new();
     for job in &remaining_jobs {

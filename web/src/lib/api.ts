@@ -5,7 +5,7 @@ import type {
   DeleteJobResponse,
   DownloadLinkResponse,
   InspectResult,
-  ListJobsResponse,
+  VerifyAuthResponse,
 } from "../types/api.ts";
 import { getStoredToken } from "./auth-storage.ts";
 
@@ -104,9 +104,8 @@ export async function apiRequest<T>(
   return data as T;
 }
 
-export function listJobs(token: string, limit = 100): Promise<ListJobsResponse> {
-  const params = new URLSearchParams({ limit: String(limit) });
-  return apiRequest<ListJobsResponse>(`/api/jobs?${params.toString()}`, { token });
+export function verifyAuth(token: string): Promise<VerifyAuthResponse> {
+  return apiRequest<VerifyAuthResponse>("/api/auth/verify", { token });
 }
 
 export function getJob(token: string, id: string): Promise<ApiJob> {
@@ -163,9 +162,11 @@ export function cancelJob(token: string, id: string): Promise<ApiJob> {
   });
 }
 
-export function retryJob(token: string, id: string): Promise<ApiJob> {
+export function retryJob(token: string, id: string, cookieCode?: string): Promise<ApiJob> {
+  const cleanedCookie = typeof cookieCode === "string" ? cookieCode.trim() : "";
   return apiRequest<ApiJob>(`/api/jobs/${encodeURIComponent(id)}/retry`, {
     method: "POST",
+    ...(cleanedCookie ? { body: { cookie_code: cleanedCookie } } : {}),
     token,
   });
 }

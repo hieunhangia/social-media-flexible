@@ -32,7 +32,6 @@ use smf_core::storage::BoxFuture;
 use smf_core::storage::FileStorage;
 use smf_core::storage::LocalFileStorage;
 use smf_core::storage::OpenedFile;
-use smf_core::storage::SqliteStore;
 use smf_core::storage::StorageInfo;
 use smf_core::storage::StoredFileSummary;
 use smf_server::api::state::AppState;
@@ -150,7 +149,6 @@ impl TestEnv {
             api_token: TEST_TOKEN.to_string(),
             temp_dir,
             storage_dir,
-            db_path: PathBuf::from(":memory:"),
             ytdlp_path: "definitely-missing-yt-dlp-binary".to_string(),
             gallery_dl_path: "definitely-missing-gallery-dl-binary".to_string(),
             ffmpeg_path: "definitely-missing-ffmpeg-binary".to_string(),
@@ -162,8 +160,7 @@ impl TestEnv {
             cleanup_interval_seconds: 60,
             max_storage_mb: 20480,
         };
-        let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
-        let state = AppState::new(config, store, storage.clone()).expect("app state");
+        let state = AppState::new(config, storage.clone()).expect("app state");
         let app = smf_server::build_router(state.clone());
         Self {
             dir,
@@ -714,7 +711,7 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
 }
 
 #[tokio::test]
-async fn legacy_routes_return_404_and_links_omit_mode() {
+async fn signed_link_response_returns_remaining_ttl_without_extra_mode() {
     let env = TestEnv::new();
     let media_bytes = b"LOCAL_FILE_BYTES".to_vec();
     let key = "pre/000_clip.mp4";
@@ -764,30 +761,6 @@ async fn legacy_routes_return_404_and_links_omit_mode() {
     assert!(link_json.get("mode").is_none());
     let exp_in = link_json["expires_in_seconds"].as_u64().expect("expires_in");
     assert!((1790..=1800).contains(&exp_in));
-
-    for removed_route in [
-        format!("/api/jobs/{id}/files/0"),
-        format!("/api/jobs/{id}/archive"),
-    ] {
-        let res = env
-            .app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(&removed_route)
-                    .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
-                    .body(Body::empty())
-                    .expect("req"),
-            )
-            .await
-            .expect("res");
-        assert_eq!(
-            res.status(),
-            StatusCode::NOT_FOUND,
-            "expected removed legacy route {removed_route} to return 404"
-        );
-    }
 }
 
 #[tokio::test]
@@ -1082,6 +1055,27 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
         }
     }
 
+    async fn send_ws_text_frame(stream: &mut TcpStream, text: &str) {
+        let payload = text.as_bytes();
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x81); // FIN + text frame
+        if payload.len() <= 125 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else if payload.len() <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        stream.write_all(&frame).await.expect("write ws text frame");
+    }
+
     let env = TestEnv::new();
 
     let failed_id = Uuid::new_v4();
@@ -1144,24 +1138,23 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
     assert!(queued_json["user_error_message"].is_null());
     assert_eq!(queued_json["requires_cookie"], false);
 
-    // 2. GET /api/jobs list
-    let (status, list_json) = send_json(&env.app, Method::GET, "/api/jobs", None).await;
-    assert_eq!(status, StatusCode::OK);
-    let jobs = list_json["jobs"].as_array().expect("jobs array");
-    let list_failed = jobs
-        .iter()
-        .find(|j| j["id"] == failed_id.to_string())
-        .expect("failed job in list");
-    assert_eq!(list_failed["error_code"], "tiktok_region_locked");
-    assert_eq!(list_failed["user_error_message"], failed_user_msg);
-    let list_queued = jobs
-        .iter()
-        .find(|j| j["id"] == queued_id.to_string())
-        .expect("queued job in list");
-    assert!(list_queued["error_code"].is_null());
-    assert!(list_queued["user_error_message"].is_null());
+    // 2. GET /api/jobs is removed (405 Method Not Allowed because only POST exists)
+    let list_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/jobs")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(list_res.status(), StatusCode::METHOD_NOT_ALLOWED);
 
-    // 3. WebSocket snapshot + job_updated
+    // 3. WebSocket sends NO unsolicited snapshot; requires explicit subscribe per job ID
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let app = env.app.clone();
@@ -1192,27 +1185,53 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
     }
     assert!(String::from_utf8_lossy(&header_buf).starts_with("HTTP/1.1 101"));
 
-    let snap_raw = tokio::time::timeout(Duration::from_secs(2), read_ws_text_frame(&mut stream))
-        .await
-        .expect("snapshot timeout");
-    let snap: Value = serde_json::from_str(&snap_raw).expect("parse snapshot");
-    assert_eq!(snap["type"], "snapshot");
-    let snap_jobs = snap["jobs"].as_array().expect("snapshot jobs");
-    let snap_failed = snap_jobs
-        .iter()
-        .find(|j| j["id"] == failed_id.to_string())
-        .expect("failed job in snapshot");
-    assert_eq!(snap_failed["error_code"], "tiktok_region_locked");
-    assert_eq!(snap_failed["user_error_message"], failed_user_msg);
-    let snap_queued = snap_jobs
-        .iter()
-        .find(|j| j["id"] == queued_id.to_string())
-        .expect("queued job in snapshot");
-    assert!(snap_queued["error_code"].is_null());
-    assert!(snap_queued["user_error_message"].is_null());
+    // Confirm no unsolicited snapshot arrives on connect
+    let unsolicited =
+        tokio::time::timeout(Duration::from_millis(120), read_ws_text_frame(&mut stream)).await;
+    assert!(
+        unsolicited.is_err(),
+        "expected no unsolicited WS snapshot on connect"
+    );
 
-    // Emit a job_updated event by canceling the queued job, verifying non-failed stays null,
-    // and verify a failed JobUpdated event carries error_code + user_error_message.
+    // Subscribe to failed_id, queued_id, and one missing UUID
+    let missing_id = Uuid::new_v4();
+    let subscribe_msg = json!({
+        "type": "subscribe",
+        "ids": [failed_id.to_string(), queued_id.to_string(), missing_id.to_string()]
+    })
+    .to_string();
+    send_ws_text_frame(&mut stream, &subscribe_msg).await;
+
+    let mut sub_events = Vec::new();
+    for _ in 0..3 {
+        let raw = tokio::time::timeout(Duration::from_secs(2), read_ws_text_frame(&mut stream))
+            .await
+            .expect("subscribe reply timeout");
+        sub_events.push(serde_json::from_str::<Value>(&raw).expect("parse sub reply"));
+    }
+
+    let sub_failed = sub_events
+        .iter()
+        .find(|e| e["type"] == "job_updated" && e["job"]["id"] == failed_id.to_string())
+        .expect("subscribed failed job event");
+    assert_eq!(sub_failed["job"]["error_code"], "tiktok_region_locked");
+    assert_eq!(sub_failed["job"]["user_error_message"], failed_user_msg);
+
+    let sub_queued = sub_events
+        .iter()
+        .find(|e| e["type"] == "job_updated" && e["job"]["id"] == queued_id.to_string())
+        .expect("subscribed queued job event");
+    assert!(sub_queued["job"]["error_code"].is_null());
+    assert!(sub_queued["job"]["user_error_message"].is_null());
+
+    assert!(
+        sub_events
+            .iter()
+            .any(|e| e["type"] == "job_not_found" && e["id"] == missing_id.to_string()),
+        "expected job_not_found for unknown id"
+    );
+
+    // Cancel subscribed queued job -> job_updated arrives
     let (status, canceled_json) = send_json(
         &env.app,
         Method::POST,
@@ -1233,9 +1252,21 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
     assert!(updated_evt["job"]["error_code"].is_null());
     assert!(updated_evt["job"]["user_error_message"].is_null());
 
-    // Emit a failed job_updated via WS by running a direct job with a failing target? Even simpler:
-    // use a bad local URL? Wait: we only need a failed job_updated via WS, so submit a server job
-    // against our missing yt-dlp binary!
+    // Unsubscribed newly created job MUST NOT leak over WS until client subscribes
+    let (status, unsub_json) = send_json(
+        &env.app,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({ "source_url": "https://www.tiktok.com/@u/video/missingbin-unsub" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let _unsub_id = unsub_json["id"].as_str().expect("unsub id").to_string();
+    let leaked =
+        tokio::time::timeout(Duration::from_millis(250), read_ws_text_frame(&mut stream)).await;
+    assert!(leaked.is_err(), "unsubscribed job updates must not leak over WS");
+
+    // Now create a job and subscribe to it -> failed job_updated carries error_code + user_error_message
     let (status, srv_json) = send_json(
         &env.app,
         Method::POST,
@@ -1245,6 +1276,11 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let srv_id = srv_json["id"].as_str().expect("srv id").to_string();
+    send_ws_text_frame(
+        &mut stream,
+        &json!({ "type": "subscribe", "ids": [srv_id] }).to_string(),
+    )
+    .await;
 
     let failed_evt = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1492,7 +1528,6 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_commits() {
         api_token: TEST_TOKEN.to_string(),
         temp_dir: temp_dir.clone(),
         storage_dir,
-        db_path: PathBuf::from(":memory:"),
         ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
         gallery_dl_path: gdl_script.to_string_lossy().into_owned(),
         ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
@@ -1504,8 +1539,7 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_commits() {
         cleanup_interval_seconds: 60,
         max_storage_mb: 20480,
     };
-    let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
-    let state = AppState::new(config, store, storage.clone()).expect("app state");
+    let state = AppState::new(config, storage.clone()).expect("app state");
     let app = smf_server::build_router(state);
 
     let (status, json) = send_json(
@@ -1701,7 +1735,6 @@ async fn retry_failed_server_job_resumes_from_checkpoint() {
         api_token: TEST_TOKEN.to_string(),
         temp_dir: temp_dir.clone(),
         storage_dir,
-        db_path: PathBuf::from(":memory:"),
         ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
         gallery_dl_path: "definitely-missing-gallery-dl".to_string(),
         ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
@@ -1713,8 +1746,7 @@ async fn retry_failed_server_job_resumes_from_checkpoint() {
         cleanup_interval_seconds: 60,
         max_storage_mb: 20480,
     };
-    let store = SqliteStore::open_in_memory().expect("sqlite");
-    let state = AppState::new(config, store, storage.clone()).expect("state");
+    let state = AppState::new(config, storage.clone()).expect("state");
     let app = smf_server::build_router(state);
 
     let (status, json) = send_json(
@@ -1841,7 +1873,6 @@ async fn inspect_endpoint_returns_options_caches_and_supports_selected_audio_job
         api_token: TEST_TOKEN.to_owned(),
         temp_dir,
         storage_dir,
-        db_path: PathBuf::from(":memory:"),
         ytdlp_path: script.to_string_lossy().into_owned(),
         gallery_dl_path: "missing-gdl".to_owned(),
         ffmpeg_path: mock_ffmpeg.to_string_lossy().into_owned(),
@@ -1853,8 +1884,7 @@ async fn inspect_endpoint_returns_options_caches_and_supports_selected_audio_job
         cleanup_interval_seconds: 60,
         max_storage_mb: 20480,
     };
-    let state = AppState::new(config, SqliteStore::open_in_memory().expect("db"), storage.clone())
-        .expect("state");
+    let state = AppState::new(config, storage.clone()).expect("state");
     let app = smf_server::build_router(state);
 
     // 1. Direct URL fast-path
@@ -1958,7 +1988,6 @@ async fn server_cookie_code_is_ephemeral_validated_and_bypasses_inspect_cache() 
         api_token: TEST_TOKEN.to_owned(),
         temp_dir,
         storage_dir,
-        db_path: PathBuf::from(":memory:"),
         ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
         gallery_dl_path: "missing-gdl".to_owned(),
         ffmpeg_path: "missing-ffmpeg".to_owned(),
@@ -1970,8 +1999,7 @@ async fn server_cookie_code_is_ephemeral_validated_and_bypasses_inspect_cache() 
         cleanup_interval_seconds: 60,
         max_storage_mb: 20480,
     };
-    let state = AppState::new(config, SqliteStore::open_in_memory().expect("db"), storage)
-        .expect("state");
+    let state = AppState::new(config, storage).expect("state");
     let app = smf_server::build_router(state);
 
     // 1. Invalid cookie_code is rejected with 400 + invalid_cookies_config
@@ -2003,7 +2031,7 @@ async fn server_cookie_code_is_ephemeral_validated_and_bypasses_inspect_cache() 
     assert_eq!(err_json["error"]["requires_cookie"], true);
 
     // 3. Valid smfc1 cookie_code succeeds for this single session
-    let valid_cookie = "smfc1:eyJ2IjoxLCJkb21haW4iOiJ5b3V0dWJlLmNvbSIsImNvb2tpZXMiOlt7ImRvbWFpbiI6Ii55b3V0dWJlLmNvbSIsIm5hbWUiOiJTSUQiLCJ2YWx1ZSI6ImFiYzEyMyIsInBhdGgiOiIvIiwic2VjdXJlIjp0cnVlLCJleHBpcmVzIjoxOTAwMDAwMDAwLCJodHRwX29ubHkiOnRydWV9XX0";
+    let valid_cookie = "smfc1:eyJ2IjoxLCJkb21haW5zIjpbInlvdXR1YmUuY29tIl0sImNvb2tpZXMiOlt7ImRvbWFpbiI6Ii55b3V0dWJlLmNvbSIsIm5hbWUiOiJTSUQiLCJ2YWx1ZSI6ImFiYzEyMyIsInBhdGgiOiIvIiwic2VjdXJlIjp0cnVlLCJleHBpcmVzIjoxOTAwMDAwMDAwLCJodHRwX29ubHkiOnRydWV9XX0";
     let (status, ok_json) = send_json(
         &app,
         Method::POST,
@@ -2044,9 +2072,43 @@ async fn server_cookie_code_is_ephemeral_validated_and_bypasses_inspect_cache() 
     .await;
     assert_eq!(status, StatusCode::OK);
 
+    // 6. Retry endpoint validates and forwards optional cookie_code
+    let (status, created_json) = send_json(
+        &app,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({ "source_url": "https://www.youtube.com/watch?v=demo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Job = serde_json::from_value(created_json).expect("created job");
+    let failed = poll_until_terminal(&app, created.id).await;
+    assert_eq!(failed.status, JobStatus::Failed);
+
+    let (status, bad_retry) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/jobs/{}/retry", created.id),
+        Some(json!({ "cookie_code": "bad-cookie-string" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_retry["error"]["detail_code"], "invalid_cookies_config");
+
+    let (status, ok_retry) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/jobs/{}/retry", created.id),
+        Some(json!({ "cookie_code": valid_cookie })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let retried_job: Job = serde_json::from_value(ok_retry).expect("retried job");
+    let _ = poll_until_terminal(&app, retried_job.id).await;
+
     let log = std::fs::read_to_string(&calls_file).expect("read log");
     let lines: Vec<&str> = log.lines().collect();
-    assert_eq!(lines, vec!["cookie=0", "cookie=1", "cookie=0", "cookie=1"]);
+    assert_eq!(lines, vec!["cookie=0", "cookie=1", "cookie=0", "cookie=1", "cookie=0", "cookie=1"]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

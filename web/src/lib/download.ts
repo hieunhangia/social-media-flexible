@@ -33,7 +33,7 @@ export async function triggerTempDownload(
       onAuthFailure(formatClientError(err));
       return;
     }
-    if (err instanceof ApiError && err.status === 410) {
+    if (err instanceof ApiError && (err.status === 410 || err.status === 404)) {
       showToast(formatClientError(err, "Tệp này đã hết thời gian lưu và được dọn dẹp."), "warn");
       onExpired?.();
       return;
@@ -65,7 +65,7 @@ export async function copyTempLink(
       onAuthFailure(formatClientError(err));
       return;
     }
-    if (err instanceof ApiError && err.status === 410) {
+    if (err instanceof ApiError && (err.status === 410 || err.status === 404)) {
       showToast(formatClientError(err, "Tệp này đã hết thời gian lưu và được dọn dẹp."), "warn");
       onExpired?.();
       return;

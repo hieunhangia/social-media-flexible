@@ -42,6 +42,7 @@ use smf_core::downloaders::SegmentedDownloader;
 use smf_core::extractors::decode_cookie_code;
 use smf_core::extractors::summarize_cookies_by_domain;
 use smf_core::storage::FileStorage;
+use smf_core::storage::JobStore;
 use smf_core::storage::LocalFileStorage;
 use smf_core::storage::SqliteStore;
 use tokio::sync::broadcast::error::RecvError;
@@ -230,7 +231,7 @@ fn build_manager(
         .expect("failed to initialize HTTP downloader");
     let manager = JobManager::new(
         settings.to_engine_config_with_pot(auto_pot_url),
-        store.clone(),
+        Arc::new(store.clone()) as Arc<dyn JobStore>,
         Arc::clone(&storage) as Arc<dyn FileStorage>,
         downloader,
         MAX_CONCURRENT_DOWNLOADS,
@@ -595,7 +596,7 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             Task::perform(
                 async move {
                     manager
-                        .retry_job(id)
+                        .retry_job(id, None)
                         .await
                         .map(|_| Some("Đã đưa tác vụ vào hàng đợi tải lại.".to_owned()))
                         .map_err(|e| {

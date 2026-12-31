@@ -3,10 +3,12 @@ import type { FormEvent, MouseEvent } from "react";
 import { useAuth } from "../context/AuthContext.tsx";
 import { useCookieModal } from "../context/CookieModalContext.tsx";
 import { ApiError } from "../lib/api.ts";
+import { isValidCookieCodeFormat } from "../lib/cookie-storage.ts";
 import { formatClientError } from "../lib/format.ts";
 
 export function CookieModal() {
-  const { modalConfig, closeCookieModal } = useCookieModal();
+  const { cookieCode: savedCookieCode, saveCookieCode, modalConfig, closeCookieModal } =
+    useCookieModal();
   const { handleAuthFailure } = useAuth();
   const [cookieCode, setCookieCode] = useState("");
   const [visible, setVisible] = useState(false);
@@ -62,7 +64,7 @@ export function CookieModal() {
       inputRef.current?.focus();
       return;
     }
-    if (!trimmed.startsWith("smfc1:")) {
+    if (!isValidCookieCodeFormat(trimmed)) {
       setError('Chuỗi cookie không đúng định dạng. Hãy nhấn "Copy cookie tải video" trên extension.');
       inputRef.current?.focus();
       return;
@@ -71,6 +73,7 @@ export function CookieModal() {
     setSubmitting(true);
     try {
       await modalConfig.onSubmit(trimmed);
+      saveCookieCode(trimmed);
       closeCookieModal();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -110,9 +113,15 @@ export function CookieModal() {
         </p>
         <p className="modal-hint">
           Mở extension trên trình duyệt, nhấn <strong>Copy cookie tải video</strong> rồi dán chuỗi{" "}
-          <code>smfc1:...</code> vào ô bên dưới. Cookie không được lưu trữ và chỉ dùng cho đúng phiên
-          này.
+          <code>smfc1:...</code> vào ô bên dưới. Cookie sẽ được lưu lâu dài trên trình duyệt này
+          (không lưu trên máy chủ) để dùng cho các lần tải sau.
         </p>
+        {savedCookieCode && (
+          <p className="modal-hint">
+            Cookie đang lưu trên trình duyệt có thể đã hết hạn hoặc thiếu tên miền này. Dán chuỗi{" "}
+            <code>smfc1:...</code> mới để cập nhật.
+          </p>
+        )}
         <form className="modal-form" onSubmit={(event) => void handleSubmit(event)} noValidate>
           <label htmlFor="cookie-modal-input" className="sr-only">
             Chuỗi cookie từ extension

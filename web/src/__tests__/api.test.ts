@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, apiRequest, buildWsUrl } from "../lib/api.ts";
+import { ApiError, apiRequest, buildWsUrl, verifyAuth } from "../lib/api.ts";
 
 describe("api client", () => {
   afterEach(() => {
@@ -45,12 +45,30 @@ describe("api client", () => {
       new Response("Bad Gateway", { status: 502, headers: { "Content-Type": "text/plain" } }),
     );
 
-    await expect(apiRequest("/api/jobs", { token: "tok" })).rejects.toMatchObject({
+    await expect(apiRequest("/api/auth/verify", { token: "tok" })).rejects.toMatchObject({
       status: 502,
       code: "http_error",
       requiresCookie: false,
       userMessage: null,
     });
+  });
+
+  it("verifies auth token via /api/auth/verify", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    await expect(verifyAuth("my-tok")).resolves.toEqual({ ok: true });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/auth/verify",
+      expect.objectContaining({
+        method: "GET",
+        headers: { Authorization: "Bearer my-tok" },
+      }),
+    );
   });
 
   it("builds encoded WebSocket URL", () => {

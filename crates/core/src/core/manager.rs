@@ -64,7 +64,7 @@ use crate::extractors::extract_with_ytdlp;
 use crate::extractors::inspect_with_ytdlp;
 use crate::extractors::parse_ytdlp_json_with_selection;
 use crate::storage::FileStorage;
-use crate::storage::SqliteStore;
+use crate::storage::JobStore;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const BROADCAST_INTERVAL: Duration = Duration::from_millis(250);
@@ -148,7 +148,7 @@ struct ActiveRun {
 
 struct JobManagerInner {
     config: EngineConfig,
-    store: SqliteStore,
+    store: Arc<dyn JobStore>,
     file_storage: Arc<dyn FileStorage>,
     downloader: SegmentedDownloader,
     global_permits: Arc<Semaphore>,
@@ -205,7 +205,7 @@ impl TrackProgressAtomics {
 impl JobManager {
     pub fn new(
         config: EngineConfig,
-        store: SqliteStore,
+        store: Arc<dyn JobStore>,
         file_storage: Arc<dyn FileStorage>,
         downloader: SegmentedDownloader,
         max_concurrent: usize,
@@ -246,28 +246,63 @@ impl JobManager {
         self.inner.store.list_active_stored_keys().await
     }
 
-    pub async fn clear_job_outputs(&self, id: Uuid) -> Result<Option<Job>, AppError> {
-        match self
+    pub async fn list_terminal_jobs_without_files(&self) -> Result<Vec<Job>, AppError> {
+        self.inner.store.list_terminal_jobs_without_files().await
+    }
+
+    pub async fn evict_pruned_job(
+        &self,
+        id: Uuid,
+        broadcast_cleared: bool,
+    ) -> Result<bool, AppError> {
+        let is_active = self
             .inner
-            .store
-            .update_job(
-                id,
-                JobPatch {
-                    output_files: Some(Vec::new()),
-                    ..JobPatch::default()
-                },
-            )
-            .await
-        {
-            Ok(updated) => {
-                self.broadcast(JobEvent::JobUpdated {
-                    job: updated.clone(),
-                });
-                Ok(Some(updated))
-            }
-            Err(AppError::NotFound(_)) => Ok(None),
-            Err(err) => Err(err),
+            .active_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&id);
+        if is_active {
+            return Ok(false);
         }
+
+        let Some(mut job) = self.inner.store.get_job(id).await? else {
+            return Ok(false);
+        };
+        if !is_terminal(job.status) {
+            return Ok(false);
+        }
+        if !broadcast_cleared && !job.output_files.is_empty() {
+            return Ok(false);
+        }
+
+        if !self.inner.store.delete_job(id).await? {
+            return Ok(false);
+        }
+
+        let work_dir = self
+            .inner
+            .config
+            .temp_dir
+            .join(format!("job_{}", short_uuid(id)));
+        let _ = tokio::fs::remove_dir_all(&work_dir).await;
+        self.inner
+            .job_work_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        self.inner
+            .job_selections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+
+        if broadcast_cleared {
+            job.output_files.clear();
+            job.updated_at_ms = now_epoch_ms();
+            self.broadcast(JobEvent::JobUpdated { job });
+        }
+
+        Ok(true)
     }
 
     pub async fn get_job(&self, id: Uuid) -> Result<Job, AppError> {
@@ -491,7 +526,11 @@ impl JobManager {
         Ok(updated)
     }
 
-    pub async fn retry_job(&self, id: Uuid) -> Result<Job, AppError> {
+    pub async fn retry_job(
+        &self,
+        id: Uuid,
+        cookies: Option<Vec<CookieItem>>,
+    ) -> Result<Job, AppError> {
         let job = self.get_job(id).await?;
         if !matches!(job.status, JobStatus::Failed | JobStatus::Canceled) {
             return Err(AppError::BadRequest(
@@ -553,7 +592,7 @@ impl JobManager {
         let inner = Arc::clone(&self.inner);
         let job_snapshot = updated.clone();
         tokio::spawn(async move {
-            run_job(inner, job_snapshot, None, None, selection, run_id, token).await;
+            run_job(inner, job_snapshot, None, cookies, selection, run_id, token).await;
         });
 
         Ok(updated)

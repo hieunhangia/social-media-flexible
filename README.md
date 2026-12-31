@@ -10,7 +10,7 @@ Công cụ tải video và ảnh tốc độ cao từ YouTube, Facebook, Instagr
 
 - **Portable hoàn toàn, không cần API token:** Toàn bộ dữ liệu của ứng dụng nằm gọn trong một thư mục **`data/` cạnh file chạy**: `data/settings.json` (cấu hình), `data/desktop_jobs.db` (lịch sử tải), `data/downloads/` (thư mục tải mặc định, file được giữ vĩnh viễn và tự đổi tên `video (2).mp4` nếu trùng tên; có thể đổi trong Cài đặt), và `data/tools/` (các công cụ phụ thuộc).
 - **Nhận mọi dạng link & mã từ extension:** Dán URL Facebook / Instagram / TikTok / web (qua `yt-dlp`/`gallery-dl`), link `.m3u8`/`.mpd` (pipe thẳng vào `ffmpeg` đa luồng), link file trực tiếp `.mp4`/`.jpg`/... (8 kết nối), hoặc mã `smf1:...` sao chép từ nút **Copy mã để tải tại app trên máy** trên extension.
-- **Bắt buộc tự kiểm tra & tải phụ thuộc vào thư mục `data/tools/`:** Ứng dụng Desktop chỉ đọc trực tiếp `ffmpeg`, `yt-dlp`, `gallery-dl`, `deno`, `bgutil-pot` (đuôi `.exe` trên Windows) và plugin trong thư mục **`data/tools/` cạnh file chạy** — không còn cấu hình đường dẫn thủ công, không có script tải rời, không đọc `./bin/`, `./tools/` cũ hay cùng thư mục binary, và không fallback sang `PATH` hệ thống. Khi khởi chạy mà thiếu bất kỳ công cụ bắt buộc nào, app sẽ hiện màn hình thiết lập bắt buộc để tải và giải nén trực tiếp vào `<thư_mục_chứa_binary>/data/tools/` trước khi mở giao diện chính. Trên Windows không hiện cửa sổ console đen (`CREATE_NO_WINDOW`).
+- **Bắt buộc tự kiểm tra & tải phụ thuộc vào thư mục `data/tools/`:** Ứng dụng Desktop chỉ đọc trực tiếp `ffmpeg`, `yt-dlp`, `gallery-dl`, `deno`, `bgutil-pot` (đuôi `.exe` trên Windows) và plugin trong thư mục **`data/tools/` cạnh file chạy**. Khi khởi chạy mà thiếu bất kỳ công cụ bắt buộc nào, app sẽ hiện màn hình thiết lập bắt buộc để tải và giải nén trực tiếp vào `<thư_mục_chứa_binary>/data/tools/` trước khi mở giao diện chính. Trên Windows không hiện cửa sổ console đen (`CREATE_NO_WINDOW`).
 
 ### Build binary Desktop
 
@@ -33,8 +33,9 @@ cargo xwin build --release --offline --locked -p smf-desktop --target x86_64-pc-
    - Hỗ trợ cả HLS VOD thường lẫn HLS tách riêng hình & tiếng (`#EXT-X-MEDIA:TYPE=AUDIO`, tải song song 8 luồng video + 4 luồng audio).
    - Các phân đoạn MPEG-TS (bao gồm cả segment ngụy trang PNG/JPEG/GIF) được tự động gỡ header giả và **pipe thẳng vào `ffmpeg -f mpegts -fflags +genpts -i pipe:0 -c copy`** song song ngay lúc đang tải — không tạo file `.segments.ts` trung gian.
    - **Không dùng `-movflags +faststart`** cho file tải về, loại bỏ hoàn toàn pass đọc/ghi lại toàn bộ file MP4 lần 2 của FFmpeg.
-2. **Lưu trữ nội bộ zero-copy ngay trong container (`/data`):**
-   - `TEMP_DIR` (`/data/work`), `STORAGE_DIR` (`/data/files`) và `DB_PATH` (`/data/social_media_flexible.db`) dùng chung **1 volume duy nhất (`app_data:/data`)** để chuyển file bằng syscall `rename()` nguyên tử (`< 1 ms`).
+2. **Lưu trữ nội bộ zero-copy ngay trong container (`/data`), không lưu lịch sử trên server:**
+   - `TEMP_DIR` (`/data/work`) và `STORAGE_DIR` (`/data/files`) dùng chung **1 volume duy nhất (`app_data:/data`)** để chuyển file bằng syscall `rename()` nguyên tử (`< 1 ms`).
+   - **Tách biệt hoàn toàn lịch sử tải:** `smf-server` không dùng SQLite; trạng thái tác vụ đang chạy chỉ nằm tạm trong RAM và tự động giải phóng sau khi hết hạn. Toàn bộ lịch sử tải được lưu hoàn toàn ở `localStorage` phía trình duyệt. Mỗi khi server khởi động lại, `/data/work` và `/data/files` được dọn sạch tự động.
    - **Lazy SIMD CRC32 (`crc32fast`)**: Tác vụ 1 file và chế độ Desktop không đọc lại file từ đĩa để tính CRC32.
    - Phục vụ file bằng stream `256 KiB`, hỗ trợ HTTP Range `206` và nén `.zip` stream trực tiếp.
 3. **Tự động hết hạn 1 tiếng & dọn sạch 100% khi xóa container:**
@@ -60,10 +61,9 @@ Biến môi trường chính (xem [`.env.example`](.env.example)):
 | Biến | Bắt buộc | Mặc định | Ý nghĩa |
 | --- | --- | --- | --- |
 | `API_TOKEN` | **Có** | *(trống)* | Mã bí mật bảo vệ API `/api/*` và ký link tải `/dl/*`. |
-| `DATA_DIR` | Không | `/data` | Thư mục gốc chứa toàn bộ dữ liệu trong container. |
+| `DATA_DIR` | Không | `/data` | Thư mục gốc chứa dữ liệu tạm trong container. |
 | `TEMP_DIR` | Không | `/data/work` | Thư mục đệm tải tạm. |
 | `STORAGE_DIR` | Không | `/data/files` | Thư mục lưu file hoàn chỉnh chờ tải trong 1 tiếng. |
-| `DB_PATH` | Không | `/data/social_media_flexible.db` | Đường dẫn SQLite. |
 | `FILE_TTL_SECONDS` | Không | `3600` | Thời hạn giữ file và link tải (giây). |
 | `CLEANUP_INTERVAL_SECONDS` | Không | `60` | Chu kỳ quét dọn file hết hạn (giây). |
 | `MAX_STORAGE_MB` | Không | `20480` | Giới hạn dung lượng tối đa (MB). |
@@ -73,9 +73,9 @@ Biến môi trường chính (xem [`.env.example`](.env.example)):
 ## Tải video YouTube ổn định (Desktop & VPS)
 
 - **Chờ `available_at` & đồng bộ IPv4 (fix lỗi `403 Forbidden`):** YouTube thường gắn thời gian chờ quảng cáo trước khi phát (`available_at`) và khóa URL `googlevideo.com` theo IP. Engine tự động dùng `--force-ipv4` (tự fallback nếu mạng chỉ có IPv6), đợi tới `available_at + 1s`, hỗ trợ ghép luồng HLS tách hình/tiếng (`visionos`/`web_safari`) và tự động chuyển sang tải bằng `yt-dlp` gốc nếu CDN vẫn trả `403`.
-- **Server / VPS (PO Token sidecar):** `docker-compose.yml` tích hợp sẵn container `bgutil-provider` (`brainicism/bgutil-ytdlp-pot-provider`) nội bộ (không mở port ra ngoài) cùng plugin trong `/etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip`. `smf-server` luôn kết nối cố định tới `http://bgutil-provider:4416` và không còn cần cấu hình biến môi trường `YTDLP_POT_PROVIDER_URL`.
+- **Server / VPS (PO Token sidecar):** `docker-compose.yml` tích hợp sẵn container `bgutil-provider` (`brainicism/bgutil-ytdlp-pot-provider`) nội bộ (không mở port ra ngoài) cùng plugin trong `/etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip`. `smf-server` luôn kết nối cố định tới `http://bgutil-provider:4416`.
 - **Cookie khi gặp video cần đăng nhập (Server & Desktop):**
-  - **Server / VPS:** Đã bỏ hoàn toàn `YTDLP_COOKIES_FILE` / gắn file `cookies.txt`. Khi gặp đúng lỗi video cần đăng nhập (hoặc xác minh không phải bot), Web UI tự mở hộp thoại yêu cầu dán chuỗi `smfc1:...` sao chép từ extension — cookie **không lưu trữ** ở trình duyệt hay máy chủ và chỉ dùng tạm trong bộ nhớ cho đúng phiên tải đó (không ghi vào cache kiểm tra link dùng chung).
+  - **Server / VPS:** Khi gặp lỗi video cần đăng nhập (hoặc xác minh không phải bot), Web UI mở hộp thoại yêu cầu dán chuỗi `smfc1:...` sao chép từ extension. Cookie được **lưu lâu dài ở `localStorage` phía trình duyệt** (có thể xem/cập nhật/xóa trong mục **Cài đặt**) và tự động gửi kèm các lần kiểm tra/tải/thử lại tiếp theo. Phía máy chủ **không lưu trữ cookie** và chỉ dùng tạm trong bộ nhớ cho từng request (không ghi vào cache kiểm tra link dùng chung).
   - **Ứng dụng Desktop:** Phần cấu hình cookie trong **Cài đặt** chỉ còn 1 ô duy nhất để dán chuỗi `smfc1:...` xuất ra từ nút **Copy cookie tải video** trên extension (chỉ cần nhấn 1 lần để gom đầy đủ cookie tải video của YouTube, Facebook, Instagram, TikTok và trang hiện tại nếu có).
 
 ## Cài đặt tiện ích mở rộng (Extension)

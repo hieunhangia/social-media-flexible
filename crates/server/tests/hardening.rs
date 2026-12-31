@@ -30,7 +30,6 @@ use smf_core::storage::BoxFuture;
 use smf_core::storage::FileStorage;
 use smf_core::storage::LocalFileStorage;
 use smf_core::storage::OpenedFile;
-use smf_core::storage::SqliteStore;
 use smf_core::storage::StorageInfo;
 use smf_core::storage::StoredFileSummary;
 use smf_server::api::state::AppState;
@@ -155,7 +154,6 @@ fn make_state(
         api_token: "hardening-test-token".to_string(),
         temp_dir,
         storage_dir,
-        db_path: PathBuf::from(":memory:"),
         ytdlp_path,
         gallery_dl_path: "definitely-missing-gallery-dl".to_string(),
         ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
@@ -167,8 +165,7 @@ fn make_state(
         cleanup_interval_seconds: 60,
         max_storage_mb: 20480,
     };
-    let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
-    let state = AppState::new(config, store, storage.clone()).expect("app state");
+    let state = AppState::new(config, storage.clone()).expect("app state");
     (state, storage)
 }
 
@@ -277,7 +274,6 @@ fn app_config_from_lookup_derives_data_dir_and_rejects_overlapping_paths() {
     assert_eq!(cfg.api_token, "super-strong-secret-token-2026");
     assert_eq!(cfg.temp_dir, PathBuf::from("/data/work"));
     assert_eq!(cfg.storage_dir, PathBuf::from("/data/files"));
-    assert_eq!(cfg.db_path, PathBuf::from("/data/social_media_flexible.db"));
     assert_eq!(cfg.file_ttl_seconds, 3600);
     assert_eq!(cfg.cleanup_interval_seconds, 60);
     assert_eq!(cfg.max_storage_mb, 20480);
@@ -292,32 +288,25 @@ fn app_config_from_lookup_derives_data_dir_and_rejects_overlapping_paths() {
     .expect("custom data dir");
     assert_eq!(custom.temp_dir, PathBuf::from("/srv/smf/work"));
     assert_eq!(custom.storage_dir, PathBuf::from("/srv/smf/files"));
-    assert_eq!(
-        custom.db_path,
-        PathBuf::from("/srv/smf/social_media_flexible.db")
-    );
 
-    // Reject equal or nested TEMP_DIR / STORAGE_DIR / DB_PATH
+    // Reject equal or nested TEMP_DIR / STORAGE_DIR
     let invalid_cases = [
-        ("/data/same", "/data/same", "/data/app.db"),
-        ("/data/work", "/data/work/files", "/data/app.db"),
-        ("/data/files/work", "/data/files", "/data/app.db"),
-        ("/data/work", "/data/files", "/data/work/app.db"),
-        ("/data/work", "/data/files", "/data/files/app.db"),
-        ("/data/a/../work", "/data/work", "/data/app.db"),
+        ("/data/same", "/data/same"),
+        ("/data/work", "/data/work/files"),
+        ("/data/files/work", "/data/files"),
+        ("/data/a/../work", "/data/work"),
     ];
-    for (temp, storage, db) in invalid_cases {
+    for (temp, storage) in invalid_cases {
         let err = AppConfig::from_lookup(|key| match key {
             "API_TOKEN" => Some("strong-token".to_owned()),
             "TEMP_DIR" => Some(temp.to_owned()),
             "STORAGE_DIR" => Some(storage.to_owned()),
-            "DB_PATH" => Some(db.to_owned()),
             _ => None,
         })
         .expect_err("overlapping paths must be rejected");
         assert!(
             matches!(err, AppError::BadRequest(_)),
-            "expected BadRequest for temp={temp} storage={storage} db={db}"
+            "expected BadRequest for temp={temp} storage={storage}"
         );
     }
 }
@@ -458,7 +447,7 @@ async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
 
     let canceled = state.manager.cancel_job(job.id).await.expect("cancel job");
     assert_eq!(canceled.status, JobStatus::Canceled);
-    let retried = state.manager.retry_job(job.id).await.expect("retry job");
+    let retried = state.manager.retry_job(job.id, None).await.expect("retry job");
     assert_eq!(retried.status, JobStatus::Queued);
 
     let mut saw_retry_queued = false;
@@ -508,7 +497,7 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     std::fs::create_dir_all(&temp_dir).expect("create temp dir");
 
     let (state, storage) = make_state(
-        temp_dir,
+        temp_dir.clone(),
         storage_dir.clone(),
         "definitely-missing-yt-dlp".to_string(),
     );
@@ -658,6 +647,64 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     let orphan_fresh_key = "orphan/fresh.mp4";
     storage.write_raw(orphan_fresh_key, &vec![6u8; 10 * 1024], 10_000);
 
+    // 5. Fresh failed job (kept) & stale failed job with checkpoint dir (evicted)
+    let fresh_failed_id = Uuid::new_v4();
+    store
+        .insert_job(NewJobRecord {
+            id: fresh_failed_id,
+            source_url: "https://www.youtube.com/watch?v=freshfail".to_string(),
+            platform: Platform::Youtube,
+            lane: JobLane::Server,
+            media_kind: MediaKind::Video,
+            title: Some("Fresh Failed".to_string()),
+        })
+        .await
+        .expect("insert fresh failed");
+    store
+        .update_job(
+            fresh_failed_id,
+            JobPatch {
+                status: Some(JobStatus::Failed),
+                error_message: Some(Some("temporary error".to_string())),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("update fresh failed");
+
+    let stale_failed_id = Uuid::new_v4();
+    let stale_short: String = stale_failed_id
+        .simple()
+        .to_string()
+        .chars()
+        .take(8)
+        .collect();
+    let stale_work_dir = temp_dir.join(format!("job_{stale_short}"));
+    std::fs::create_dir_all(&stale_work_dir).expect("create stale checkpoint dir");
+    std::fs::write(stale_work_dir.join("part.tmp"), b"checkpoint").expect("write checkpoint");
+    store
+        .insert_job(NewJobRecord {
+            id: stale_failed_id,
+            source_url: "https://www.youtube.com/watch?v=stalefail".to_string(),
+            platform: Platform::Youtube,
+            lane: JobLane::Server,
+            media_kind: MediaKind::Video,
+            title: Some("Stale Failed".to_string()),
+        })
+        .await
+        .expect("insert stale failed");
+    store
+        .update_job(
+            stale_failed_id,
+            JobPatch {
+                status: Some(JobStatus::Failed),
+                error_message: Some(Some("old error".to_string())),
+                ..JobPatch::default()
+            },
+        )
+        .await
+        .expect("update stale failed");
+
     // Hidden temp files are ignored by list_files
     storage.write_raw(".tmp_in_progress", b"hidden", 3_700_000);
 
@@ -667,7 +714,7 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     assert_eq!(count_before, 6);
     assert_eq!(bytes_before, (100 + 50 + 700 + 700 + 10 + 10) * 1024);
 
-    // Delete failure resilience: SQLite output_files must NOT be cleared
+    // Delete failure resilience: store entry must NOT be evicted
     storage.set_fail_deletes(true);
     let failed_sweep = prune_storage(&state.manager, storage.as_ref(), 3600, 1)
         .await
@@ -705,22 +752,61 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     assert!(storage.contains_key(active_key));
     assert!(storage.contains_key(orphan_fresh_key));
 
-    let expired_after = store
-        .get_job(expired_id)
-        .await
-        .expect("get expired")
-        .expect("present");
-    assert!(expired_after.output_files.is_empty());
-    assert_eq!(expired_after.expires_at_ms, Some(expired_at));
+    // Expired & quota-evicted jobs are completely evicted from the in-memory store
+    assert!(store.get_job(expired_id).await.expect("get expired").is_none());
+    assert!(
+        store
+            .get_job(quota_old_id)
+            .await
+            .expect("get quota old")
+            .is_none()
+    );
+    assert!(
+        store
+            .get_job(fresh_failed_id)
+            .await
+            .expect("get fresh failed")
+            .is_some()
+    );
+    assert!(store.get_job(active_id).await.expect("get active").is_some());
 
-    let mut updated_ids = Vec::new();
+    // Zero-TTL pass (simulated age > TTL) evicts stale terminal jobs without files and their checkpoint dirs
+    let report_stale = prune_storage(&state.manager, storage.as_ref(), 0, 0)
+        .await
+        .expect("prune stale terminal");
+    assert!(report_stale.jobs_pruned >= 2);
+    assert!(
+        store
+            .get_job(stale_failed_id)
+            .await
+            .expect("get stale failed")
+            .is_none()
+    );
+    assert!(
+        !stale_work_dir.exists(),
+        "expected stale failed checkpoint dir to be cleaned up"
+    );
+    assert!(
+        store
+            .get_job(active_id)
+            .await
+            .expect("get active after stale sweep")
+            .is_some()
+    );
+
+    let mut updated_jobs = Vec::new();
     while let Ok(evt) = rx.try_recv() {
         if let JobEvent::JobUpdated { job } = evt {
-            updated_ids.push(job.id);
+            updated_jobs.push(job);
         }
     }
-    assert!(updated_ids.contains(&expired_id));
-    assert!(updated_ids.contains(&quota_old_id));
+    let expired_evt = updated_jobs
+        .iter()
+        .find(|j| j.id == expired_id)
+        .expect("expired JobUpdated event");
+    assert!(expired_evt.output_files.is_empty());
+    assert_eq!(expired_evt.expires_at_ms, Some(expired_at));
+    assert!(updated_jobs.iter().any(|j| j.id == quota_old_id && j.output_files.is_empty()));
 }
 
 #[test]
@@ -742,18 +828,6 @@ fn app_config_parses_and_validates_youtube_env_vars() {
         Some("tv_downgraded,web")
     );
     assert_eq!(cfg.to_engine_config().ytdlp, cfg.ytdlp);
-
-    // YTDLP_POT_PROVIDER_URL is no longer configurable and is ignored if supplied.
-    let ignored_pot = AppConfig::from_lookup(|key| match key {
-        "API_TOKEN" => Some("strong-secret".to_owned()),
-        "YTDLP_POT_PROVIDER_URL" => Some("ftp://bad".to_owned()),
-        _ => None,
-    })
-    .expect("ignored pot env var");
-    assert_eq!(
-        ignored_pot.ytdlp.pot_provider_url.as_deref(),
-        Some("http://bgutil-provider:4416")
-    );
 }
 
 #[cfg(unix)]
@@ -930,7 +1004,6 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
         api_token: "hardening-test-token".to_owned(),
         temp_dir: dir.path().join("work3"),
         storage_dir: dir.path().join("files3"),
-        db_path: PathBuf::from(":memory:"),
         ytdlp_path: ytdlp_bot.to_string_lossy().into_owned(),
         gallery_dl_path: gdl_spy.to_string_lossy().into_owned(),
         ffmpeg_path: "missing-ffmpeg".to_owned(),
@@ -942,8 +1015,7 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
         cleanup_interval_seconds: 60,
         max_storage_mb: 20480,
     };
-    let state3 = AppState::new(cfg3, SqliteStore::open_in_memory().expect("db"), storage3)
-        .expect("state3");
+    let state3 = AppState::new(cfg3, storage3).expect("state3");
     let job3 = state3
         .manager
         .submit_job(CreateJobInput {
@@ -1196,7 +1268,6 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
         api_token: "hardening-test-token".to_owned(),
         temp_dir: dir.path().join("work4"),
         storage_dir: dir.path().join("files4"),
-        db_path: PathBuf::from(":memory:"),
         ytdlp_path: yt_audio.to_string_lossy().into_owned(),
         gallery_dl_path: gdl_slides.to_string_lossy().into_owned(),
         ffmpeg_path: "missing-ffmpeg".to_owned(),
@@ -1208,8 +1279,7 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
         cleanup_interval_seconds: 60,
         max_storage_mb: 20480,
     };
-    let state4 = AppState::new(cfg4, SqliteStore::open_in_memory().expect("db"), storage4.clone())
-        .expect("state4");
+    let state4 = AppState::new(cfg4, storage4.clone()).expect("state4");
     let job4 = state4
         .manager
         .submit_job(CreateJobInput {

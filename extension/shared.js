@@ -445,7 +445,7 @@ export function buildAllVideoCookiesCode({
   };
 
   for (const entry of SUPPORTED_VIDEO_COOKIE_DOMAINS) {
-    const rawList = platformCookies?.[entry.platform] ?? platformCookies?.[entry.domain] ?? [];
+    const rawList = platformCookies?.[entry.platform] ?? [];
     const filtered = filterCookiesForPlatform(rawList, entry.platform, nowSec);
     appendItems(entry.domain, filtered);
   }

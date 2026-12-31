@@ -31,7 +31,6 @@ pub struct AppConfig {
     pub api_token: String,
     pub temp_dir: PathBuf,
     pub storage_dir: PathBuf,
-    pub db_path: PathBuf,
     pub ytdlp_path: String,
     pub gallery_dl_path: String,
     pub ffmpeg_path: String,
@@ -78,11 +77,8 @@ impl AppConfig {
         let storage_dir = non_empty("STORAGE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("files"));
-        let db_path = non_empty("DB_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| data_dir.join("social_media_flexible.db"));
 
-        validate_storage_paths(&temp_dir, &storage_dir, &db_path)?;
+        validate_storage_paths(&temp_dir, &storage_dir)?;
 
         let ytdlp_path = non_empty("YTDLP_PATH").unwrap_or_else(|| DEFAULT_YTDLP_PATH.to_owned());
         let gallery_dl_path =
@@ -150,7 +146,6 @@ impl AppConfig {
             api_token,
             temp_dir,
             storage_dir,
-            db_path,
             ytdlp_path,
             gallery_dl_path,
             ffmpeg_path,
@@ -179,11 +174,7 @@ impl AppConfig {
     }
 }
 
-fn validate_storage_paths(
-    temp_dir: &Path,
-    storage_dir: &Path,
-    db_path: &Path,
-) -> Result<(), AppError> {
+fn validate_storage_paths(temp_dir: &Path, storage_dir: &Path) -> Result<(), AppError> {
     let norm_temp = normalize_lexical(temp_dir);
     let norm_storage = normalize_lexical(storage_dir);
 
@@ -194,20 +185,6 @@ fn validate_storage_paths(
         return Err(AppError::BadRequest(
             "TEMP_DIR and STORAGE_DIR must not be equal or nested inside each other".to_owned(),
         ));
-    }
-
-    if db_path != Path::new(":memory:") {
-        let norm_db = normalize_lexical(db_path);
-        if norm_db == norm_temp || norm_db.starts_with(&norm_temp) {
-            return Err(AppError::BadRequest(
-                "DB_PATH must not be placed inside TEMP_DIR".to_owned(),
-            ));
-        }
-        if norm_db == norm_storage || norm_db.starts_with(&norm_storage) {
-            return Err(AppError::BadRequest(
-                "DB_PATH must not be placed inside STORAGE_DIR".to_owned(),
-            ));
-        }
     }
 
     Ok(())

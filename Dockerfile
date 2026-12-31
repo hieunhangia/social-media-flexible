@@ -86,7 +86,6 @@ ENV HOME=/app \
     DATA_DIR=/data \
     TEMP_DIR=/data/work \
     STORAGE_DIR=/data/files \
-    DB_PATH=/data/social_media_flexible.db \
     YTDLP_PATH=/app/bin/yt-dlp \
     GALLERY_DL_PATH=/app/bin/gallery-dl \
     FFMPEG_PATH=ffmpeg \

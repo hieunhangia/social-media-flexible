@@ -24,7 +24,9 @@ import {
   inferMediaFormat,
   summarizeCaptureMedia,
 } from "../lib/capture-payload.ts";
+import { getStoredCookieCode } from "../lib/cookie-storage.ts";
 import { copyTempLink, triggerTempDownload } from "../lib/download.ts";
+import { reconcileMissingJob, removeHistoryJob } from "../lib/history-storage.ts";
 import {
   displayUrl,
   formatBytes,
@@ -86,7 +88,7 @@ function CaptureItemRow({
 export function CapturePage() {
   const { token, handleAuthFailure, setSettingsOpen } = useAuth();
   const { showToast } = useToast();
-  const { openCookieModal } = useCookieModal();
+  const { cookieCode, openCookieModal } = useCookieModal();
 
   const [payload, setPayload] = useState<CapturePayload | null>(null);
   const [decodeError, setDecodeError] = useState("");
@@ -102,14 +104,26 @@ export function CapturePage() {
   const promptedJobIdsRef = useRef<Set<string>>(new Set());
   const autoSaveRef = useRef(autoSave);
   const tokenRef = useRef(token);
+  const cookieCodeRef = useRef(cookieCode);
 
   autoSaveRef.current = autoSave;
   tokenRef.current = token;
+  cookieCodeRef.current = cookieCode;
+
+  const resolveSavedCookie = useCallback(
+    (): string | undefined => (cookieCodeRef.current || getStoredCookieCode()).trim() || undefined,
+    [],
+  );
+
+  const applyJobUpdateRef = useRef<(job: ApiJob) => void>(() => {});
+  const trackJobRef = useRef<(jobId: string) => void>(() => {});
+  const markCurrentJobExpiredRef = useRef<() => void>(() => {});
 
   const downloadCallbacks = useMemo(
     () => ({
       showToast,
       onAuthFailure: (message: string) => handleAuthFailure(message),
+      onExpired: () => markCurrentJobExpiredRef.current(),
     }),
     [handleAuthFailure, showToast],
   );
@@ -143,9 +157,6 @@ export function CapturePage() {
     [downloadCallbacks],
   );
 
-  const applyJobUpdateRef = useRef<(job: ApiJob) => void>(() => {});
-  const trackJobRef = useRef<(jobId: string) => void>(() => {});
-
   const openCookieRetryForJob = useCallback(
     (job: ApiJob) => {
       openCookieModal({
@@ -158,7 +169,7 @@ export function CapturePage() {
           });
           applyJobUpdateRef.current(created);
           trackJobRef.current(created.id);
-          showToast("Đã gửi tác vụ với cookie tạm cho phiên này.", "ok");
+          showToast("Đã lưu cookie trên trình duyệt và gửi tác vụ.", "ok");
         },
       });
     },
@@ -174,14 +185,16 @@ export function CapturePage() {
     [openCookieRetryForJob],
   );
 
-  const { currentJob, applyJobUpdate, trackJob, resetJob } = useSingleJobTracker({
-    token,
-    onAuthFailure: handleAuthFailure,
-    onJobCompleted: handleJobCompleted,
-    onActiveJobNeedsCookie: handleActiveJobNeedsCookie,
-  });
+  const { currentJob, applyJobUpdate, markCurrentJobExpired, trackJob, resetJob } =
+    useSingleJobTracker({
+      token,
+      onAuthFailure: handleAuthFailure,
+      onJobCompleted: handleJobCompleted,
+      onActiveJobNeedsCookie: handleActiveJobNeedsCookie,
+    });
   applyJobUpdateRef.current = applyJobUpdate;
   trackJobRef.current = trackJob;
+  markCurrentJobExpiredRef.current = markCurrentJobExpired;
 
   const nowMs = useNowTick(30000, currentJob?.status === "completed");
 
@@ -254,9 +267,12 @@ export function CapturePage() {
       return;
     }
 
+    const savedCookie = resolveSavedCookie();
+    const requestBody = savedCookie ? { ...body, cookie_code: savedCookie } : body;
+
     setSubmitting(true);
     try {
-      const job = await createJob(token, body);
+      const job = await createJob(token, requestBody);
       applyJobUpdate(job);
       trackJob(job.id);
       showToast("Đã bắt đầu tải xuống.", "ok");
@@ -271,11 +287,11 @@ export function CapturePage() {
       if (err instanceof ApiError && err.requiresCookie) {
         openCookieModal({
           message: formatClientError(err),
-          onSubmit: async (cookieCode) => {
-            const job = await createJob(token, { ...body, cookie_code: cookieCode });
+          onSubmit: async (submittedCookie) => {
+            const job = await createJob(token, { ...body, cookie_code: submittedCookie });
             applyJobUpdate(job);
             trackJob(job.id);
-            showToast("Đã gửi tác vụ với cookie tạm cho phiên này.", "ok");
+            showToast("Đã lưu cookie trên trình duyệt và gửi tác vụ.", "ok");
           },
         });
         return;
@@ -295,18 +311,47 @@ export function CapturePage() {
         handleAuthFailure(formatClientError(err));
         return;
       }
+      if (err instanceof ApiError && err.status === 404) {
+        applyJobUpdate(reconcileMissingJob(job));
+        showToast("Tác vụ này không còn tồn tại trên máy chủ.", "warn");
+        return;
+      }
       showToast(formatClientError(err, "Không thể hủy lúc này. Vui lòng thử lại."), "err");
     }
   };
 
   const handleRetryJob = async (job: ApiJob) => {
+    const savedCookie = resolveSavedCookie();
     try {
-      const updated = await retryJob(token, job.id);
+      const updated = await retryJob(token, job.id, savedCookie);
       applyJobUpdate(updated);
       trackJob(updated.id);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         handleAuthFailure(formatClientError(err));
+        return;
+      }
+      if (err instanceof ApiError && err.status === 404) {
+        try {
+          const created = await createJob(token, {
+            source_url: job.source_url,
+            title: job.title || undefined,
+            ...(savedCookie ? { cookie_code: savedCookie } : {}),
+          });
+          removeHistoryJob(job.id);
+          applyJobUpdate(created);
+          trackJob(created.id);
+          showToast("Đã thêm lại vào hàng chờ.", "ok");
+        } catch (createErr) {
+          if (createErr instanceof ApiError && createErr.status === 401) {
+            handleAuthFailure(formatClientError(createErr));
+            return;
+          }
+          showToast(
+            formatClientError(createErr, "Không thể thử lại lúc này. Vui lòng thử lại."),
+            "err",
+          );
+        }
         return;
       }
       showToast(formatClientError(err, "Không thể thử lại lúc này. Vui lòng thử lại."), "err");

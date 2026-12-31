@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Body;
+use axum::body::Bytes;
 use axum::extract::Path;
 use axum::extract::Query;
 use axum::extract::Request;
@@ -66,10 +67,10 @@ fn decode_optional_cookie_code(raw: Option<&str>) -> Result<Option<Vec<CookieIte
     decode_cookie_code(trimmed).map(Some)
 }
 
-#[derive(Debug, Deserialize)]
-pub struct ListJobsQuery {
-    pub limit: Option<usize>,
-    pub offset: Option<usize>,
+#[derive(Debug, Default, Deserialize)]
+pub struct RetryJobRequest {
+    #[serde(default)]
+    pub cookie_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,11 +105,6 @@ impl From<Job> for ApiJob {
             requires_cookie,
         }
     }
-}
-
-#[derive(Debug, Serialize)]
-pub struct ListJobsResponse {
-    pub jobs: Vec<ApiJob>,
 }
 
 #[derive(Debug, Serialize)]
@@ -176,22 +172,6 @@ pub async fn create_job(
     Ok((StatusCode::CREATED, Json(ApiJob::from(job))))
 }
 
-pub async fn list_jobs(
-    State(state): State<AppState>,
-    Query(query): Query<ListJobsQuery>,
-) -> Result<Json<ListJobsResponse>, ApiError> {
-    let limit = query.limit.unwrap_or(50);
-    let offset = query.offset.unwrap_or(0);
-    let jobs = state
-        .manager
-        .list_jobs(limit, offset)
-        .await?
-        .into_iter()
-        .map(ApiJob::from)
-        .collect();
-    Ok(Json(ListJobsResponse { jobs }))
-}
-
 pub async fn get_job(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
@@ -211,8 +191,16 @@ pub async fn cancel_job(
 pub async fn retry_job(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    body: Bytes,
 ) -> Result<Json<ApiJob>, ApiError> {
-    let job = state.manager.retry_job(id).await?;
+    let cookies = if body.is_empty() {
+        None
+    } else {
+        let req: RetryJobRequest = serde_json::from_slice(&body)
+            .map_err(|e| AppError::BadRequest(format!("invalid JSON body: {e}")))?;
+        decode_optional_cookie_code(req.cookie_code.as_deref())?
+    };
+    let job = state.manager.retry_job(id, cookies).await?;
     Ok(Json(ApiJob::from(job)))
 }
 

@@ -14,11 +14,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cfg = smf_server::config::AppConfig::from_env()?;
-    let store = smf_core::storage::SqliteStore::open(&cfg.db_path)?;
-    let recovered = store.mark_interrupted_jobs_failed().await?;
-    if recovered > 0 {
-        tracing::info!("Marked {recovered} interrupted job(s) as failed");
-    }
 
     tokio::fs::create_dir_all(&cfg.temp_dir).await?;
     let cleaned = smf_core::core::manager::cleanup_temp_dir(&cfg.temp_dir).await;
@@ -29,6 +24,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file_storage: Arc<dyn FileStorage> =
         Arc::new(LocalFileStorage::new(cfg.storage_dir.clone()));
     file_storage.init().await?;
+    let leftover_files = file_storage.list_files().await?;
+    if !leftover_files.is_empty() {
+        let keys: Vec<String> = leftover_files.into_iter().map(|f| f.key).collect();
+        let removed = file_storage.delete_files(&keys).await?;
+        if removed > 0 {
+            tracing::info!("Cleaned up {removed} leftover file(s) from previous server session");
+        }
+    }
     tracing::info!(
         "Initialized local storage '{}' (scratch: '{}', TTL: {}s)",
         cfg.storage_dir.display(),
@@ -36,42 +39,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.file_ttl_seconds
     );
 
-    let state = smf_server::api::state::AppState::new(
-        cfg.clone(),
-        store,
-        Arc::clone(&file_storage),
-    )?;
+    let state = smf_server::api::state::AppState::new(cfg.clone(), Arc::clone(&file_storage))?;
     let manager = state.manager.clone();
-
-    match smf_core::core::retention::prune_storage(
-        &manager,
-        file_storage.as_ref(),
-        cfg.file_ttl_seconds,
-        cfg.max_storage_mb,
-    )
-    .await
-    {
-        Ok(report)
-            if report.expired_files_removed > 0
-                || report.orphan_files_removed > 0
-                || report.quota_files_removed > 0
-                || report.jobs_pruned > 0 =>
-        {
-            tracing::info!(
-                "Startup retention pruned {} job(s) ({} expired, {} orphan, {} quota file(s); {} file(s) / {} bytes remaining)",
-                report.jobs_pruned,
-                report.expired_files_removed,
-                report.orphan_files_removed,
-                report.quota_files_removed,
-                report.remaining_files,
-                report.remaining_bytes,
-            );
-        }
-        Ok(_) => {}
-        Err(err) => {
-            tracing::warn!("Startup retention sweep failed: {err}");
-        }
-    }
 
     let (retention_cancel, retention_token) = smf_core::core::cancel::cancel_pair();
     let retention_manager = manager.clone();

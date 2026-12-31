@@ -46,7 +46,7 @@ export function Header({ connectionState, showBackLink = false }: HeaderProps) {
           onClick={toggleSettings}
         >
           <KeyIcon />
-          <span>Mã truy cập</span>
+          <span>Cài đặt</span>
         </button>
         {showBackLink && (
           <Link href="/" className="btn btn-secondary btn-sm">

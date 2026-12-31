@@ -1,17 +1,28 @@
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::Request;
 use axum::extract::State;
 use axum::http::Method;
 use axum::http::header;
 use axum::middleware::Next;
 use axum::response::Response;
+use serde::Serialize;
 use tower_http::cors::AllowOrigin;
 use tower_http::cors::CorsLayer;
 
 use crate::ApiError;
 use crate::api::state::AppState;
 use smf_core::AppError;
+
+#[derive(Serialize)]
+pub struct VerifyAuthResponse {
+    pub ok: bool,
+}
+
+pub async fn verify_auth() -> Json<VerifyAuthResponse> {
+    Json(VerifyAuthResponse { ok: true })
+}
 
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
@@ -63,7 +74,6 @@ pub fn build_cors_layer(allowed_origins: Vec<String>) -> CorsLayer {
         .allow_methods([
             Method::GET,
             Method::POST,
-            Method::PATCH,
             Method::DELETE,
             Method::OPTIONS,
         ])

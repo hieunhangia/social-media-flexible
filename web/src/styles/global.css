@@ -246,6 +246,17 @@ a:focus-visible {
   margin-bottom: 14px;
 }
 
+.settings-divider {
+  margin: 18px 0;
+  border-top: 1px solid var(--border);
+}
+
+.settings-status {
+  margin-top: 8px;
+  font-size: 0.85rem;
+  color: var(--ok, var(--muted));
+}
+
 .token-row {
   display: flex;
   gap: 8px;
@@ -573,6 +584,12 @@ input[type="password"]:focus {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.jobs-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .filter-tabs {
@@ -1301,7 +1318,7 @@ a.job-url:hover {
   color: var(--text-secondary);
 }
 
-/* Ephemeral login cookie modal */
+/* Login cookie modal */
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -1415,7 +1432,18 @@ a.job-url:hover {
     width: 100%;
   }
 
-  .token-row {
+  .settings-divider {
+  margin: 18px 0;
+  border-top: 1px solid var(--border);
+}
+
+.settings-status {
+  margin-top: 8px;
+  font-size: 0.85rem;
+  color: var(--ok, var(--muted));
+}
+
+.token-row {
     flex-wrap: wrap;
   }
 
