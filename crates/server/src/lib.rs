@@ -113,6 +113,7 @@ pub fn build_router(state: AppState) -> Router {
     let protected_api = Router::new()
         .route("/api/system/status", get(api::system::system_status))
         .route("/api/system/update-ytdlp", post(api::system::update_ytdlp))
+        .route("/api/inspect", post(api::jobs::inspect_media))
         .route(
             "/api/jobs",
             post(api::jobs::create_job).get(api::jobs::list_jobs),

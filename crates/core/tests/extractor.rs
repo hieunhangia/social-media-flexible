@@ -2100,3 +2100,221 @@ fn parse_ytdlp_json_drm_only_entry_classifies_as_drm_protected() {
     assert_eq!(user_err.code, "drm_protected");
     assert!(user_err.message.contains("DRM"));
 }
+
+#[test]
+fn parse_ytdlp_inspect_json_lists_dedups_and_sorts_video_and_audio_options() {
+    let raw = r#"{
+        "title": "Sample Multi Format",
+        "duration": 185.4,
+        "thumbnail": "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+        "formats": [
+            {
+                "format_id": "sb0",
+                "protocol": "mhtml",
+                "vcodec": "images",
+                "acodec": "none",
+                "url": "https://i.ytimg.com/sb/0.mhtml"
+            },
+            {
+                "format_id": "18",
+                "ext": "mp4",
+                "protocol": "https",
+                "height": 360,
+                "fps": 30,
+                "vcodec": "avc1.42001E",
+                "acodec": "mp4a.40.2",
+                "tbr": 500.0,
+                "filesize": 12000000,
+                "url": "https://cdn.example.com/360_prog.mp4"
+            },
+            {
+                "format_id": "137",
+                "ext": "mp4",
+                "protocol": "https",
+                "height": 1080,
+                "fps": 60,
+                "vcodec": "avc1.640028",
+                "acodec": "none",
+                "tbr": 4200.0,
+                "filesize": 95000000,
+                "url": "https://cdn.example.com/1080_v.mp4"
+            },
+            {
+                "format_id": "137-hls",
+                "ext": "mp4",
+                "protocol": "m3u8_native",
+                "height": 1080,
+                "fps": 60,
+                "vcodec": "avc1.640028",
+                "acodec": "none",
+                "tbr": 4200.0,
+                "filesize": 90000000,
+                "url": "https://cdn.example.com/1080_v.m3u8"
+            },
+            {
+                "format_id": "248",
+                "ext": "webm",
+                "protocol": "https",
+                "height": 1080,
+                "fps": 30,
+                "vcodec": "vp9",
+                "acodec": "none",
+                "tbr": 2600.0,
+                "url": "https://cdn.example.com/1080_vp9.webm"
+            },
+            {
+                "format_id": "140",
+                "ext": "m4a",
+                "protocol": "https",
+                "vcodec": "none",
+                "acodec": "mp4a.40.2",
+                "abr": 128.0,
+                "filesize": 3200000,
+                "language": "vi",
+                "url": "https://cdn.example.com/a128.m4a"
+            },
+            {
+                "format_id": "251",
+                "ext": "webm",
+                "protocol": "https",
+                "vcodec": "none",
+                "acodec": "opus",
+                "abr": 160.0,
+                "filesize": 3800000,
+                "url": "https://cdn.example.com/a160.webm"
+            }
+        ]
+    }"#;
+
+    let inspected =
+        smf_core::extractors::parse_ytdlp_inspect_json("https://www.youtube.com/watch?v=abc", raw)
+            .expect("inspect json");
+    assert_eq!(inspected.title.as_deref(), Some("Sample Multi Format"));
+    assert_eq!(inspected.platform, Platform::Youtube);
+    assert_eq!(inspected.media_kind, MediaKind::Video);
+    assert_eq!(inspected.duration_seconds, Some(185.4));
+    assert_eq!(
+        inspected.video_options.len(),
+        2,
+        "only highest-quality variant per resolution (1080p and 360p)"
+    );
+    assert_eq!(inspected.video_options[0].id, "137");
+    assert_eq!(inspected.video_options[0].label, "1080p");
+    assert_eq!(inspected.video_options[1].id, "18");
+    assert!(inspected.video_options[1].has_audio);
+    assert_eq!(inspected.video_options[1].label, "360p");
+    assert_eq!(inspected.default_video_id.as_deref(), Some("137"));
+
+    assert_eq!(inspected.audio_options.len(), 2);
+    assert_eq!(inspected.audio_options[0].id, "251");
+    assert_eq!(inspected.audio_options[0].label, "160 kbps");
+    assert_eq!(inspected.audio_options[1].id, "140");
+    assert_eq!(inspected.audio_options[1].label, "128 kbps");
+    assert_eq!(inspected.default_audio_id.as_deref(), Some("251"));
+
+    // Selection: Merged (video + audio)
+    let merged = smf_core::extractors::parse_ytdlp_json_with_selection(
+        "https://www.youtube.com/watch?v=abc",
+        raw,
+        &smf_core::extractors::FormatSelection {
+            video_format_id: Some("137".to_owned()),
+            audio_format_id: Some("140".to_owned()),
+            download_mode: smf_core::DownloadMode::Merged,
+        },
+    )
+    .expect("merged");
+    assert_eq!(merged.items[0].primary.url, "https://cdn.example.com/1080_v.mp4");
+    assert_eq!(
+        merged.items[0].audio.as_ref().map(|a| a.url.as_str()),
+        Some("https://cdn.example.com/a128.m4a")
+    );
+    assert_eq!(merged.items[0].output_ext, "mp4");
+    assert!(!merged.items[0].strip_audio);
+
+    // Selection: VideoOnly on a progressive format sets strip_audio = true
+    let video_only = smf_core::extractors::parse_ytdlp_json_with_selection(
+        "https://www.youtube.com/watch?v=abc",
+        raw,
+        &smf_core::extractors::FormatSelection {
+            video_format_id: Some("18".to_owned()),
+            audio_format_id: None,
+            download_mode: smf_core::DownloadMode::VideoOnly,
+        },
+    )
+    .expect("video only");
+    assert_eq!(video_only.items[0].primary.url, "https://cdn.example.com/360_prog.mp4");
+    assert_eq!(video_only.items[0].output_ext, "mp4");
+    assert!(video_only.items[0].audio.is_none());
+    assert!(video_only.items[0].strip_audio);
+
+    // Selection: AudioOnly always outputs mp3
+    let audio_only = smf_core::extractors::parse_ytdlp_json_with_selection(
+        "https://www.youtube.com/watch?v=abc",
+        raw,
+        &smf_core::extractors::FormatSelection {
+            video_format_id: None,
+            audio_format_id: Some("140".to_owned()),
+            download_mode: smf_core::DownloadMode::AudioOnly,
+        },
+    )
+    .expect("audio only");
+    assert_eq!(audio_only.media_kind, MediaKind::Audio);
+    assert_eq!(audio_only.items[0].primary.url, "https://cdn.example.com/a128.m4a");
+    assert_eq!(audio_only.items[0].output_ext, "mp3");
+    assert!(audio_only.items[0].audio.is_none());
+
+    // Selection: progressive video + separate audio always outputs mp4
+    let prog_plus_audio = smf_core::extractors::parse_ytdlp_json_with_selection(
+        "https://www.youtube.com/watch?v=abc",
+        raw,
+        &smf_core::extractors::FormatSelection {
+            video_format_id: Some("18".to_owned()),
+            audio_format_id: Some("251".to_owned()),
+            download_mode: smf_core::DownloadMode::Merged,
+        },
+    )
+    .expect("prog plus audio");
+    assert_eq!(prog_plus_audio.items[0].output_ext, "mp4");
+    assert_eq!(
+        prog_plus_audio.items[0].audio.as_ref().map(|a| a.url.as_str()),
+        Some("https://cdn.example.com/a160.webm")
+    );
+
+    // Format selector helper
+    assert_eq!(
+        smf_core::extractors::build_ytdlp_format_selector(
+            Platform::Youtube,
+            Some(&smf_core::extractors::FormatSelection {
+                video_format_id: Some("137".to_owned()),
+                audio_format_id: Some("140".to_owned()),
+                download_mode: smf_core::DownloadMode::Merged,
+            }),
+            true,
+        ),
+        "137+140"
+    );
+    assert_eq!(
+        smf_core::extractors::build_ytdlp_format_selector(
+            Platform::Youtube,
+            Some(&smf_core::extractors::FormatSelection {
+                video_format_id: Some("137".to_owned()),
+                audio_format_id: Some("140".to_owned()),
+                download_mode: smf_core::DownloadMode::VideoOnly,
+            }),
+            true,
+        ),
+        "137"
+    );
+    assert_eq!(
+        smf_core::extractors::build_ytdlp_format_selector(
+            Platform::Youtube,
+            Some(&smf_core::extractors::FormatSelection {
+                video_format_id: Some("137".to_owned()),
+                audio_format_id: Some("140".to_owned()),
+                download_mode: smf_core::DownloadMode::AudioOnly,
+            }),
+            true,
+        ),
+        "140"
+    );
+}

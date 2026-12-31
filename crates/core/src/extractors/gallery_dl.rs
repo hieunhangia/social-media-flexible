@@ -163,6 +163,7 @@ pub fn parse_gallery_dl_json(
                     output_ext: ext,
                     available_at_epoch_secs: None,
                     requires_ytdlp_downloader: false,
+                    strip_audio: false,
                 });
             }
             _ => {}

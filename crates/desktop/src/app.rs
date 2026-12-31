@@ -18,12 +18,16 @@ use iced::futures::SinkExt as _;
 use iced::widget::button;
 use iced::widget::column;
 use iced::widget::container;
+use iced::widget::pick_list;
 use iced::widget::progress_bar;
 use iced::widget::row;
 use iced::widget::scrollable;
 use iced::widget::text;
 use iced::widget::text_input;
 use iced::window;
+use smf_core::DownloadMode;
+use smf_core::InspectInput;
+use smf_core::InspectResult;
 use smf_core::JobEvent;
 use smf_core::JobManager;
 use smf_core::capture::build_job_input_from_url;
@@ -31,6 +35,7 @@ use smf_core::core::manager::cleanup_temp_dir;
 use smf_core::core::models::Job;
 use smf_core::core::models::JobLane;
 use smf_core::core::models::JobStatus;
+use smf_core::core::models::MediaKind;
 use smf_core::core::models::detect_platform;
 use smf_core::downloaders::DownloadConfig;
 use smf_core::downloaders::SegmentedDownloader;
@@ -104,11 +109,26 @@ impl Hash for SubscriptionKey {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualityChoice {
+    pub id: String,
+    pub label: String,
+}
+
+impl std::fmt::Display for QualityChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     UrlChanged(String),
-    TitleChanged(String),
-    SubmitDownload,
+    InspectUrl,
+    InspectFinished(Result<(String, InspectResult), String>),
+    VideoQualitySelected(QualityChoice),
+    AudioQualitySelected(QualityChoice),
+    SubmitSelectedDownload(DownloadMode),
     JobSubmitted(Result<Job, String>),
     JobEventReceived(JobEvent),
     JobsRefreshed(Result<Vec<Job>, String>),
@@ -160,7 +180,11 @@ pub struct DesktopApp {
     manager_generation: u64,
     binaries: Option<BinariesStatus>,
     url_input: String,
-    title_input: String,
+    inspecting: bool,
+    inspected_raw_input: Option<String>,
+    inspect_result: Option<InspectResult>,
+    selected_video: Option<QualityChoice>,
+    selected_audio: Option<QualityChoice>,
     jobs: HashMap<Uuid, Job>,
     active_filter: FilterTab,
     notice: Option<Notice>,
@@ -265,7 +289,11 @@ fn boot() -> (DesktopApp, Task<Message>) {
         manager_generation: 1,
         binaries: None,
         url_input: String::new(),
-        title_input: String::new(),
+        inspecting: false,
+        inspected_raw_input: None,
+        inspect_result: None,
+        selected_video: None,
+        selected_audio: None,
         jobs: HashMap::new(),
         active_filter: FilterTab::All,
         notice: init_error.clone().map(|text| Notice {
@@ -324,13 +352,12 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             state.url_input = v;
             Task::none()
         }
-        Message::TitleChanged(v) => {
-            state.title_input = v;
-            Task::none()
-        }
-        Message::SubmitDownload => {
-            let url = state.url_input.trim().to_owned();
-            if url.is_empty() {
+        Message::InspectUrl => {
+            if state.inspecting {
+                return Task::none();
+            }
+            let raw_input = state.url_input.trim().to_owned();
+            if raw_input.is_empty() {
                 state.notice = Some(Notice {
                     kind: NoticeKind::Error,
                     text: "Vui lòng nhập URL video, luồng .m3u8/.mpd hoặc mã từ extension (smf1:...)"
@@ -338,16 +365,97 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                 });
                 return Task::none();
             }
-            let title = {
-                let t = state.title_input.trim();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t.to_owned())
+            let platform = detect_platform(&raw_input);
+            state.inspecting = true;
+            state.inspect_result = None;
+            state.inspected_raw_input = None;
+            state.selected_video = None;
+            state.selected_audio = None;
+            state.notice = Some(Notice {
+                kind: NoticeKind::Info,
+                text: "Đang kiểm tra các tùy chọn chất lượng...".to_owned(),
+            });
+
+            let manager = state.manager.clone();
+            let raw_for_task = raw_input.clone();
+            Task::perform(
+                async move {
+                    manager
+                        .inspect_url(InspectInput {
+                            source_url: raw_for_task.clone(),
+                            cookies: None,
+                        })
+                        .await
+                        .map(|res| (raw_for_task, res))
+                        .map_err(|e| format_app_error(&e, Some(platform)))
+                },
+                Message::InspectFinished,
+            )
+        }
+        Message::InspectFinished(res) => {
+            state.inspecting = false;
+            match res {
+                Ok((raw_input, result)) => {
+                    let selected_video = result
+                        .default_video_id
+                        .as_deref()
+                        .and_then(|id| result.video_options.iter().find(|o| o.id == id))
+                        .or_else(|| result.video_options.first())
+                        .map(|o| QualityChoice {
+                            id: o.id.clone(),
+                            label: o.label.clone(),
+                        });
+                    let selected_audio = result
+                        .default_audio_id
+                        .as_deref()
+                        .and_then(|id| result.audio_options.iter().find(|o| o.id == id))
+                        .or_else(|| result.audio_options.first())
+                        .map(|o| QualityChoice {
+                            id: o.id.clone(),
+                            label: o.label.clone(),
+                        });
+
+                    let v_count = result.video_options.len();
+                    let a_count = result.audio_options.len();
+                    state.notice = Some(Notice {
+                        kind: NoticeKind::Ok,
+                        text: format!(
+                            "Đã tìm thấy {v_count} tùy chọn hình ảnh và {a_count} tùy chọn âm thanh."
+                        ),
+                    });
+                    state.inspected_raw_input = Some(raw_input);
+                    state.inspect_result = Some(result);
+                    state.selected_video = selected_video;
+                    state.selected_audio = selected_audio;
                 }
+                Err(err) => {
+                    state.notice = Some(Notice {
+                        kind: NoticeKind::Error,
+                        text: err,
+                    });
+                }
+            }
+            Task::none()
+        }
+        Message::VideoQualitySelected(choice) => {
+            state.selected_video = Some(choice);
+            Task::none()
+        }
+        Message::AudioQualitySelected(choice) => {
+            state.selected_audio = Some(choice);
+            Task::none()
+        }
+        Message::SubmitSelectedDownload(mode) => {
+            let Some(ref result) = state.inspect_result else {
+                return Task::none();
             };
-            let platform = detect_platform(&url);
-            let input = match build_job_input_from_url(&url, title) {
+            let raw_input = state
+                .inspected_raw_input
+                .as_deref()
+                .unwrap_or(&result.source_url);
+            let title = result.title.clone();
+            let platform = detect_platform(&result.source_url);
+            let mut input = match build_job_input_from_url(raw_input, title) {
                 Ok(input) => input,
                 Err(err) => {
                     state.notice = Some(Notice {
@@ -357,6 +465,30 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                     return Task::none();
                 }
             };
+            input.download_mode = Some(mode);
+            match mode {
+                DownloadMode::VideoOnly => {
+                    input.video_format_id = state.selected_video.as_ref().map(|c| c.id.clone());
+                    if input.video_format_id.is_none() {
+                        return Task::none();
+                    }
+                }
+                DownloadMode::AudioOnly => {
+                    input.audio_format_id = state.selected_audio.as_ref().map(|c| c.id.clone());
+                    if input.audio_format_id.is_none() {
+                        return Task::none();
+                    }
+                }
+                DownloadMode::Merged => {
+                    input.video_format_id = state.selected_video.as_ref().map(|c| c.id.clone());
+                    input.audio_format_id = state.selected_audio.as_ref().map(|c| c.id.clone());
+                    if input.video_format_id.is_none() {
+                        return Task::none();
+                    }
+                }
+                DownloadMode::Auto => {}
+            }
+
             let manager = state.manager.clone();
             Task::perform(
                 async move {
@@ -371,8 +503,6 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
         Message::JobSubmitted(res) => {
             match res {
                 Ok(job) => {
-                    state.url_input.clear();
-                    state.title_input.clear();
                     state.jobs.insert(job.id, job);
                     state.notice = Some(Notice {
                         kind: NoticeKind::Ok,
@@ -981,24 +1111,28 @@ fn view_download_card(state: &DesktopApp) -> Element<'_, Message> {
     let mode_text = detect_input_badge(&state.url_input);
     let mode_pill = badge(mode_text, BG_BADGE_INFO, TEXT_INFO);
 
+    let inspect_label = if state.inspecting {
+        "Đang kiểm tra..."
+    } else {
+        "Kiểm tra link"
+    };
+    let mut inspect_btn = button(text(inspect_label).size(14))
+        .padding([9, 16])
+        .style(button::primary);
+    if !state.inspecting {
+        inspect_btn = inspect_btn.on_press(Message::InspectUrl);
+    }
+
     let url_row = row![
         text_input(
             "Dán URL video, luồng .m3u8/.mpd, hoặc mã từ extension (smf1:...)...",
             &state.url_input
         )
         .on_input(Message::UrlChanged)
-        .on_submit(Message::SubmitDownload)
+        .on_submit(Message::InspectUrl)
         .padding(9)
-        .width(Length::FillPortion(3)),
-        text_input("Tiêu đề (tuỳ chọn)", &state.title_input)
-            .on_input(Message::TitleChanged)
-            .on_submit(Message::SubmitDownload)
-            .padding(9)
-            .width(Length::FillPortion(1)),
-        button(text("Tải ngay").size(14))
-            .padding([9, 16])
-            .style(button::primary)
-            .on_press(Message::SubmitDownload),
+        .width(Length::Fill),
+        inspect_btn,
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -1011,14 +1145,12 @@ fn view_download_card(state: &DesktopApp) -> Element<'_, Message> {
         ]
         .align_y(Alignment::Center),
         url_row,
-        text(format!(
-            "Lưu thẳng tại: {} (không giới hạn thời gian)",
-            state.settings.download_dir.display()
-        ))
-        .size(12)
-        .color(TEXT_MUTED),
     ]
     .spacing(8);
+
+    if let Some(ref result) = state.inspect_result {
+        body = body.push(view_inspect_panel(state, result));
+    }
 
     if let Some(notice) = &state.notice {
         let color = match notice.kind {
@@ -1030,6 +1162,226 @@ fn view_download_card(state: &DesktopApp) -> Element<'_, Message> {
     }
 
     card(body.into())
+}
+
+fn view_inspect_panel<'a>(
+    state: &'a DesktopApp,
+    result: &'a InspectResult,
+) -> Element<'a, Message> {
+    let title = result
+        .title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&result.source_url);
+
+    let mut summary_parts = vec![result.platform.as_str().to_owned()];
+    if let Some(secs) = result.duration_seconds {
+        let total = secs.floor() as u64;
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        let s = total % 60;
+        if h > 0 {
+            summary_parts.push(format!("{h}:{m:02}:{s:02}"));
+        } else {
+            summary_parts.push(format!("{m}:{s:02}"));
+        }
+    }
+    if !result.video_options.is_empty() {
+        summary_parts.push(format!("{} hình ảnh", result.video_options.len()));
+    }
+    if !result.audio_options.is_empty() {
+        summary_parts.push(format!("{} âm thanh", result.audio_options.len()));
+    }
+    if result.media_kind == MediaKind::Album && result.item_count > 1 {
+        summary_parts.push(format!("{} tệp", result.item_count));
+    }
+
+    let header = column![
+        text(title).size(14),
+        text(summary_parts.join(" · ")).size(11).color(TEXT_MUTED),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+
+    let mut panel_col = column![header].spacing(10);
+
+    let video_choices: Vec<QualityChoice> = result
+        .video_options
+        .iter()
+        .map(|o| QualityChoice {
+            id: o.id.clone(),
+            label: o.label.clone(),
+        })
+        .collect();
+    let audio_choices: Vec<QualityChoice> = result
+        .audio_options
+        .iter()
+        .map(|o| QualityChoice {
+            id: o.id.clone(),
+            label: o.label.clone(),
+        })
+        .collect();
+
+    let has_any_stream = !video_choices.is_empty() || !audio_choices.is_empty();
+    if has_any_stream {
+        let video_picker: Element<'a, Message> = if !video_choices.is_empty() {
+            pick_list(
+                video_choices.clone(),
+                state.selected_video.clone(),
+                Message::VideoQualitySelected,
+            )
+            .placeholder("Chọn chất lượng hình ảnh")
+            .padding([7, 10])
+            .width(Length::Fill)
+            .into()
+        } else {
+            container(text("Không có tùy chọn hình ảnh").size(12).color(TEXT_MUTED))
+                .padding([8, 10])
+                .width(Length::Fill)
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(Background::Color(BG_JOB)),
+                    border: Border {
+                        color: BORDER_SUBTLE,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .into()
+        };
+
+        let mut video_only_btn = button(text("Tải chỉ video").size(12))
+            .padding([7, 10])
+            .width(Length::Fill)
+            .style(button::secondary);
+        if state.selected_video.is_some() && !video_choices.is_empty() {
+            video_only_btn = video_only_btn
+                .on_press(Message::SubmitSelectedDownload(DownloadMode::VideoOnly));
+        }
+
+        let video_col = column![
+            text("Chất lượng hình ảnh").size(12).color(TEXT_MUTED),
+            video_picker,
+            video_only_btn,
+        ]
+        .spacing(6)
+        .width(Length::FillPortion(2));
+
+        let audio_picker: Element<'a, Message> = if !audio_choices.is_empty() {
+            pick_list(
+                audio_choices.clone(),
+                state.selected_audio.clone(),
+                Message::AudioQualitySelected,
+            )
+            .placeholder("Chọn chất lượng âm thanh")
+            .padding([7, 10])
+            .width(Length::Fill)
+            .into()
+        } else {
+            container(text("Không có âm thanh riêng").size(12).color(TEXT_MUTED))
+                .padding([8, 10])
+                .width(Length::Fill)
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(Background::Color(BG_JOB)),
+                    border: Border {
+                        color: BORDER_SUBTLE,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .into()
+        };
+
+        let mut audio_only_btn = button(text("Tải chỉ âm thanh").size(12))
+            .padding([7, 10])
+            .width(Length::Fill)
+            .style(button::secondary);
+        if state.selected_audio.is_some() && !audio_choices.is_empty() {
+            audio_only_btn = audio_only_btn
+                .on_press(Message::SubmitSelectedDownload(DownloadMode::AudioOnly));
+        }
+
+        let audio_col = column![
+            text("Chất lượng âm thanh").size(12).color(TEXT_MUTED),
+            audio_picker,
+            audio_only_btn,
+        ]
+        .spacing(6)
+        .width(Length::FillPortion(2));
+
+        let merge_sublabel = if !video_choices.is_empty() && !audio_choices.is_empty() {
+            "Hình + tiếng"
+        } else if !video_choices.is_empty() {
+            "Bản đã chọn"
+        } else {
+            "Cần chọn hình"
+        };
+
+        let mut merged_btn = button(
+            column![
+                text("Tải xuống").size(14),
+                text(merge_sublabel).size(11),
+            ]
+            .spacing(2)
+            .align_x(Alignment::Center),
+        )
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(button::primary);
+        if state.selected_video.is_some() && !video_choices.is_empty() {
+            merged_btn =
+                merged_btn.on_press(Message::SubmitSelectedDownload(DownloadMode::Merged));
+        }
+
+        let merge_col = column![
+            text("").size(12),
+            merged_btn,
+        ]
+        .spacing(6)
+        .width(Length::FillPortion(1));
+
+        panel_col = panel_col.push(
+            row![video_col, audio_col, merge_col]
+                .spacing(10)
+                .align_y(Alignment::Start),
+        );
+    }
+
+    if result.media_kind == MediaKind::Album
+        || (!has_any_stream && result.media_kind == MediaKind::Image)
+    {
+        let album_label = if result.item_count > 1 {
+            format!("Phát hiện album gồm {} tệp hình ảnh/media.", result.item_count)
+        } else {
+            "Phát hiện nội dung hình ảnh.".to_owned()
+        };
+        panel_col = panel_col.push(
+            row![
+                text(album_label).size(13).width(Length::Fill),
+                button(text("Tải tất cả").size(13))
+                    .padding([8, 14])
+                    .style(button::primary)
+                    .on_press(Message::SubmitSelectedDownload(DownloadMode::Auto)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    container(panel_col)
+        .padding(12)
+        .width(Length::Fill)
+        .style(|_theme: &Theme| container::Style {
+            background: Some(Background::Color(BG_JOB)),
+            border: Border {
+                color: BORDER_SUBTLE,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
 }
 
 fn view_jobs_section(state: &DesktopApp) -> Element<'_, Message> {

@@ -20,6 +20,7 @@ use crate::core::cancel::CancelToken;
 use crate::core::cancel::cancel_pair;
 use crate::core::error::AppError;
 use crate::core::models::DirectMediaItem;
+use crate::core::models::DownloadMode;
 use crate::core::models::Job;
 use crate::core::models::JobLane;
 use crate::core::models::JobPatch;
@@ -28,6 +29,7 @@ use crate::core::models::MediaKind;
 use crate::core::models::NewJobRecord;
 use crate::core::models::Platform;
 use crate::core::models::StoredFile;
+use crate::core::models::TrackDelivery;
 use crate::core::models::detect_platform;
 use crate::core::models::now_epoch_ms;
 use crate::core::zip_store::compute_file_size_and_crc32;
@@ -40,22 +42,29 @@ use crate::downloaders::ProgressCallback;
 use crate::downloaders::RemuxRequest;
 use crate::downloaders::SegmentedDownloader;
 use crate::downloaders::SplitManifestDownloadRequest;
+use crate::downloaders::convert_to_mp3;
+use crate::downloaders::convert_to_mp4;
 use crate::downloaders::download_manifest;
 use crate::downloaders::download_split_manifests;
 use crate::downloaders::is_http_proxy_url;
 use crate::downloaders::remux_lossless;
+use crate::downloaders::remux_to_mp4;
 use crate::downloaders::safe_url_host;
 use crate::extractors::CookieItem;
 use crate::extractors::ExtractedMedia;
 use crate::extractors::ExtractedTrack;
 use crate::extractors::ExtractionResult;
-use crate::extractors::TrackDelivery;
+use crate::extractors::FormatOption;
+use crate::extractors::FormatSelection;
+use crate::extractors::InspectResult;
 use crate::extractors::YtdlpConfig;
 use crate::extractors::build_cookie_header_for_url;
-use crate::extractors::download_with_ytdlp_native;
+use crate::extractors::download_with_ytdlp_native_with_selection;
 use crate::extractors::extract_direct;
 use crate::extractors::extract_with_gallery_dl;
 use crate::extractors::extract_with_ytdlp;
+use crate::extractors::inspect_with_ytdlp;
+use crate::extractors::parse_ytdlp_json_with_selection;
 use crate::storage::FileStorage;
 use crate::storage::SqliteStore;
 
@@ -66,6 +75,8 @@ const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const GLOBAL_CONNECTION_BUDGET: usize = 32;
 const ALBUM_ITEM_CONCURRENCY: usize = 8;
+const INSPECT_CACHE_TTL: Duration = Duration::from_secs(300);
+const INSPECT_CACHE_MAX_ENTRIES: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -77,6 +88,13 @@ pub enum JobEvent {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct InspectInput {
+    pub source_url: String,
+    #[serde(default)]
+    pub cookies: Option<Vec<CookieItem>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CreateJobInput {
     pub source_url: String,
     #[serde(default)]
@@ -85,6 +103,17 @@ pub struct CreateJobInput {
     pub direct_items: Option<Vec<DirectMediaItem>>,
     #[serde(default)]
     pub cookies: Option<Vec<CookieItem>>,
+    #[serde(default)]
+    pub video_format_id: Option<String>,
+    #[serde(default)]
+    pub audio_format_id: Option<String>,
+    #[serde(default)]
+    pub download_mode: Option<DownloadMode>,
+}
+
+struct CachedInspectEntry {
+    raw_ytdlp_json: String,
+    expires_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +158,8 @@ struct JobManagerInner {
     semaphore: Arc<Semaphore>,
     active_runs: Arc<Mutex<HashMap<Uuid, ActiveRun>>>,
     job_work_locks: Arc<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
+    job_selections: Arc<Mutex<HashMap<Uuid, FormatSelection>>>,
+    inspect_cache: Arc<Mutex<HashMap<String, CachedInspectEntry>>>,
     events_tx: broadcast::Sender<JobEvent>,
 }
 
@@ -228,6 +259,8 @@ impl JobManager {
                 semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
                 active_runs: Arc::new(Mutex::new(HashMap::new())),
                 job_work_locks: Arc::new(Mutex::new(HashMap::new())),
+                job_selections: Arc::new(Mutex::new(HashMap::new())),
+                inspect_cache: Arc::new(Mutex::new(HashMap::new())),
                 events_tx,
             }),
         }
@@ -281,6 +314,103 @@ impl JobManager {
             .ok_or_else(|| AppError::NotFound(format!("job {id} not found")))
     }
 
+    pub async fn inspect_url(&self, input: InspectInput) -> Result<InspectResult, AppError> {
+        let raw_input = input.source_url.trim().to_owned();
+        if raw_input.is_empty() {
+            return Err(AppError::BadRequest("source_url cannot be empty".to_owned()));
+        }
+
+        // Fast-path: extension capture codes (`smf1:...`) or direct media / manifest URLs
+        let built = crate::capture::build_job_input_from_url(&raw_input, None)?;
+        if let Some(items) = built.direct_items {
+            return Ok(build_direct_inspect_result(
+                &built.source_url,
+                built.title,
+                &items,
+            ));
+        }
+
+        let source_url = built.source_url;
+        let platform = detect_platform(&source_url);
+        let (_, cancel) = cancel_pair();
+
+        match inspect_with_ytdlp(
+            &self.inner.config.ytdlp_path,
+            &self.inner.config.deno_path,
+            &source_url,
+            input.cookies.as_deref(),
+            &self.inner.config.ytdlp,
+            Some(self.inner.downloader_for_lane(JobLane::Server).transport()),
+            cancel.clone(),
+        )
+        .await
+        {
+            Ok((mut res, raw_json)) => {
+                // TikTok photo slideshows return audio-only from yt-dlp; probe gallery-dl too
+                // so the UI can offer downloading the full image album as well.
+                if platform == Platform::Tiktok
+                    && res.video_options.is_empty()
+                    && res.media_kind == MediaKind::Audio
+                    && let Ok(gdl_res) = extract_with_gallery_dl(
+                        &self.inner.config.gallery_dl_path,
+                        &source_url,
+                        input.cookies.as_deref(),
+                        &self.inner.config.ytdlp,
+                        cancel,
+                    )
+                    .await
+                    && (gdl_res.items.len() > 1
+                        || gdl_res.items.iter().any(|i| i.kind == MediaKind::Image))
+                {
+                    res.media_kind = MediaKind::Album;
+                    res.item_count = gdl_res.items.len();
+                }
+
+                let cache_key = inspect_cache_key(&source_url, input.cookies.as_deref());
+                store_inspect_cache(&self.inner.inspect_cache, cache_key, raw_json);
+                Ok(res)
+            }
+            Err(err)
+                if platform != Platform::Youtube
+                    && !matches!(err, AppError::Canceled(_) | AppError::BadRequest(_)) =>
+            {
+                match extract_with_gallery_dl(
+                    &self.inner.config.gallery_dl_path,
+                    &source_url,
+                    input.cookies.as_deref(),
+                    &self.inner.config.ytdlp,
+                    cancel,
+                )
+                .await
+                {
+                    Ok(gdl_res) => Ok(InspectResult {
+                        source_url,
+                        platform,
+                        media_kind: gdl_res.media_kind,
+                        title: gdl_res.title,
+                        duration_seconds: None,
+                        thumbnail_url: None,
+                        video_options: Vec::new(),
+                        audio_options: Vec::new(),
+                        default_video_id: None,
+                        default_audio_id: None,
+                        item_count: gdl_res.items.len(),
+                    }),
+                    Err(gdl_err) => {
+                        if matches!(gdl_err, AppError::Canceled(_)) {
+                            Err(gdl_err)
+                        } else {
+                            Err(AppError::ExternalTool(format!(
+                                "yt-dlp failed: {err}; gallery-dl fallback failed: {gdl_err}"
+                            )))
+                        }
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub async fn submit_job(&self, input: CreateJobInput) -> Result<Job, AppError> {
         let source_url = input.source_url.trim().to_owned();
         if !(source_url.starts_with("http://") || source_url.starts_with("https://")) {
@@ -289,10 +419,18 @@ impl JobManager {
             ));
         }
 
+        let selection = FormatSelection {
+            video_format_id: input.video_format_id,
+            audio_format_id: input.audio_format_id,
+            download_mode: input.download_mode.unwrap_or(DownloadMode::Auto),
+        }
+        .normalized();
+
         let has_direct_items = input.direct_items.as_ref().is_some_and(|v| !v.is_empty());
         let (lane, pre_extracted) = if has_direct_items {
             let items = input.direct_items.unwrap_or_default();
-            let extracted = extract_direct(&source_url, input.title.clone(), items)?;
+            let mut extracted = extract_direct(&source_url, input.title.clone(), items)?;
+            apply_selection_to_direct_extraction(&mut extracted, &selection);
             (JobLane::Direct, Some(extracted))
         } else {
             (JobLane::Server, None)
@@ -318,6 +456,13 @@ impl JobManager {
         };
 
         let job = self.inner.store.insert_job(record).await?;
+        if !selection.is_default() {
+            self.inner
+                .job_selections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(job.id, selection.clone());
+        }
         let run_id = Uuid::new_v4();
         let (handle, token) = cancel_pair();
         self.register_run(job.id, run_id, handle);
@@ -327,7 +472,16 @@ impl JobManager {
         let inner = Arc::clone(&self.inner);
         let job_snapshot = job.clone();
         tokio::spawn(async move {
-            run_job(inner, job_snapshot, pre_extracted, cookies, run_id, token).await;
+            run_job(
+                inner,
+                job_snapshot,
+                pre_extracted,
+                cookies,
+                selection,
+                run_id,
+                token,
+            )
+            .await;
         });
 
         Ok(job)
@@ -409,10 +563,19 @@ impl JobManager {
             job: updated.clone(),
         });
 
+        let selection = self
+            .inner
+            .job_selections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+
         let inner = Arc::clone(&self.inner);
         let job_snapshot = updated.clone();
         tokio::spawn(async move {
-            run_job(inner, job_snapshot, None, None, run_id, token).await;
+            run_job(inner, job_snapshot, None, None, selection, run_id, token).await;
         });
 
         Ok(updated)
@@ -443,6 +606,11 @@ impl JobManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
+        self.inner
+            .job_selections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
 
         self.inner.store.delete_job(id).await?;
         self.broadcast(JobEvent::JobDeleted { id });
@@ -458,6 +626,11 @@ impl JobManager {
         let _ = tokio::fs::remove_dir_all(&work_dir).await;
         self.inner
             .job_work_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        self.inner
+            .job_selections
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
@@ -631,6 +804,7 @@ async fn run_job(
     mut job: Job,
     pre_extracted: Option<ExtractionResult>,
     cookies: Option<Vec<CookieItem>>,
+    selection: FormatSelection,
     run_id: Uuid,
     cancel: CancelToken,
 ) {
@@ -687,23 +861,91 @@ async fn run_job(
         }
         None => {
             let mut used_ytdlp = false;
-            let res = match extract_with_ytdlp(
-                &inner.config.ytdlp_path,
-                &inner.config.deno_path,
-                &job.source_url,
-                cookies.as_deref(),
-                &inner.config.ytdlp,
-                Some(inner.downloader_for_lane(JobLane::Server).transport()),
-                cancel.clone(),
-            )
-            .await
-            {
-                Ok(res) => {
-                    // TikTok photo slideshows shared via /video/ return audio-only from yt-dlp;
-                    // try gallery-dl opportunistically to recover the full image album.
-                    if job.platform == Platform::Tiktok
-                        && res.media_kind == MediaKind::Audio
-                        && !cancel.is_canceled()
+            let cache_key = inspect_cache_key(&job.source_url, cookies.as_deref());
+            let cached_raw = load_inspect_cache(&inner.inspect_cache, &cache_key);
+
+            let res = if !selection.is_default() {
+                if let Some(raw_json) = cached_raw {
+                    used_ytdlp = true;
+                    parse_ytdlp_json_with_selection(&job.source_url, &raw_json, &selection)
+                } else {
+                    match inspect_with_ytdlp(
+                        &inner.config.ytdlp_path,
+                        &inner.config.deno_path,
+                        &job.source_url,
+                        cookies.as_deref(),
+                        &inner.config.ytdlp,
+                        Some(inner.downloader_for_lane(JobLane::Server).transport()),
+                        cancel.clone(),
+                    )
+                    .await
+                    {
+                        Ok((_, raw_json)) => {
+                            store_inspect_cache(
+                                &inner.inspect_cache,
+                                cache_key,
+                                raw_json.clone(),
+                            );
+                            used_ytdlp = true;
+                            parse_ytdlp_json_with_selection(&job.source_url, &raw_json, &selection)
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+            } else if let Some(raw_json) = cached_raw {
+                used_ytdlp = true;
+                crate::extractors::parse_ytdlp_json(&job.source_url, &raw_json)
+            } else {
+                match extract_with_ytdlp(
+                    &inner.config.ytdlp_path,
+                    &inner.config.deno_path,
+                    &job.source_url,
+                    cookies.as_deref(),
+                    &inner.config.ytdlp,
+                    Some(inner.downloader_for_lane(JobLane::Server).transport()),
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok(res) => {
+                        // TikTok photo slideshows shared via /video/ return audio-only from yt-dlp;
+                        // try gallery-dl opportunistically to recover the full image album.
+                        if job.platform == Platform::Tiktok
+                            && res.media_kind == MediaKind::Audio
+                            && !cancel.is_canceled()
+                        {
+                            match extract_with_gallery_dl(
+                                &inner.config.gallery_dl_path,
+                                &job.source_url,
+                                cookies.as_deref(),
+                                &inner.config.ytdlp,
+                                cancel.clone(),
+                            )
+                            .await
+                            {
+                                Ok(gdl_res)
+                                    if gdl_res.items.len() > 1
+                                        || gdl_res
+                                            .items
+                                            .iter()
+                                            .any(|i| i.kind == MediaKind::Image) =>
+                                {
+                                    Ok(gdl_res)
+                                }
+                                _ => {
+                                    used_ytdlp = true;
+                                    Ok(res)
+                                }
+                            }
+                        } else {
+                            used_ytdlp = true;
+                            Ok(res)
+                        }
+                    }
+                    Err(err)
+                        if !cancel.is_canceled()
+                            && job.platform != Platform::Youtube
+                            && !matches!(err, AppError::Canceled(_) | AppError::BadRequest(_)) =>
                     {
                         match extract_with_gallery_dl(
                             &inner.config.gallery_dl_path,
@@ -714,49 +956,21 @@ async fn run_job(
                         )
                         .await
                         {
-                            Ok(gdl_res)
-                                if gdl_res.items.len() > 1
-                                    || gdl_res.items.iter().any(|i| i.kind == MediaKind::Image) =>
-                            {
-                                Ok(gdl_res)
-                            }
-                            _ => {
-                                used_ytdlp = true;
-                                Ok(res)
-                            }
-                        }
-                    } else {
-                        used_ytdlp = true;
-                        Ok(res)
-                    }
-                }
-                Err(err)
-                    if !cancel.is_canceled()
-                        && job.platform != Platform::Youtube
-                        && !matches!(err, AppError::Canceled(_) | AppError::BadRequest(_)) =>
-                {
-                    match extract_with_gallery_dl(
-                        &inner.config.gallery_dl_path,
-                        &job.source_url,
-                        cookies.as_deref(),
-                        &inner.config.ytdlp,
-                        cancel.clone(),
-                    )
-                    .await
-                    {
-                        Ok(res) => Ok(res),
-                        Err(gdl_err) => {
-                            if cancel.is_canceled() || matches!(gdl_err, AppError::Canceled(_)) {
-                                Err(gdl_err)
-                            } else {
-                                Err(AppError::ExternalTool(format!(
-                                    "yt-dlp failed: {err}; gallery-dl fallback failed: {gdl_err}"
-                                )))
+                            Ok(res) => Ok(res),
+                            Err(gdl_err) => {
+                                if cancel.is_canceled() || matches!(gdl_err, AppError::Canceled(_))
+                                {
+                                    Err(gdl_err)
+                                } else {
+                                    Err(AppError::ExternalTool(format!(
+                                        "yt-dlp failed: {err}; gallery-dl fallback failed: {gdl_err}"
+                                    )))
+                                }
                             }
                         }
                     }
+                    Err(err) => Err(err),
                 }
-                Err(err) => Err(err),
             };
             let kept = if job.lane == JobLane::Server
                 && used_ytdlp
@@ -881,6 +1095,7 @@ async fn run_job(
                 item,
                 fallback_cookies,
                 extracted_by_ytdlp,
+                Some(selection.clone()),
                 want_inline_crc,
                 resumable,
                 Arc::clone(&progress_slots[idx]),
@@ -932,6 +1147,7 @@ async fn run_job(
                         item,
                         None,
                         extracted_by_ytdlp,
+                        None,
                         want_inline_crc,
                         resumable,
                         slot_c,
@@ -1053,6 +1269,7 @@ async fn process_and_commit_item(
     item: ExtractedMedia,
     fallback_cookies: Option<Vec<CookieItem>>,
     extracted_by_ytdlp: bool,
+    selection: Option<FormatSelection>,
     want_inline_crc: bool,
     resumable: bool,
     atomics: Arc<TrackProgressAtomics>,
@@ -1064,9 +1281,38 @@ async fn process_and_commit_item(
         return Err((AppError::Canceled("download canceled".to_owned()), false));
     }
 
+    let mode = selection
+        .as_ref()
+        .map(|s| s.download_mode)
+        .unwrap_or(DownloadMode::Auto);
+    let force_mp4 = matches!(mode, DownloadMode::VideoOnly | DownloadMode::Merged)
+        && item.kind == MediaKind::Video;
+    let force_mp3 = mode == DownloadMode::AudioOnly
+        || (mode == DownloadMode::Merged && item.kind == MediaKind::Audio);
+
+    let target_ext = if force_mp3 {
+        "mp3"
+    } else if force_mp4 {
+        "mp4"
+    } else {
+        item.output_ext.as_str()
+    };
+    let source_ext = item.primary.ext.to_ascii_lowercase();
+    let needs_strip_audio = item.strip_audio && item.audio.is_none();
+    let needs_audio_convert = force_mp3 && item.audio.is_none() && source_ext != "mp3";
+    let needs_video_convert = force_mp4
+        && item.audio.is_none()
+        && (needs_strip_audio || source_ext != "mp4");
+
     let filename_stem = item.filename_stem.clone();
-    let mut display_filename = build_display_filename(&filename_stem, &item.output_ext);
+    let mut display_filename = build_display_filename(&filename_stem, target_ext);
     let mut local_path = work_dir.join(format!("item_{idx:03}_{display_filename}"));
+    let download_path = if item.audio.is_none() && (needs_audio_convert || needs_video_convert) {
+        let dl_name = build_display_filename(&filename_stem, &source_ext);
+        work_dir.join(format!(".{short_id}_{idx}_raw_{dl_name}"))
+    } else {
+        local_path.clone()
+    };
     let supports_ytdlp_native = matches!(platform, Platform::Youtube | Platform::Tiktok);
     let can_use_ytdlp_native =
         supports_ytdlp_native && lane == JobLane::Server && extracted_by_ytdlp && total_items == 1;
@@ -1083,17 +1329,20 @@ async fn process_and_commit_item(
             .is_some_and(is_http_proxy_url)
         && inner.proxied_downloader.is_none();
 
+    let mut used_native_ytdlp = false;
     let inline_crc: Option<u32> = if (item.requires_ytdlp_downloader || proxy_missing_for_http)
         && can_use_ytdlp_native
     {
+        used_native_ytdlp = true;
         let (new_name, new_path) = run_ytdlp_native_for_item(
             &inner,
             &source_url,
             &work_dir,
             idx,
             &filename_stem,
-            &item.output_ext,
+            target_ext,
             fallback_cookies.as_deref(),
+            selection.as_ref(),
             Arc::clone(&atomics),
             Arc::clone(&remux_notify),
             &cancel,
@@ -1117,6 +1366,7 @@ async fn process_and_commit_item(
                 idx,
                 item.clone(),
                 &local_path,
+                force_mp4,
                 resumable,
                 Arc::clone(&atomics),
                 Arc::clone(&remux_notify),
@@ -1129,8 +1379,8 @@ async fn process_and_commit_item(
                 &inner,
                 lane,
                 item.clone(),
-                &local_path,
-                want_inline_crc,
+                &download_path,
+                want_inline_crc && !needs_audio_convert && !needs_video_convert,
                 resumable,
                 Arc::clone(&atomics),
                 Arc::clone(&remux_notify),
@@ -1150,19 +1400,21 @@ async fn process_and_commit_item(
                     %err,
                     "Tier-1 download returned HTTP 403; falling back to native yt-dlp"
                 );
-                cleanup_item_partials(&work_dir, &short_id, idx, &local_path, &item).await;
+                cleanup_item_partials(&work_dir, &short_id, idx, &download_path, &item).await;
                 atomics.downloaded.store(0, Ordering::Relaxed);
                 atomics.total.store(0, Ordering::Relaxed);
                 atomics.speed.store(0, Ordering::Relaxed);
 
+                used_native_ytdlp = true;
                 let (new_name, new_path) = run_ytdlp_native_for_item(
                     &inner,
                     &source_url,
                     &work_dir,
                     idx,
                     &filename_stem,
-                    &item.output_ext,
+                    target_ext,
                     fallback_cookies.as_deref(),
+                    selection.as_ref(),
                     Arc::clone(&atomics),
                     Arc::clone(&remux_notify),
                     &cancel,
@@ -1186,7 +1438,7 @@ async fn process_and_commit_item(
                     %err,
                     "Direct-lane TikTok URL returned HTTP 403 (missing session cookie); re-extracting via yt-dlp"
                 );
-                cleanup_item_partials(&work_dir, &short_id, idx, &local_path, &item).await;
+                cleanup_item_partials(&work_dir, &short_id, idx, &download_path, &item).await;
                 atomics.downloaded.store(0, Ordering::Relaxed);
                 atomics.total.store(0, Ordering::Relaxed);
                 atomics.speed.store(0, Ordering::Relaxed);
@@ -1233,6 +1485,7 @@ async fn process_and_commit_item(
                     && inner.proxied_downloader.is_none();
 
                 if fresh_item.requires_ytdlp_downloader || http_proxy_missing {
+                    used_native_ytdlp = true;
                     let (new_name, new_path) = run_ytdlp_native_for_item(
                         &inner,
                         &source_url,
@@ -1241,6 +1494,7 @@ async fn process_and_commit_item(
                         &filename_stem,
                         &fresh_item.output_ext,
                         None,
+                        selection.as_ref(),
                         Arc::clone(&atomics),
                         Arc::clone(&remux_notify),
                         &cancel,
@@ -1260,6 +1514,7 @@ async fn process_and_commit_item(
                             idx,
                             fresh_item.clone(),
                             &local_path,
+                            force_mp4,
                             resumable,
                             Arc::clone(&atomics),
                             Arc::clone(&remux_notify),
@@ -1293,6 +1548,7 @@ async fn process_and_commit_item(
                             atomics.total.store(0, Ordering::Relaxed);
                             atomics.speed.store(0, Ordering::Relaxed);
 
+                            used_native_ytdlp = true;
                             let (new_name, new_path) = run_ytdlp_native_for_item(
                                 &inner,
                                 &source_url,
@@ -1301,6 +1557,7 @@ async fn process_and_commit_item(
                                 &filename_stem,
                                 &fresh_item.output_ext,
                                 None,
+                                selection.as_ref(),
                                 Arc::clone(&atomics),
                                 Arc::clone(&remux_notify),
                                 &cancel,
@@ -1320,9 +1577,98 @@ async fn process_and_commit_item(
     };
 
     if cancel.is_canceled() {
+        remove_file_if_exists(&download_path).await;
         remove_file_if_exists(&local_path).await;
         return Err((AppError::Canceled("download canceled".to_owned()), false));
     }
+
+    let current_ext = local_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let inline_crc = if used_native_ytdlp {
+        if force_mp3 && current_ext != "mp3" {
+            remux_notify.notify_one();
+            let final_name = build_display_filename(&filename_stem, "mp3");
+            let final_path = work_dir.join(format!("item_{idx:03}_{final_name}"));
+            if let Err(err) = convert_to_mp3(
+                &inner.config.ffmpeg_path,
+                &local_path,
+                &final_path,
+                true,
+                cancel.clone(),
+            )
+            .await
+            {
+                remove_file_if_exists(&local_path).await;
+                remove_file_if_exists(&final_path).await;
+                return Err((err, false));
+            }
+            display_filename = final_name;
+            local_path = final_path;
+            None
+        } else if force_mp4 && (needs_strip_audio || current_ext != "mp4") {
+            remux_notify.notify_one();
+            let final_name = build_display_filename(&filename_stem, "mp4");
+            let final_path = work_dir.join(format!("item_{idx:03}_{final_name}"));
+            if let Err(err) = convert_to_mp4(
+                &inner.config.ffmpeg_path,
+                &local_path,
+                &final_path,
+                needs_strip_audio,
+                true,
+                cancel.clone(),
+            )
+            .await
+            {
+                remove_file_if_exists(&local_path).await;
+                remove_file_if_exists(&final_path).await;
+                return Err((err, false));
+            }
+            display_filename = final_name;
+            local_path = final_path;
+            None
+        } else {
+            inline_crc
+        }
+    } else if item.audio.is_none() && needs_audio_convert {
+        remux_notify.notify_one();
+        if let Err(err) = convert_to_mp3(
+            &inner.config.ffmpeg_path,
+            &download_path,
+            &local_path,
+            true,
+            cancel.clone(),
+        )
+        .await
+        {
+            remove_file_if_exists(&download_path).await;
+            remove_file_if_exists(&local_path).await;
+            return Err((err, false));
+        }
+        None
+    } else if item.audio.is_none() && needs_video_convert {
+        remux_notify.notify_one();
+        if let Err(err) = convert_to_mp4(
+            &inner.config.ffmpeg_path,
+            &download_path,
+            &local_path,
+            needs_strip_audio,
+            true,
+            cancel.clone(),
+        )
+        .await
+        {
+            remove_file_if_exists(&download_path).await;
+            remove_file_if_exists(&local_path).await;
+            return Err((err, false));
+        }
+        None
+    } else {
+        inline_crc
+    };
 
     // Use inline parallel CRC32 when available (zero extra disk reads!).
     // Fall back to disk read only for remuxed/manifest/resumed album items.
@@ -1411,6 +1757,7 @@ async fn download_and_remux_item(
     idx: usize,
     item: ExtractedMedia,
     final_path: &Path,
+    force_mp4: bool,
     resumable: bool,
     atomics: Arc<TrackProgressAtomics>,
     remux_notify: Arc<tokio::sync::Notify>,
@@ -1534,17 +1881,17 @@ async fn download_and_remux_item(
 
     remux_notify.notify_one();
 
-    let remux_res = remux_lossless(
-        &inner.config.ffmpeg_path,
-        RemuxRequest {
-            video_path: video_temp.clone(),
-            audio_path: audio_temp.clone(),
-            output_path: final_path.to_path_buf(),
-            delete_inputs: true,
-        },
-        cancel.clone(),
-    )
-    .await;
+    let remux_req = RemuxRequest {
+        video_path: video_temp.clone(),
+        audio_path: audio_temp.clone(),
+        output_path: final_path.to_path_buf(),
+        delete_inputs: true,
+    };
+    let remux_res = if force_mp4 {
+        remux_to_mp4(&inner.config.ffmpeg_path, remux_req, cancel.clone()).await
+    } else {
+        remux_lossless(&inner.config.ffmpeg_path, remux_req, cancel.clone()).await
+    };
 
     if let Err(err) = remux_res {
         remove_temp_with_part(&video_temp).await;
@@ -1615,6 +1962,7 @@ async fn run_ytdlp_native_for_item(
     filename_stem: &str,
     default_ext: &str,
     cookies: Option<&[CookieItem]>,
+    selection: Option<&FormatSelection>,
     atomics: Arc<TrackProgressAtomics>,
     remux_notify: Arc<tokio::sync::Notify>,
     cancel: &CancelToken,
@@ -1623,7 +1971,7 @@ async fn run_ytdlp_native_for_item(
     let _ = tokio::fs::remove_dir_all(&sub_dir).await;
     let notify = Arc::clone(&remux_notify);
 
-    let produced = download_with_ytdlp_native(
+    let produced = download_with_ytdlp_native_with_selection(
         &inner.config.ytdlp_path,
         &inner.config.deno_path,
         &inner.config.ffmpeg_path,
@@ -1631,6 +1979,7 @@ async fn run_ytdlp_native_for_item(
         &sub_dir,
         cookies,
         &inner.config.ytdlp,
+        selection,
         cancel.clone(),
         Some(atomics.callback()),
         Some(Arc::new(move || {
@@ -2112,4 +2461,208 @@ pub async fn cleanup_temp_dir(temp_dir: &Path) -> usize {
     }
 
     removed
+}
+
+fn inspect_cache_key(source_url: &str, cookies: Option<&[CookieItem]>) -> String {
+    let has_cookies = cookies.is_some_and(|c| !c.is_empty());
+    format!("{}|{}", u8::from(has_cookies), source_url.trim())
+}
+
+fn store_inspect_cache(
+    cache: &Arc<Mutex<HashMap<String, CachedInspectEntry>>>,
+    key: String,
+    raw_ytdlp_json: String,
+) {
+    let now = Instant::now();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, v| v.expires_at > now);
+    if guard.len() >= INSPECT_CACHE_MAX_ENTRIES
+        && let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, v)| v.expires_at)
+            .map(|(k, _)| k.clone())
+    {
+        guard.remove(&oldest_key);
+    }
+    guard.insert(
+        key,
+        CachedInspectEntry {
+            raw_ytdlp_json,
+            expires_at: now + INSPECT_CACHE_TTL,
+        },
+    );
+}
+
+fn load_inspect_cache(
+    cache: &Arc<Mutex<HashMap<String, CachedInspectEntry>>>,
+    key: &str,
+) -> Option<String> {
+    let now = Instant::now();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = guard.get(key) {
+        if entry.expires_at > now {
+            return Some(entry.raw_ytdlp_json.clone());
+        }
+        guard.remove(key);
+    }
+    None
+}
+
+fn build_direct_inspect_result(
+    source_url: &str,
+    title: Option<String>,
+    items: &[DirectMediaItem],
+) -> InspectResult {
+    let platform = detect_platform(source_url);
+    let item_count = items.len();
+    let mut video_options = Vec::new();
+    let mut audio_options = Vec::new();
+
+    if item_count == 1 {
+        let item = &items[0];
+        let is_manifest = item.delivery == TrackDelivery::ManifestFfmpeg;
+        let inferred_ext = crate::extractors::types::infer_extension_from_url(
+            &item.url,
+            item.media_kind,
+        );
+        match item.media_kind {
+            MediaKind::Audio => {
+                audio_options.push(FormatOption {
+                    id: "direct_audio_0".to_owned(),
+                    label: "Audio".to_owned(),
+                    ext: if is_manifest {
+                        "m4a".to_owned()
+                    } else {
+                        inferred_ext
+                    },
+                    height: None,
+                    width: None,
+                    fps: None,
+                    vcodec: None,
+                    acodec: None,
+                    tbr_kbps: None,
+                    abr_kbps: None,
+                    filesize_bytes: None,
+                    has_video: false,
+                    has_audio: true,
+                    protocol: Some(if is_manifest { "manifest" } else { "https" }.to_owned()),
+                    note: None,
+                    language: None,
+                    is_direct_fallback: true,
+                });
+            }
+            MediaKind::Image => {}
+            _ => {
+                let has_sep_audio = item.audio_url.is_some();
+                video_options.push(FormatOption {
+                    id: "direct_video_0".to_owned(),
+                    label: "Video".to_owned(),
+                    ext: if is_manifest {
+                        "mp4".to_owned()
+                    } else {
+                        inferred_ext
+                    },
+                    height: None,
+                    width: None,
+                    fps: None,
+                    vcodec: None,
+                    acodec: None,
+                    tbr_kbps: None,
+                    abr_kbps: None,
+                    filesize_bytes: None,
+                    has_video: true,
+                    has_audio: !has_sep_audio,
+                    protocol: Some(if is_manifest { "manifest" } else { "https" }.to_owned()),
+                    note: None,
+                    language: None,
+                    is_direct_fallback: true,
+                });
+                if let Some(ref audio_url) = item.audio_url {
+                    let a_ext = crate::extractors::types::infer_extension_from_url(
+                        audio_url,
+                        MediaKind::Audio,
+                    );
+                    audio_options.push(FormatOption {
+                        id: "direct_audio_0".to_owned(),
+                        label: "Audio".to_owned(),
+                        ext: a_ext,
+                        height: None,
+                        width: None,
+                        fps: None,
+                        vcodec: None,
+                        acodec: None,
+                        tbr_kbps: None,
+                        abr_kbps: None,
+                        filesize_bytes: None,
+                        has_video: false,
+                        has_audio: true,
+                        protocol: Some(if is_manifest { "manifest" } else { "https" }.to_owned()),
+                        note: None,
+                        language: None,
+                        is_direct_fallback: true,
+                    });
+                }
+            }
+        }
+    }
+
+    let media_kind = if item_count > 1 {
+        MediaKind::Album
+    } else if !video_options.is_empty() {
+        MediaKind::Video
+    } else if !audio_options.is_empty() {
+        MediaKind::Audio
+    } else {
+        MediaKind::Image
+    };
+
+    let default_video_id = video_options.first().map(|o| o.id.clone());
+    let default_audio_id = audio_options.first().map(|o| o.id.clone());
+
+    InspectResult {
+        source_url: source_url.to_owned(),
+        platform,
+        media_kind,
+        title,
+        duration_seconds: None,
+        thumbnail_url: None,
+        video_options,
+        audio_options,
+        default_video_id,
+        default_audio_id,
+        item_count,
+    }
+}
+
+fn apply_selection_to_direct_extraction(res: &mut ExtractionResult, selection: &FormatSelection) {
+    if res.items.len() != 1 {
+        return;
+    }
+    let item = &mut res.items[0];
+    match selection.download_mode {
+        DownloadMode::VideoOnly => {
+            if item.audio.take().is_none() && item.kind == MediaKind::Video {
+                item.strip_audio = true;
+            }
+            if item.kind == MediaKind::Video {
+                item.output_ext = "mp4".to_owned();
+            }
+        }
+        DownloadMode::AudioOnly => {
+            if let Some(audio) = item.audio.take() {
+                item.primary = audio;
+                item.kind = MediaKind::Audio;
+                res.media_kind = MediaKind::Audio;
+            }
+            item.output_ext = "mp3".to_owned();
+        }
+        DownloadMode::Merged => {
+            if item.kind == MediaKind::Video {
+                item.output_ext = "mp4".to_owned();
+            } else if item.kind == MediaKind::Audio {
+                item.output_ext = "mp3".to_owned();
+            }
+        }
+        DownloadMode::Auto => {}
+    }
 }

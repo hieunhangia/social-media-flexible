@@ -103,13 +103,33 @@ export function getJob(token, id) {
   return apiRequest(`/api/jobs/${encodeURIComponent(id)}`, { token });
 }
 
-export function createJob(token, { source_url, title, direct_items }) {
+export function inspectMedia(token, { source_url }) {
+  return apiRequest("/api/inspect", {
+    method: "POST",
+    body: { source_url },
+    token,
+  });
+}
+
+export function createJob(
+  token,
+  { source_url, title, direct_items, video_format_id, audio_format_id, download_mode },
+) {
   const payload = { source_url };
   if (title && title.trim() !== "") {
     payload.title = title.trim();
   }
   if (Array.isArray(direct_items) && direct_items.length > 0) {
     payload.direct_items = direct_items;
+  }
+  if (typeof video_format_id === "string" && video_format_id.trim() !== "") {
+    payload.video_format_id = video_format_id.trim();
+  }
+  if (typeof audio_format_id === "string" && audio_format_id.trim() !== "") {
+    payload.audio_format_id = audio_format_id.trim();
+  }
+  if (typeof download_mode === "string" && download_mode.trim() !== "") {
+    payload.download_mode = download_mode.trim();
   }
   return apiRequest("/api/jobs", { method: "POST", body: payload, token });
 }

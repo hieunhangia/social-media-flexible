@@ -1765,3 +1765,147 @@ async fn retry_failed_server_job_resumes_from_checkpoint() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inspect_endpoint_returns_options_caches_and_supports_selected_audio_job() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let audio_bytes = b"AUDIO_128_BYTES".to_vec();
+    let video_bytes = b"VIDEO_1080_BYTES".to_vec();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let a_bytes = audio_bytes.clone();
+    let v_bytes = video_bytes.clone();
+    let router = Router::new()
+        .route(
+            "/a128.m4a",
+            get(move || {
+                let b = a_bytes.clone();
+                async move { (StatusCode::OK, [(header::CONTENT_TYPE, "audio/mp4")], b) }
+            }),
+        )
+        .route(
+            "/v1080.mp4",
+            get(move || {
+                let b = v_bytes.clone();
+                async move { (StatusCode::OK, [(header::CONTENT_TYPE, "video/mp4")], b) }
+            }),
+        );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!("smf-inspect-test-{}", Uuid::new_v4()));
+    let temp_dir = dir.join("work");
+    let storage_dir = dir.join("files");
+    std::fs::create_dir_all(&temp_dir).expect("temp");
+    std::fs::create_dir_all(&storage_dir).expect("storage");
+    let calls_file = dir.join("calls.log");
+    let script = dir.join("mock-ytdlp.sh");
+    let mock_ffmpeg = dir.join("mock-ffmpeg.sh");
+    std::fs::write(
+        &mock_ffmpeg,
+        "#!/usr/bin/env bash\n\
+         set -eu\n\
+         out=\"${!#}\"\n\
+         printf 'CONVERTED_MP3_BYTES' > \"$out\"\n",
+    )
+    .expect("write mock ffmpeg");
+    let mut ff_perms = std::fs::metadata(&mock_ffmpeg).expect("meta").permissions();
+    ff_perms.set_mode(0o755);
+    std::fs::set_permissions(&mock_ffmpeg, ff_perms).expect("chmod");
+
+    std::fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             echo 1 >> '{calls}'\n\
+             printf '%s' '{{\"title\":\"Inspect Demo\",\"duration\":42,\"formats\":[{{\"format_id\":\"v1\",\"ext\":\"mp4\",\"protocol\":\"https\",\"height\":1080,\"vcodec\":\"avc1\",\"acodec\":\"none\",\"url\":\"http://{addr}/v1080.mp4\"}},{{\"format_id\":\"a1\",\"ext\":\"m4a\",\"protocol\":\"https\",\"vcodec\":\"none\",\"acodec\":\"mp4a\",\"abr\":128,\"url\":\"http://{addr}/a128.m4a\"}}]}}'\n",
+            calls = calls_file.display(),
+            addr = addr,
+        ),
+    )
+    .expect("write script");
+    let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let storage = Arc::new(TestStorage::new(storage_dir.clone()));
+    let config = AppConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        api_token: TEST_TOKEN.to_owned(),
+        temp_dir,
+        storage_dir,
+        db_path: PathBuf::from(":memory:"),
+        ytdlp_path: script.to_string_lossy().into_owned(),
+        gallery_dl_path: "missing-gdl".to_owned(),
+        ffmpeg_path: mock_ffmpeg.to_string_lossy().into_owned(),
+        deno_path: "missing-deno".to_owned(),
+        ytdlp: Default::default(),
+        allowed_origins: Vec::new(),
+        public_base_url: None,
+        file_ttl_seconds: 3600,
+        cleanup_interval_seconds: 60,
+        max_storage_mb: 20480,
+    };
+    let state = AppState::new(config, SqliteStore::open_in_memory().expect("db"), storage.clone())
+        .expect("state");
+    let app = smf_server::build_router(state);
+
+    // 1. Direct URL fast-path
+    let (status, direct_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({ "source_url": format!("http://{addr}/v1080.mp4") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(direct_res["video_options"].as_array().unwrap().len(), 1);
+
+    // 2. Webpage inspect returns video & audio dropdown options (quality only, no size)
+    let (status, res) = send_json(
+        &app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({ "source_url": "https://www.youtube.com/watch?v=demo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res["title"], "Inspect Demo");
+    assert_eq!(res["video_options"][0]["id"], "v1");
+    assert_eq!(res["video_options"][0]["label"], "1080p");
+    assert_eq!(res["audio_options"][0]["id"], "a1");
+    assert_eq!(res["audio_options"][0]["label"], "128 kbps");
+
+    // 3. Submit audio_only job using selected format_id (reuses inspect cache — yt-dlp called only once, saved as mp3!)
+    let (status, created_json) = send_json(
+        &app,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({
+            "source_url": "https://www.youtube.com/watch?v=demo",
+            "audio_format_id": "a1",
+            "download_mode": "audio_only"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Job = serde_json::from_value(created_json).expect("job");
+    let done = poll_until_terminal(&app, created.id).await;
+    assert_eq!(done.status, JobStatus::Completed, "err={:?}", done.error_message);
+    assert_eq!(done.media_kind, MediaKind::Audio);
+    assert_eq!(done.output_files[0].filename, "Inspect_Demo.mp3");
+    assert_eq!(
+        storage.get_bytes(&done.output_files[0].storage_key),
+        Some(b"CONVERTED_MP3_BYTES".to_vec())
+    );
+
+    let calls = std::fs::read_to_string(&calls_file).expect("read calls");
+    assert_eq!(calls.lines().count(), 1, "expected job to reuse inspect cache");
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

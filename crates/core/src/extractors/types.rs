@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::core::models::DownloadMode;
 use crate::core::models::JobLane;
 use crate::core::models::MediaKind;
 use crate::core::models::Platform;
@@ -60,6 +61,109 @@ pub struct ExtractedMedia {
     pub available_at_epoch_secs: Option<i64>,
     #[serde(default)]
     pub requires_ytdlp_downloader: bool,
+    #[serde(default)]
+    pub strip_audio: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormatOption {
+    pub id: String,
+    pub label: String,
+    pub ext: String,
+    #[serde(default)]
+    pub height: Option<u64>,
+    #[serde(default)]
+    pub width: Option<u64>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub vcodec: Option<String>,
+    #[serde(default)]
+    pub acodec: Option<String>,
+    #[serde(default)]
+    pub tbr_kbps: Option<f64>,
+    #[serde(default)]
+    pub abr_kbps: Option<f64>,
+    #[serde(default)]
+    pub filesize_bytes: Option<u64>,
+    #[serde(default)]
+    pub has_video: bool,
+    #[serde(default)]
+    pub has_audio: bool,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub is_direct_fallback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InspectResult {
+    pub source_url: String,
+    pub platform: Platform,
+    pub media_kind: MediaKind,
+    pub title: Option<String>,
+    #[serde(default)]
+    pub duration_seconds: Option<f64>,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub video_options: Vec<FormatOption>,
+    #[serde(default)]
+    pub audio_options: Vec<FormatOption>,
+    #[serde(default)]
+    pub default_video_id: Option<String>,
+    #[serde(default)]
+    pub default_audio_id: Option<String>,
+    #[serde(default)]
+    pub item_count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormatSelection {
+    #[serde(default)]
+    pub video_format_id: Option<String>,
+    #[serde(default)]
+    pub audio_format_id: Option<String>,
+    #[serde(default)]
+    pub download_mode: DownloadMode,
+}
+
+impl FormatSelection {
+    pub fn is_default(&self) -> bool {
+        self.download_mode == DownloadMode::Auto
+            && self
+                .video_format_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self
+                .audio_format_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+    }
+
+    pub fn normalized(&self) -> Self {
+        let video_format_id = self
+            .video_format_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let audio_format_id = self
+            .audio_format_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        Self {
+            video_format_id,
+            audio_format_id,
+            download_mode: self.download_mode,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

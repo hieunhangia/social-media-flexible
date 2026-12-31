@@ -103,26 +103,58 @@
               />
             </div>
             <button id="btn-submit" type="submit" class="btn btn-primary btn-submit">
-              Tải xuống
+              Kiểm tra link
             </button>
-          </div>
-
-          <div class="title-field">
-            <label for="input-title" class="field-label-inline">
-              <span>Tên gợi nhớ</span>
-              <span class="optional-hint">Không bắt buộc</span>
-            </label>
-            <input
-              id="input-title"
-              name="title"
-              type="text"
-              placeholder="Ví dụ: Video du lịch Đà Lạt"
-              autocomplete="off"
-            />
           </div>
 
           <p id="form-error" class="inline-error" role="alert" hidden></p>
         </form>
+
+        <div id="inspect-loading" class="inspect-loading" hidden aria-live="polite">
+          <span class="inspect-spinner" aria-hidden="true"></span>
+          <span>Đang kiểm tra các tùy chọn chất lượng...</span>
+        </div>
+
+        <section id="inspect-panel" class="inspect-panel" hidden aria-label="Chọn chất lượng tải">
+          <div class="inspect-header">
+            <div class="inspect-meta">
+              <div id="inspect-title" class="inspect-title"></div>
+              <div id="inspect-subtitle" class="inspect-subtitle"></div>
+            </div>
+          </div>
+
+          <div id="inspect-picker" class="inspect-picker">
+            <div class="inspect-dropdown-col">
+              <label for="select-video" class="inspect-label">Chất lượng hình ảnh</label>
+              <select id="select-video" class="inspect-select"></select>
+              <button id="btn-dl-video" type="button" class="btn btn-secondary inspect-sub-btn">
+                Tải chỉ video
+              </button>
+            </div>
+
+            <div class="inspect-dropdown-col">
+              <label for="select-audio" class="inspect-label">Chất lượng âm thanh</label>
+              <select id="select-audio" class="inspect-select"></select>
+              <button id="btn-dl-audio" type="button" class="btn btn-secondary inspect-sub-btn">
+                Tải chỉ âm thanh
+              </button>
+            </div>
+
+            <div class="inspect-merge-col">
+              <button id="btn-dl-merged" type="button" class="btn btn-primary inspect-merge-btn">
+                <span>Tải xuống</span>
+                <span id="inspect-merge-hint" class="inspect-merge-hint">Hình + tiếng</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="inspect-album-row" class="inspect-album-row" hidden>
+            <p id="inspect-album-text" class="inspect-album-text"></p>
+            <button id="btn-dl-album" type="button" class="btn btn-primary">
+              Tải tất cả
+            </button>
+          </div>
+        </section>
       </section>
 
       <section class="jobs-section" aria-labelledby="jobs-heading">

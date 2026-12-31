@@ -359,6 +359,9 @@ async fn shutdown_cancels_inflight_download_and_cleans_temp_dir() {
                 delivery: TrackDelivery::DirectHttp,
             }]),
             cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
         })
         .await
         .expect("submit slow job");
@@ -437,6 +440,9 @@ async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
             title: None,
             direct_items: None,
             cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
         })
         .await
         .expect("submit ytdlp job");
@@ -840,6 +846,9 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
             title: None,
             direct_items: None,
             cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
         })
         .await
         .expect("submit wait job");
@@ -892,6 +901,9 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
             title: None,
             direct_items: None,
             cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
         })
         .await
         .expect("submit fb job");
@@ -950,6 +962,9 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
             title: None,
             direct_items: None,
             cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
         })
         .await
         .expect("submit bot job");
@@ -1070,6 +1085,9 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
             title: None,
             direct_items: None,
             cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
         })
         .await
         .expect("submit tt cookie job");
@@ -1118,6 +1136,9 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
             title: None,
             direct_items: None,
             cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
         })
         .await
         .expect("submit tt fb job");
@@ -1142,6 +1163,9 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
                 headers: std::collections::HashMap::new(),
             }]),
             cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
         })
         .await
         .expect("submit tt direct job");
@@ -1204,6 +1228,9 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
             title: None,
             direct_items: None,
             cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
         })
         .await
         .expect("submit slideshow job");

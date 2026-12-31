@@ -18,6 +18,7 @@ use tokio::io::BufReader;
 
 use crate::core::cancel::CancelToken;
 use crate::core::error::AppError;
+use crate::core::models::DownloadMode;
 use crate::core::models::JobLane;
 use crate::core::models::MediaKind;
 use crate::core::models::Platform;
@@ -37,10 +38,14 @@ use crate::extractors::types::CookieItem;
 use crate::extractors::types::ExtractedMedia;
 use crate::extractors::types::ExtractedTrack;
 use crate::extractors::types::ExtractionResult;
+use crate::extractors::types::FormatOption;
+use crate::extractors::types::FormatSelection;
+use crate::extractors::types::InspectResult;
 use crate::extractors::types::TrackDelivery;
 use crate::extractors::types::TrackMirror;
 use crate::extractors::types::choose_remux_container;
 use crate::extractors::types::infer_extension_from_url;
+use crate::extractors::types::is_audio_ext;
 use crate::extractors::types::is_http_url;
 use crate::extractors::types::is_image_ext;
 use crate::extractors::types::is_known_media_ext;
@@ -81,6 +86,84 @@ pub struct YtdlpArgOptions<'a> {
     pub pot_provider_url: Option<&'a str>,
     pub youtube_player_clients: Option<&'a str>,
     pub proxy: Option<&'a str>,
+}
+
+pub fn build_ytdlp_inspect_args(source_url: &str, opts: &YtdlpArgOptions<'_>) -> Vec<OsString> {
+    let platform = detect_platform(source_url);
+    let is_youtube = platform == Platform::Youtube;
+    let js_runtime = format_js_runtime(opts.deno_path);
+
+    let mut args = vec![
+        OsString::from("--dump-single-json"),
+        OsString::from("--no-warnings"),
+        OsString::from("--skip-download"),
+        OsString::from("--no-playlist"),
+        OsString::from("--js-runtimes"),
+        OsString::from(js_runtime),
+        OsString::from("--remote-components"),
+        OsString::from("ejs:github"),
+    ];
+
+    if opts.force_ipv4 {
+        args.push(OsString::from("--force-ipv4"));
+    }
+
+    if is_youtube {
+        push_youtube_extractor_args(&mut args, opts.pot_provider_url, opts.youtube_player_clients);
+    }
+
+    if let Some(proxy) = trimmed_non_empty(opts.proxy) {
+        args.push(OsString::from("--proxy"));
+        args.push(OsString::from(proxy));
+    }
+
+    if opts.impersonate && !is_youtube {
+        args.push(OsString::from("--impersonate"));
+        args.push(OsString::from("chrome"));
+    }
+
+    push_cookie_args(&mut args, opts.cookie_file, opts.cookies_from_browser);
+
+    args.push(OsString::from("--"));
+    args.push(OsString::from(source_url));
+    args
+}
+
+pub fn build_ytdlp_format_selector(
+    platform: Platform,
+    selection: Option<&FormatSelection>,
+    native: bool,
+) -> String {
+    if let Some(sel) = selection {
+        let normalized = sel.normalized();
+        let v = normalized.video_format_id.as_deref();
+        let a = normalized.audio_format_id.as_deref();
+        match normalized.download_mode {
+            DownloadMode::VideoOnly => {
+                if let Some(vid) = v {
+                    return vid.to_owned();
+                }
+            }
+            DownloadMode::AudioOnly => {
+                if let Some(aid) = a {
+                    return aid.to_owned();
+                }
+            }
+            DownloadMode::Merged | DownloadMode::Auto => match (v, a) {
+                (Some(vid), Some(aid)) => return format!("{vid}+{aid}"),
+                (Some(vid), None) => return vid.to_owned(),
+                (None, Some(aid)) => return aid.to_owned(),
+                (None, None) => {}
+            },
+        }
+    }
+
+    match (platform, native) {
+        (Platform::Tiktok, true) => TIKTOK_NATIVE_FORMAT_SELECTOR.to_owned(),
+        (Platform::Tiktok, false) => TIKTOK_FORMAT_SELECTOR.to_owned(),
+        (_, true) => NATIVE_FORMAT_SELECTOR.to_owned(),
+        (_, false) => FORMAT_SELECTOR.to_owned(),
+    }
 }
 
 pub fn build_ytdlp_args(source_url: &str, opts: &YtdlpArgOptions<'_>) -> Vec<OsString> {
@@ -137,13 +220,19 @@ pub fn build_ytdlp_download_args(
     ffmpeg_path: &str,
     opts: &YtdlpArgOptions<'_>,
 ) -> Vec<OsString> {
+    build_ytdlp_download_args_with_selection(source_url, output_dir, ffmpeg_path, opts, None)
+}
+
+pub fn build_ytdlp_download_args_with_selection(
+    source_url: &str,
+    output_dir: &Path,
+    ffmpeg_path: &str,
+    opts: &YtdlpArgOptions<'_>,
+    selection: Option<&FormatSelection>,
+) -> Vec<OsString> {
     let platform = detect_platform(source_url);
     let is_youtube = platform == Platform::Youtube;
-    let native_format_selector = if platform == Platform::Tiktok {
-        TIKTOK_NATIVE_FORMAT_SELECTOR
-    } else {
-        NATIVE_FORMAT_SELECTOR
-    };
+    let native_format_selector = build_ytdlp_format_selector(platform, selection, true);
     let js_runtime = format_js_runtime(opts.deno_path);
     let output_template = output_dir.join("media.%(ext)s");
 
@@ -492,6 +581,36 @@ pub async fn download_with_ytdlp_native(
     on_progress: Option<ProgressCallback>,
     on_remux_start: Option<PhaseCallback>,
 ) -> Result<PathBuf, AppError> {
+    download_with_ytdlp_native_with_selection(
+        ytdlp_path,
+        deno_path,
+        ffmpeg_path,
+        source_url,
+        output_dir,
+        cookies,
+        ytdlp_cfg,
+        None,
+        cancel,
+        on_progress,
+        on_remux_start,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn download_with_ytdlp_native_with_selection(
+    ytdlp_path: &str,
+    deno_path: &str,
+    ffmpeg_path: &str,
+    source_url: &str,
+    output_dir: &Path,
+    cookies: Option<&[CookieItem]>,
+    ytdlp_cfg: &YtdlpConfig,
+    selection: Option<&FormatSelection>,
+    cancel: CancelToken,
+    on_progress: Option<ProgressCallback>,
+    on_remux_start: Option<PhaseCallback>,
+) -> Result<PathBuf, AppError> {
     if !is_http_url(source_url) {
         return Err(AppError::BadRequest(format!(
             "invalid source URL: {source_url}"
@@ -535,6 +654,7 @@ pub async fn download_with_ytdlp_native(
         source_url,
         output_dir,
         &base_opts,
+        selection,
         &cancel,
         on_progress.clone(),
         on_remux_start.clone(),
@@ -557,6 +677,7 @@ pub async fn download_with_ytdlp_native(
                 source_url,
                 output_dir,
                 &retry_opts,
+                selection,
                 &cancel,
                 on_progress,
                 on_remux_start,
@@ -577,6 +698,7 @@ pub async fn download_with_ytdlp_native(
                 source_url,
                 output_dir,
                 &imp_opts,
+                selection,
                 &cancel,
                 on_progress,
                 on_remux_start,
@@ -603,6 +725,7 @@ async fn run_ytdlp_download_once(
     source_url: &str,
     output_dir: &Path,
     opts: &YtdlpArgOptions<'_>,
+    selection: Option<&FormatSelection>,
     cancel: &CancelToken,
     on_progress: Option<ProgressCallback>,
     on_remux_start: Option<PhaseCallback>,
@@ -611,7 +734,13 @@ async fn run_ytdlp_download_once(
         return Err(AppError::Canceled("yt-dlp download canceled".to_owned()));
     }
 
-    let args = build_ytdlp_download_args(source_url, output_dir, ffmpeg_path, opts);
+    let args = build_ytdlp_download_args_with_selection(
+        source_url,
+        output_dir,
+        ffmpeg_path,
+        opts,
+        selection,
+    );
     let mut command = crate::tools::new_background_command(ytdlp_path);
     command
         .args(args)
@@ -1174,6 +1303,7 @@ fn resolve_from_requested_formats(
             output_ext,
             available_at_epoch_secs: avail,
             requires_ytdlp_downloader: false,
+            strip_audio: false,
         });
     }
 
@@ -1199,6 +1329,7 @@ fn resolve_from_requested_formats(
         output_ext,
         available_at_epoch_secs: extract_available_at(single).or(entry_avail),
         requires_ytdlp_downloader: false,
+        strip_audio: false,
     })
 }
 
@@ -1235,6 +1366,7 @@ fn build_ytdlp_native_item(
         output_ext: ext,
         available_at_epoch_secs,
         requires_ytdlp_downloader: true,
+        strip_audio: false,
     }
 }
 
@@ -1305,6 +1437,7 @@ fn resolve_from_entry_url(
         output_ext: final_ext,
         available_at_epoch_secs: extract_available_at(entry),
         requires_ytdlp_downloader: false,
+        strip_audio: false,
     })
 }
 
@@ -1370,6 +1503,7 @@ fn resolve_from_formats_fallback(
                 output_ext,
                 available_at_epoch_secs: avail,
                 requires_ytdlp_downloader: false,
+                strip_audio: false,
             });
         }
     }
@@ -1387,6 +1521,7 @@ fn resolve_from_formats_fallback(
             output_ext,
             available_at_epoch_secs: extract_available_at(prog).or(entry_avail),
             requires_ytdlp_downloader: false,
+            strip_audio: false,
         });
     }
 
@@ -1403,6 +1538,7 @@ fn resolve_from_formats_fallback(
             output_ext,
             available_at_epoch_secs: extract_available_at(v).or(entry_avail),
             requires_ytdlp_downloader: false,
+            strip_audio: false,
         });
     }
 
@@ -1419,6 +1555,7 @@ fn resolve_from_formats_fallback(
             output_ext,
             available_at_epoch_secs: extract_available_at(a).or(entry_avail),
             requires_ytdlp_downloader: false,
+            strip_audio: false,
         });
     }
 
@@ -1503,6 +1640,7 @@ fn resolve_manifest_fallback(
                 output_ext: "mp4".to_owned(),
                 available_at_epoch_secs: avail,
                 requires_ytdlp_downloader: false,
+                strip_audio: false,
             });
         }
     }
@@ -1533,6 +1671,7 @@ fn resolve_manifest_fallback(
         output_ext,
         available_at_epoch_secs: extract_available_at(best).or(entry_avail),
         requires_ytdlp_downloader: false,
+        strip_audio: false,
     })
 }
 
@@ -2007,4 +2146,790 @@ fn merge_headers(
         }
     }
     merged
+}
+
+pub async fn inspect_with_ytdlp(
+    ytdlp_path: &str,
+    deno_path: &str,
+    source_url: &str,
+    cookies: Option<&[CookieItem]>,
+    ytdlp_cfg: &YtdlpConfig,
+    transport: Option<&TransportPool>,
+    cancel: CancelToken,
+) -> Result<(InspectResult, String), AppError> {
+    if !is_http_url(source_url) {
+        return Err(AppError::BadRequest(format!(
+            "invalid source URL: {source_url}"
+        )));
+    }
+    if cancel.is_canceled() {
+        return Err(AppError::Canceled("yt-dlp inspection canceled".to_owned()));
+    }
+
+    let platform = detect_platform(source_url);
+    let is_youtube = platform == Platform::Youtube;
+    let has_proxy = ytdlp_cfg
+        .proxy
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
+    let host = safe_url_host(source_url);
+    let hint_impersonate = !is_youtube && transport.is_some_and(|t| t.host_needs_impersonate(host));
+    let has_request_cookies = cookies.is_some_and(|c| !c.is_empty());
+    let force_ipv4 = is_youtube && !has_proxy;
+
+    let (cookie_file, cookies_from_browser) = resolve_cookie_source(cookies, ytdlp_cfg)?;
+    let cookie_path = cookie_file.as_ref().map(EphemeralCookieFile::path);
+
+    let base_opts = YtdlpArgOptions {
+        deno_path,
+        cookie_file: cookie_path,
+        cookies_from_browser,
+        impersonate: hint_impersonate,
+        force_ipv4,
+        pot_provider_url: ytdlp_cfg.pot_provider_url.as_deref(),
+        youtube_player_clients: ytdlp_cfg.youtube_player_clients.as_deref(),
+        proxy: ytdlp_cfg.proxy.as_deref(),
+    };
+
+    let mut impersonate_available = true;
+
+    let mut last_err = match run_ytdlp_inspect_raw(ytdlp_path, source_url, &base_opts, &cancel).await {
+        Ok(raw) => {
+            let parsed = parse_ytdlp_inspect_json(source_url, &raw)?;
+            return Ok((parsed, raw));
+        }
+        Err(err) => err,
+    };
+
+    if hint_impersonate
+        && let AppError::ExternalTool(ref msg) = last_err
+        && !cancel.is_canceled()
+        && is_impersonate_unavailable_error(msg)
+    {
+        impersonate_available = false;
+        let plain_opts = YtdlpArgOptions {
+            impersonate: false,
+            ..base_opts.clone()
+        };
+        match run_ytdlp_inspect_raw(ytdlp_path, source_url, &plain_opts, &cancel).await {
+            Ok(raw) => {
+                let parsed = parse_ytdlp_inspect_json(source_url, &raw)?;
+                return Ok((parsed, raw));
+            }
+            Err(err) => last_err = err,
+        }
+    }
+
+    if force_ipv4
+        && let AppError::ExternalTool(ref msg) = last_err
+        && !cancel.is_canceled()
+        && is_ipv4_network_error(msg)
+    {
+        let retry_opts = YtdlpArgOptions {
+            force_ipv4: false,
+            ..base_opts.clone()
+        };
+        match run_ytdlp_inspect_raw(ytdlp_path, source_url, &retry_opts, &cancel).await {
+            Ok(raw) => {
+                let parsed = parse_ytdlp_inspect_json(source_url, &raw)?;
+                return Ok((parsed, raw));
+            }
+            Err(err) => last_err = err,
+        }
+    }
+
+    if !is_youtube
+        && !hint_impersonate
+        && impersonate_available
+        && let AppError::ExternalTool(ref msg) = last_err
+        && !cancel.is_canceled()
+        && should_retry_with_impersonate(msg)
+    {
+        let imp_opts = YtdlpArgOptions {
+            impersonate: true,
+            ..base_opts.clone()
+        };
+        match run_ytdlp_inspect_raw(ytdlp_path, source_url, &imp_opts, &cancel).await {
+            Ok(raw) => {
+                if let Some(t) = transport {
+                    t.mark_host_needs_impersonate(host);
+                }
+                let parsed = parse_ytdlp_inspect_json(source_url, &raw)?;
+                return Ok((parsed, raw));
+            }
+            Err(AppError::ExternalTool(ref imp_msg))
+                if is_impersonate_unavailable_error(imp_msg) =>
+            {
+                impersonate_available = false;
+            }
+            Err(err) => last_err = err,
+        }
+    }
+
+    if let AppError::ExternalTool(ref msg) = last_err
+        && !cancel.is_canceled()
+        && platform == Platform::Tiktok
+        && has_request_cookies
+        && should_retry_without_cookies(msg)
+    {
+        let cookieless_opts = YtdlpArgOptions {
+            cookie_file: None,
+            cookies_from_browser: None,
+            impersonate: impersonate_available,
+            ..base_opts.clone()
+        };
+        match run_ytdlp_inspect_raw(ytdlp_path, source_url, &cookieless_opts, &cancel).await {
+            Ok(raw) => {
+                if impersonate_available
+                    && let Some(t) = transport
+                {
+                    t.mark_host_needs_impersonate(host);
+                }
+                let parsed = parse_ytdlp_inspect_json(source_url, &raw)?;
+                return Ok((parsed, raw));
+            }
+            Err(AppError::ExternalTool(ref imp_msg))
+                if impersonate_available
+                    && !cancel.is_canceled()
+                    && is_impersonate_unavailable_error(imp_msg) =>
+            {
+                let plain_cookieless_opts = YtdlpArgOptions {
+                    cookie_file: None,
+                    cookies_from_browser: None,
+                    impersonate: false,
+                    ..base_opts
+                };
+                let raw = run_ytdlp_inspect_raw(
+                    ytdlp_path,
+                    source_url,
+                    &plain_cookieless_opts,
+                    &cancel,
+                )
+                .await?;
+                let parsed = parse_ytdlp_inspect_json(source_url, &raw)?;
+                return Ok((parsed, raw));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(last_err)
+}
+
+async fn run_ytdlp_inspect_raw(
+    ytdlp_path: &str,
+    source_url: &str,
+    opts: &YtdlpArgOptions<'_>,
+    cancel: &CancelToken,
+) -> Result<String, AppError> {
+    if cancel.is_canceled() {
+        return Err(AppError::Canceled("yt-dlp inspection canceled".to_owned()));
+    }
+
+    let args = build_ytdlp_inspect_args(source_url, opts);
+
+    let mut command = crate::tools::new_background_command(ytdlp_path);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = command
+        .spawn()
+        .map_err(|err| AppError::ExternalTool(format!("failed to spawn yt-dlp: {err}")))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move { read_all_bytes(stdout_pipe).await });
+    let stderr_task = tokio::spawn(async move { read_all_bytes(stderr_pipe).await });
+
+    let status = tokio::select! {
+        wait_res = child.wait() => {
+            wait_res.map_err(|err| {
+                stdout_task.abort();
+                stderr_task.abort();
+                AppError::ExternalTool(format!("failed waiting for yt-dlp: {err}"))
+            })?
+        }
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(AppError::Canceled("yt-dlp inspection canceled".to_owned()));
+        }
+        _ = tokio::time::sleep(YTDLP_TIMEOUT) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(AppError::ExternalTool("yt-dlp inspection timed out".to_owned()));
+        }
+    };
+
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let excerpt = stderr_excerpt(&stderr_text);
+        let message = if excerpt.is_empty() {
+            format!("yt-dlp exited with status {status}")
+        } else {
+            format!("yt-dlp exited with status {status}: {excerpt}")
+        };
+        return Err(AppError::ExternalTool(message));
+    }
+
+    String::from_utf8(stdout_bytes)
+        .map_err(|err| AppError::ExternalTool(format!("yt-dlp stdout was not valid UTF-8: {err}")))
+}
+
+pub fn parse_ytdlp_inspect_json(
+    source_url: &str,
+    raw_json: &str,
+) -> Result<InspectResult, AppError> {
+    let root: Value = serde_json::from_str(raw_json)
+        .map_err(|err| AppError::ExternalTool(format!("failed to parse yt-dlp JSON: {err}")))?;
+    let root_obj = root
+        .as_object()
+        .ok_or_else(|| AppError::ExternalTool("yt-dlp JSON root must be an object".to_owned()))?;
+
+    let root_title = non_empty_str(root_obj.get("title"));
+    let entries: Vec<&Map<String, Value>> = match root_obj.get("entries").and_then(Value::as_array)
+    {
+        Some(arr) if !arr.is_empty() => arr.iter().filter_map(Value::as_object).collect(),
+        _ => vec![root_obj],
+    };
+
+    if entries.is_empty() {
+        return Err(AppError::ExternalTool(
+            "yt-dlp returned no usable entries".to_owned(),
+        ));
+    }
+
+    let item_count = entries.len();
+    let entry = entries[0];
+    let title = root_title
+        .or_else(|| non_empty_str(entry.get("title")))
+        .or_else(|| non_empty_str(entry.get("id")));
+    let duration_seconds = entry
+        .get("duration")
+        .or_else(|| root_obj.get("duration"))
+        .and_then(Value::as_f64)
+        .filter(|d| d.is_finite() && *d > 0.0);
+    let thumbnail_url = non_empty_str(entry.get("thumbnail"))
+        .or_else(|| non_empty_str(root_obj.get("thumbnail")))
+        .filter(|u| is_http_url(u));
+
+    let raw_formats: Vec<&Map<String, Value>> = match entry.get("formats").and_then(Value::as_array)
+    {
+        Some(arr) if !arr.is_empty() => arr.iter().filter_map(Value::as_object).collect(),
+        _ => vec![entry],
+    };
+
+    let mut video_candidates: Vec<(FormatOption, bool, u8)> = Vec::new();
+    let mut audio_candidates: Vec<(FormatOption, bool, u8)> = Vec::new();
+    let mut seen_video_keys: HashMap<String, usize> = HashMap::new();
+    let mut seen_audio_keys: HashMap<String, usize> = HashMap::new();
+
+    for fmt in raw_formats {
+        if is_storyboard_or_ignored(fmt) {
+            continue;
+        }
+        let Some(format_id) = non_empty_str(fmt.get("format_id")) else {
+            continue;
+        };
+        let url_str = fmt.get("url").and_then(Value::as_str).unwrap_or("");
+        let has_json_frags = is_json_fragments_format(fmt);
+        if !has_json_frags && !is_http_url(url_str) {
+            continue;
+        }
+
+        let healthy = format_is_healthy(fmt);
+        let proto = non_empty_str(fmt.get("protocol"));
+        let proto_pref: u8 = if is_direct_format(fmt) {
+            2
+        } else if is_manifest_format(fmt) {
+            1
+        } else {
+            0
+        };
+
+        let raw_vcodec = non_empty_str(fmt.get("vcodec"));
+        let raw_acodec = non_empty_str(fmt.get("acodec"));
+        let v_present = is_present_codec(fmt.get("vcodec"));
+        let a_present = is_present_codec(fmt.get("acodec"));
+        let v_none = is_none_codec(fmt.get("vcodec"));
+        let a_none = is_none_codec(fmt.get("acodec"));
+
+        let ext = resolve_ext(
+            fmt,
+            url_str,
+            if v_none && a_present {
+                MediaKind::Audio
+            } else {
+                MediaKind::Video
+            },
+        );
+        if is_image_ext(&ext) && item_count > 1 {
+            continue;
+        }
+
+        let height = fmt.get("height").and_then(Value::as_u64).filter(|&h| h > 0);
+        let width = fmt.get("width").and_then(Value::as_u64).filter(|&w| w > 0);
+        let fps = fmt
+            .get("fps")
+            .and_then(Value::as_f64)
+            .filter(|f| f.is_finite() && *f > 0.0);
+        let tbr_kbps = fmt
+            .get("tbr")
+            .and_then(Value::as_f64)
+            .filter(|b| b.is_finite() && *b > 0.0);
+        let abr_kbps = fmt
+            .get("abr")
+            .and_then(Value::as_f64)
+            .filter(|b| b.is_finite() && *b > 0.0);
+        let filesize_bytes = fmt
+            .get("filesize")
+            .or_else(|| fmt.get("filesize_approx"))
+            .and_then(Value::as_u64)
+            .filter(|&s| s > 0);
+        let note = non_empty_str(fmt.get("format_note"));
+        let language = non_empty_str(fmt.get("language"));
+
+        let is_audio_only = (v_none && a_present) || (!v_present && !a_none && is_audio_ext(&ext));
+        let is_video = v_present || (!v_none && !a_present && !is_image_ext(&ext) && !is_audio_ext(&ext));
+
+        if is_image_ext(&ext) {
+            continue;
+        }
+
+        if is_video {
+            let has_audio = a_present;
+            let vcodec_short = raw_vcodec.as_deref().map(shorten_codec);
+            let acodec_short = if has_audio {
+                raw_acodec.as_deref().map(shorten_codec)
+            } else {
+                None
+            };
+            let label = build_video_option_label(height, filesize_bytes);
+            let option = FormatOption {
+                id: format_id,
+                label,
+                ext: ext.clone(),
+                height,
+                width,
+                fps,
+                vcodec: vcodec_short,
+                acodec: acodec_short,
+                tbr_kbps,
+                abr_kbps,
+                filesize_bytes,
+                has_video: true,
+                has_audio,
+                protocol: proto.clone(),
+                note: note.clone(),
+                language: language.clone(),
+                is_direct_fallback: false,
+            };
+
+            let dedup_key = match height {
+                Some(h) => format!("{h}p"),
+                None => "video".to_owned(),
+            };
+            let candidate_rank = (
+                healthy,
+                fps.map(|f| (f * 10.0).round() as u64).unwrap_or(0),
+                tbr_kbps.map(|t| t.round() as u64).unwrap_or(0),
+                proto_pref,
+                filesize_bytes.unwrap_or(0),
+            );
+            if let Some(&existing_idx) = seen_video_keys.get(&dedup_key) {
+                let (ref ex_opt, ex_healthy, ex_proto_pref) = video_candidates[existing_idx];
+                let existing_rank = (
+                    ex_healthy,
+                    ex_opt.fps.map(|f| (f * 10.0).round() as u64).unwrap_or(0),
+                    ex_opt.tbr_kbps.map(|t| t.round() as u64).unwrap_or(0),
+                    ex_proto_pref,
+                    ex_opt.filesize_bytes.unwrap_or(0),
+                );
+                if candidate_rank > existing_rank {
+                    video_candidates[existing_idx] = (option, healthy, proto_pref);
+                }
+            } else {
+                let idx = video_candidates.len();
+                seen_video_keys.insert(dedup_key, idx);
+                video_candidates.push((option, healthy, proto_pref));
+            }
+        } else if is_audio_only {
+            let acodec_short = raw_acodec.as_deref().map(shorten_codec);
+            let bitrate = abr_kbps.or(tbr_kbps);
+            let kbps_rounded = bitrate.map(|b| b.round() as u64);
+            let label = build_audio_option_label(kbps_rounded, filesize_bytes);
+            let option = FormatOption {
+                id: format_id,
+                label,
+                ext: ext.clone(),
+                height: None,
+                width: None,
+                fps: None,
+                vcodec: None,
+                acodec: acodec_short,
+                tbr_kbps,
+                abr_kbps: bitrate,
+                filesize_bytes,
+                has_video: false,
+                has_audio: true,
+                protocol: proto.clone(),
+                note: note.clone(),
+                language: language.clone(),
+                is_direct_fallback: false,
+            };
+
+            let dedup_key = match kbps_rounded {
+                Some(k) => format!("{k}kbps"),
+                None => "audio".to_owned(),
+            };
+            let candidate_rank = (
+                healthy,
+                bitrate.map(|b| (b * 10.0).round() as u64).unwrap_or(0),
+                proto_pref,
+                filesize_bytes.unwrap_or(0),
+            );
+            if let Some(&existing_idx) = seen_audio_keys.get(&dedup_key) {
+                let (ref ex_opt, ex_healthy, ex_proto_pref) = audio_candidates[existing_idx];
+                let existing_rank = (
+                    ex_healthy,
+                    ex_opt
+                        .abr_kbps
+                        .or(ex_opt.tbr_kbps)
+                        .map(|b| (b * 10.0).round() as u64)
+                        .unwrap_or(0),
+                    ex_proto_pref,
+                    ex_opt.filesize_bytes.unwrap_or(0),
+                );
+                if candidate_rank > existing_rank {
+                    audio_candidates[existing_idx] = (option, healthy, proto_pref);
+                }
+            } else {
+                let idx = audio_candidates.len();
+                seen_audio_keys.insert(dedup_key, idx);
+                audio_candidates.push((option, healthy, proto_pref));
+            }
+        }
+    }
+
+    video_candidates.sort_by(|a, b| {
+        let key = |item: &(FormatOption, bool, u8)| {
+            (
+                item.1,
+                item.0.height.unwrap_or(0),
+                item.0.fps.map(|f| (f * 10.0).round() as u64).unwrap_or(0),
+                item.0.tbr_kbps.map(|t| t.round() as u64).unwrap_or(0),
+                item.2,
+                item.0.filesize_bytes.unwrap_or(0),
+            )
+        };
+        key(b).cmp(&key(a))
+    });
+
+    audio_candidates.sort_by(|a, b| {
+        let key = |item: &(FormatOption, bool, u8)| {
+            (
+                item.1,
+                item.0
+                    .abr_kbps
+                    .or(item.0.tbr_kbps)
+                    .map(|t| t.round() as u64)
+                    .unwrap_or(0),
+                item.2,
+                item.0.filesize_bytes.unwrap_or(0),
+            )
+        };
+        key(b).cmp(&key(a))
+    });
+
+    let video_options: Vec<FormatOption> = video_candidates.into_iter().map(|(o, _, _)| o).collect();
+    let audio_options: Vec<FormatOption> = audio_candidates.into_iter().map(|(o, _, _)| o).collect();
+
+    let default_video_id = video_options.first().map(|o| o.id.clone());
+    let default_audio_id = audio_options.first().map(|o| o.id.clone());
+
+    let media_kind = if item_count > 1 {
+        MediaKind::Album
+    } else if !video_options.is_empty() {
+        MediaKind::Video
+    } else if !audio_options.is_empty() {
+        MediaKind::Audio
+    } else if entry_has_drm_formats(entry) {
+        return Err(AppError::ExternalTool(
+            "yt-dlp entry contains only DRM-protected formats".to_owned(),
+        ));
+    } else {
+        MediaKind::Image
+    };
+
+    Ok(InspectResult {
+        source_url: source_url.to_owned(),
+        platform: detect_platform(source_url),
+        media_kind,
+        title,
+        duration_seconds,
+        thumbnail_url,
+        video_options,
+        audio_options,
+        default_video_id,
+        default_audio_id,
+        item_count,
+    })
+}
+
+pub fn parse_ytdlp_json_with_selection(
+    source_url: &str,
+    raw_json: &str,
+    selection: &FormatSelection,
+) -> Result<ExtractionResult, AppError> {
+    let sel = selection.normalized();
+    if sel.is_default() {
+        return parse_ytdlp_json(source_url, raw_json);
+    }
+
+    let root: Value = serde_json::from_str(raw_json)
+        .map_err(|err| AppError::ExternalTool(format!("failed to parse yt-dlp JSON: {err}")))?;
+    let root_obj = root
+        .as_object()
+        .ok_or_else(|| AppError::ExternalTool("yt-dlp JSON root must be an object".to_owned()))?;
+
+    let root_title = non_empty_str(root_obj.get("title"));
+    let root_headers = extract_headers(root_obj.get("http_headers"));
+    let root_cookies = parse_cookies_field(root_obj.get("cookies"));
+    let root_available_at = extract_available_at(root_obj);
+
+    let entries: Vec<&Map<String, Value>> = match root_obj.get("entries").and_then(Value::as_array)
+    {
+        Some(arr) if !arr.is_empty() => arr.iter().filter_map(Value::as_object).collect(),
+        _ => vec![root_obj],
+    };
+    let Some(entry) = entries.first().copied() else {
+        return Err(AppError::ExternalTool(
+            "yt-dlp returned no usable entries".to_owned(),
+        ));
+    };
+
+    let entry_title = non_empty_str(entry.get("title"))
+        .or_else(|| root_title.clone())
+        .or_else(|| non_empty_str(entry.get("id")));
+    let entry_headers = merge_headers(&root_headers, entry.get("http_headers"));
+    let mut inherited_cookies: Vec<CookieItem> = root_cookies
+        .iter()
+        .filter(|c| !c.domain.trim().is_empty())
+        .cloned()
+        .collect();
+    inherited_cookies.extend(
+        parse_cookies_field(entry.get("cookies"))
+            .into_iter()
+            .filter(|c| !c.domain.trim().is_empty()),
+    );
+    let entry_avail = extract_available_at(entry).or(root_available_at);
+
+    let all_formats: Vec<&Map<String, Value>> = match entry.get("formats").and_then(Value::as_array)
+    {
+        Some(arr) if !arr.is_empty() => arr.iter().filter_map(Value::as_object).collect(),
+        _ => vec![entry],
+    };
+
+    let find_format = |id: &str| -> Option<&Map<String, Value>> {
+        all_formats
+            .iter()
+            .copied()
+            .find(|fmt| fmt.get("format_id").and_then(Value::as_str) == Some(id))
+            .or_else(|| {
+                (entry.get("format_id").and_then(Value::as_str) == Some(id)).then_some(entry)
+            })
+    };
+
+    let build_single = |fmt: &Map<String, Value>, kind: MediaKind, strip_audio: bool, forced_ext: &str| -> ExtractedMedia {
+        let avail = extract_available_at(fmt).or(entry_avail);
+        if is_json_fragments_format(fmt) {
+            let mut native =
+                build_ytdlp_native_item(fmt, &entry_title, &entry_headers, &inherited_cookies, avail);
+            native.output_ext = forced_ext.to_owned();
+            native.strip_audio = strip_audio;
+            return native;
+        }
+        match build_any_track(entry, fmt, kind, &entry_headers, &inherited_cookies) {
+            Some(primary) => ExtractedMedia {
+                kind,
+                title: entry_title.clone(),
+                filename_stem: String::new(),
+                primary,
+                audio: None,
+                output_ext: forced_ext.to_owned(),
+                available_at_epoch_secs: avail,
+                requires_ytdlp_downloader: false,
+                strip_audio,
+            },
+            None => {
+                let mut native = build_ytdlp_native_item(
+                    fmt,
+                    &entry_title,
+                    &entry_headers,
+                    &inherited_cookies,
+                    avail,
+                );
+                native.output_ext = forced_ext.to_owned();
+                native.strip_audio = strip_audio;
+                native
+            }
+        }
+    };
+
+    let item = match sel.download_mode {
+        DownloadMode::VideoOnly => {
+            let v_id = sel.video_format_id.as_deref().ok_or_else(|| {
+                AppError::BadRequest("video_format_id is required for video_only mode".to_owned())
+            })?;
+            let v_fmt = find_format(v_id).ok_or_else(|| {
+                AppError::BadRequest(format!("selected video format '{v_id}' is not available"))
+            })?;
+            let strip_audio = is_present_codec(v_fmt.get("acodec"));
+            build_single(v_fmt, MediaKind::Video, strip_audio, "mp4")
+        }
+        DownloadMode::AudioOnly => {
+            let a_id = sel.audio_format_id.as_deref().ok_or_else(|| {
+                AppError::BadRequest("audio_format_id is required for audio_only mode".to_owned())
+            })?;
+            let a_fmt = find_format(a_id).ok_or_else(|| {
+                AppError::BadRequest(format!("selected audio format '{a_id}' is not available"))
+            })?;
+            build_single(a_fmt, MediaKind::Audio, false, "mp3")
+        }
+        DownloadMode::Merged | DownloadMode::Auto => {
+            match (sel.video_format_id.as_deref(), sel.audio_format_id.as_deref()) {
+                (Some(v_id), Some(a_id)) => {
+                    let v_fmt = find_format(v_id).ok_or_else(|| {
+                        AppError::BadRequest(format!(
+                            "selected video format '{v_id}' is not available"
+                        ))
+                    })?;
+                    let a_fmt = find_format(a_id).ok_or_else(|| {
+                        AppError::BadRequest(format!(
+                            "selected audio format '{a_id}' is not available"
+                        ))
+                    })?;
+                    let avail = extract_available_at(v_fmt)
+                        .into_iter()
+                        .chain(extract_available_at(a_fmt))
+                        .chain(entry_avail)
+                        .max();
+
+                    if is_json_fragments_format(v_fmt) || is_json_fragments_format(a_fmt) {
+                        let mut native = build_ytdlp_native_item(
+                            v_fmt,
+                            &entry_title,
+                            &entry_headers,
+                            &inherited_cookies,
+                            avail,
+                        );
+                        native.output_ext = "mp4".to_owned();
+                        native
+                    } else if let (Some(primary), Some(audio)) = (
+                        build_any_track(
+                            entry,
+                            v_fmt,
+                            MediaKind::Video,
+                            &entry_headers,
+                            &inherited_cookies,
+                        ),
+                        build_any_track(
+                            entry,
+                            a_fmt,
+                            MediaKind::Audio,
+                            &entry_headers,
+                            &inherited_cookies,
+                        ),
+                    ) {
+                        ExtractedMedia {
+                            kind: MediaKind::Video,
+                            title: entry_title.clone(),
+                            filename_stem: String::new(),
+                            primary,
+                            audio: Some(audio),
+                            output_ext: "mp4".to_owned(),
+                            available_at_epoch_secs: avail,
+                            requires_ytdlp_downloader: false,
+                            strip_audio: false,
+                        }
+                    } else {
+                        let mut native = build_ytdlp_native_item(
+                            v_fmt,
+                            &entry_title,
+                            &entry_headers,
+                            &inherited_cookies,
+                            avail,
+                        );
+                        native.output_ext = "mp4".to_owned();
+                        native
+                    }
+                }
+                (Some(v_id), None) => {
+                    let v_fmt = find_format(v_id).ok_or_else(|| {
+                        AppError::BadRequest(format!(
+                            "selected video format '{v_id}' is not available"
+                        ))
+                    })?;
+                    build_single(v_fmt, MediaKind::Video, false, "mp4")
+                }
+                (None, Some(a_id)) => {
+                    let a_fmt = find_format(a_id).ok_or_else(|| {
+                        AppError::BadRequest(format!(
+                            "selected audio format '{a_id}' is not available"
+                        ))
+                    })?;
+                    build_single(a_fmt, MediaKind::Audio, false, "mp3")
+                }
+                (None, None) => return parse_ytdlp_json(source_url, raw_json),
+            }
+        }
+    };
+
+    let mut final_item = item;
+    let base_title = final_item.title.as_deref().unwrap_or("media");
+    final_item.filename_stem = sanitize_filename(base_title, MAX_STEM_LEN);
+    let media_kind = final_item.kind;
+
+    Ok(ExtractionResult {
+        platform: detect_platform(source_url),
+        lane: JobLane::Server,
+        media_kind,
+        title: entry_title.or(root_title),
+        items: vec![final_item],
+    })
+}
+
+fn shorten_codec(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((prefix, _)) = trimmed.split_once('.') {
+        prefix.to_ascii_lowercase()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+fn build_video_option_label(height: Option<u64>, _filesize_bytes: Option<u64>) -> String {
+    match height {
+        Some(h) => format!("{h}p"),
+        None => "Video".to_owned(),
+    }
+}
+
+fn build_audio_option_label(kbps: Option<u64>, _filesize_bytes: Option<u64>) -> String {
+    match kbps {
+        Some(k) => format!("{k} kbps"),
+        None => "Audio".to_owned(),
+    }
 }

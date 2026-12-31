@@ -22,10 +22,12 @@ use crate::signed_link::verify_link;
 use crate::zip_stream::stream_zip_archive_from_storage;
 use smf_core::core::error::AppError;
 use smf_core::core::manager::CreateJobInput;
+use smf_core::core::manager::InspectInput;
 use smf_core::core::models::Job;
 use smf_core::core::models::JobStatus;
 use smf_core::core::models::now_epoch_ms;
 use smf_core::core::zip_store::prepare_zip_entries_from_stored_files;
+use smf_core::extractors::InspectResult;
 use smf_core::storage::build_content_disposition_string;
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +90,14 @@ pub struct DownloadLinkResponse {
     pub expires_at_ms: i64,
     pub expires_in_seconds: u64,
     pub mode: &'static str,
+}
+
+pub async fn inspect_media(
+    State(state): State<AppState>,
+    Json(input): Json<InspectInput>,
+) -> Result<Json<InspectResult>, ApiError> {
+    let result = state.manager.inspect_url(input).await?;
+    Ok(Json(result))
 }
 
 pub async fn create_job(

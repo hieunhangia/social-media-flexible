@@ -131,6 +131,9 @@ pub fn decode_capture_payload(raw_input: &str) -> Result<CreateJobInput, AppErro
             Some(direct_items)
         },
         cookies: None,
+        video_format_id: None,
+        audio_format_id: None,
+        download_mode: None,
     })
 }
 
@@ -209,5 +212,8 @@ pub fn build_job_input_from_url(
         title: cleaned_title,
         direct_items: direct_item.map(|item| vec![item]),
         cookies: None,
+        video_format_id: None,
+        audio_format_id: None,
+        download_mode: None,
     })
 }

@@ -134,6 +134,7 @@ pub fn extract_direct(
             output_ext,
             available_at_epoch_secs: None,
             requires_ytdlp_downloader: false,
+            strip_audio: false,
         });
     }
 

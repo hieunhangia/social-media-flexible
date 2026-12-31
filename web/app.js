@@ -7,6 +7,7 @@ import {
   fetchJobArchiveLink,
   fetchJobFileLink,
   getStoredToken,
+  inspectMedia,
   listJobs,
   retryJob,
   setStoredToken,
@@ -40,6 +41,9 @@ const state = {
   reconnectAttempt: 0,
   reconnectTimer: null,
   inFlightActions: new Set(),
+  inspectResult: null,
+  inspecting: false,
+  submittingSelection: false,
 };
 
 const els = {
@@ -52,10 +56,23 @@ const els = {
   btnSaveToken: document.getElementById("btn-save-token"),
   downloadForm: document.getElementById("download-form"),
   inputUrl: document.getElementById("input-url"),
-  inputTitle: document.getElementById("input-title"),
   detectedPlatform: document.getElementById("detected-platform"),
   btnSubmit: document.getElementById("btn-submit"),
   formError: document.getElementById("form-error"),
+  inspectLoading: document.getElementById("inspect-loading"),
+  inspectPanel: document.getElementById("inspect-panel"),
+  inspectTitle: document.getElementById("inspect-title"),
+  inspectSubtitle: document.getElementById("inspect-subtitle"),
+  inspectPicker: document.getElementById("inspect-picker"),
+  selectVideo: document.getElementById("select-video"),
+  selectAudio: document.getElementById("select-audio"),
+  btnDlVideo: document.getElementById("btn-dl-video"),
+  btnDlAudio: document.getElementById("btn-dl-audio"),
+  btnDlMerged: document.getElementById("btn-dl-merged"),
+  inspectMergeHint: document.getElementById("inspect-merge-hint"),
+  inspectAlbumRow: document.getElementById("inspect-album-row"),
+  inspectAlbumText: document.getElementById("inspect-album-text"),
+  btnDlAlbum: document.getElementById("btn-dl-album"),
   btnRefresh: document.getElementById("btn-refresh"),
   jobsList: document.getElementById("jobs-list"),
   jobsEmpty: document.getElementById("jobs-empty"),
@@ -761,6 +778,187 @@ function renderJobs() {
   els.jobsList.appendChild(fragment);
 }
 
+function formatDurationClock(seconds) {
+  const num = Number(seconds);
+  if (!Number.isFinite(num) || num <= 0) return "";
+  const total = Math.floor(num);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+function renderInspectPanel() {
+  els.inspectLoading.hidden = !state.inspecting;
+
+  const result = state.inspectResult;
+  if (!result || state.inspecting) {
+    els.inspectPanel.hidden = true;
+    return;
+  }
+
+  els.inspectPanel.hidden = false;
+  const pLabel = platformLabel(result.platform || "unknown");
+  els.inspectTitle.textContent =
+    (typeof result.title === "string" && result.title.trim()) || displayUrl(result.source_url);
+
+  const videoOptions = Array.isArray(result.video_options) ? result.video_options : [];
+  const audioOptions = Array.isArray(result.audio_options) ? result.audio_options : [];
+  const parts = [];
+  if (pLabel) parts.push(pLabel);
+  const clock = formatDurationClock(result.duration_seconds);
+  if (clock) parts.push(clock);
+  if (videoOptions.length > 0) parts.push(`${videoOptions.length} chất lượng hình ảnh`);
+  if (audioOptions.length > 0) parts.push(`${audioOptions.length} chất lượng âm thanh`);
+  if (result.media_kind === "album" && result.item_count > 1) {
+    parts.push(`${result.item_count} tệp`);
+  }
+  els.inspectSubtitle.textContent = parts.join(" · ");
+
+  const hasAnyStream = videoOptions.length > 0 || audioOptions.length > 0;
+  els.inspectPicker.hidden = !hasAnyStream;
+
+  if (hasAnyStream) {
+    els.selectVideo.replaceChildren();
+    if (videoOptions.length > 0) {
+      for (const opt of videoOptions) {
+        const el = document.createElement("option");
+        el.value = opt.id;
+        el.textContent = opt.label || opt.id;
+        els.selectVideo.appendChild(el);
+      }
+      if (result.default_video_id) {
+        els.selectVideo.value = result.default_video_id;
+      }
+      els.selectVideo.disabled = state.submittingSelection;
+      els.btnDlVideo.disabled = state.submittingSelection;
+    } else {
+      const el = document.createElement("option");
+      el.value = "";
+      el.textContent = "Không có tùy chọn hình ảnh";
+      els.selectVideo.appendChild(el);
+      els.selectVideo.disabled = true;
+      els.btnDlVideo.disabled = true;
+    }
+
+    els.selectAudio.replaceChildren();
+    if (audioOptions.length > 0) {
+      for (const opt of audioOptions) {
+        const el = document.createElement("option");
+        el.value = opt.id;
+        el.textContent = opt.label || opt.id;
+        els.selectAudio.appendChild(el);
+      }
+      if (result.default_audio_id) {
+        els.selectAudio.value = result.default_audio_id;
+      }
+      els.selectAudio.disabled = state.submittingSelection;
+      els.btnDlAudio.disabled = state.submittingSelection;
+    } else {
+      const el = document.createElement("option");
+      el.value = "";
+      el.textContent = "Không có âm thanh riêng";
+      els.selectAudio.appendChild(el);
+      els.selectAudio.disabled = true;
+      els.btnDlAudio.disabled = true;
+    }
+
+    if (videoOptions.length > 0 && audioOptions.length > 0) {
+      els.btnDlMerged.disabled = state.submittingSelection;
+      els.inspectMergeHint.textContent = "Hình + tiếng";
+    } else if (videoOptions.length > 0) {
+      els.btnDlMerged.disabled = state.submittingSelection;
+      els.inspectMergeHint.textContent = "Bản đã chọn";
+    } else {
+      els.btnDlMerged.disabled = true;
+      els.inspectMergeHint.textContent = "Cần chọn hình";
+    }
+  }
+
+  const showAlbum = result.media_kind === "album" || (!hasAnyStream && result.media_kind === "image");
+  els.inspectAlbumRow.hidden = !showAlbum;
+  if (showAlbum) {
+    const count = Number(result.item_count) || 1;
+    els.inspectAlbumText.textContent =
+      count > 1
+        ? `Phát hiện album gồm ${count} tệp hình ảnh/media.`
+        : "Phát hiện nội dung hình ảnh.";
+    els.btnDlAlbum.disabled = state.submittingSelection;
+  }
+}
+
+function setInspectBusy(busy) {
+  state.submittingSelection = busy;
+  els.selectVideo.disabled = busy || !state.inspectResult?.video_options?.length;
+  els.selectAudio.disabled = busy || !state.inspectResult?.audio_options?.length;
+  els.btnDlVideo.disabled = busy || !state.inspectResult?.video_options?.length;
+  els.btnDlAudio.disabled = busy || !state.inspectResult?.audio_options?.length;
+  els.btnDlMerged.disabled = busy || !state.inspectResult?.video_options?.length;
+  els.btnDlAlbum.disabled = busy;
+}
+
+async function submitSelectedDownload(mode) {
+  const result = state.inspectResult;
+  if (!result || state.submittingSelection) return;
+  showFormError("");
+
+  if (!getStoredToken()) {
+    handleAuthFailure("Vui lòng nhập mã truy cập trước khi tải xuống.");
+    els.inputToken.focus();
+    return;
+  }
+
+  const title = result.title || undefined;
+  const videoId = els.selectVideo.value || undefined;
+  const audioId = els.selectAudio.value || undefined;
+
+  const payload = {
+    source_url: result.source_url,
+    title,
+    download_mode: mode,
+  };
+  if (mode === "video_only") {
+    if (!videoId) return;
+    payload.video_format_id = videoId;
+  } else if (mode === "audio_only") {
+    if (!audioId) return;
+    payload.audio_format_id = audioId;
+  } else if (mode === "merged") {
+    if (!videoId) return;
+    payload.video_format_id = videoId;
+    if (audioId) payload.audio_format_id = audioId;
+  }
+
+  setInspectBusy(true);
+  try {
+    const job = await createJob(getStoredToken(), payload);
+    if (job?.id) {
+      state.jobsById.set(job.id, job);
+      renderJobs();
+    }
+    const toastMsg =
+      mode === "video_only"
+        ? "Đã thêm bản chỉ video vào danh sách tải."
+        : mode === "audio_only"
+          ? "Đã thêm bản chỉ âm thanh vào danh sách tải."
+          : mode === "auto"
+            ? "Đã thêm album vào danh sách tải."
+            : "Đã thêm bản ghép đã chọn vào danh sách tải.";
+    showToast(toastMsg, "ok");
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      handleAuthFailure(formatClientError(err));
+      return;
+    }
+    showFormError(
+      formatClientError(err, "Không thể gửi yêu cầu tải lúc này. Vui lòng thử lại."),
+    );
+  } finally {
+    setInspectBusy(false);
+  }
+}
+
 function bindEvents() {
   els.btnSettings.addEventListener("click", () => {
     setSettingsOpen(els.settingsPanel.hidden);
@@ -795,13 +993,27 @@ function bindEvents() {
     if (!els.formError.hidden) showFormError("");
   });
 
+  els.btnDlVideo.addEventListener("click", () => {
+    void submitSelectedDownload("video_only");
+  });
+
+  els.btnDlAudio.addEventListener("click", () => {
+    void submitSelectedDownload("audio_only");
+  });
+
+  els.btnDlMerged.addEventListener("click", () => {
+    void submitSelectedDownload("merged");
+  });
+
+  els.btnDlAlbum.addEventListener("click", () => {
+    void submitSelectedDownload("auto");
+  });
+
   els.downloadForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     showFormError("");
 
     const sourceUrl = els.inputUrl.value.trim();
-    const title = els.inputTitle.value.trim();
-
     if (!isSafeHttpUrl(sourceUrl)) {
       showFormError("Vui lòng dán một đường dẫn hợp lệ (bắt đầu bằng http:// hoặc https://).");
       els.inputUrl.focus();
@@ -809,38 +1021,34 @@ function bindEvents() {
     }
 
     if (!getStoredToken()) {
-      handleAuthFailure("Vui lòng nhập mã truy cập trước khi tải xuống.");
+      handleAuthFailure("Vui lòng nhập mã truy cập trước khi kiểm tra link.");
       els.inputToken.focus();
       return;
     }
 
+    state.inspecting = true;
+    state.inspectResult = null;
+    renderInspectPanel();
+
     els.btnSubmit.disabled = true;
     const originalLabel = els.btnSubmit.textContent;
-    els.btnSubmit.textContent = "Đang gửi...";
+    els.btnSubmit.textContent = "Đang kiểm tra...";
     try {
-      const job = await createJob(getStoredToken(), {
-        source_url: sourceUrl,
-        title: title || undefined,
-      });
-      if (job?.id) {
-        state.jobsById.set(job.id, job);
-        renderJobs();
-      }
-      els.inputUrl.value = "";
-      els.inputTitle.value = "";
-      updatePlatformPill();
-      showToast("Đã thêm vào danh sách tải.", "ok");
+      const result = await inspectMedia(getStoredToken(), { source_url: sourceUrl });
+      state.inspectResult = result;
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         handleAuthFailure(formatClientError(err));
         return;
       }
       showFormError(
-        formatClientError(err, "Không thể gửi yêu cầu tải lúc này. Vui lòng thử lại."),
+        formatClientError(err, "Không thể kiểm tra các tùy chọn chất lượng cho đường dẫn này."),
       );
     } finally {
+      state.inspecting = false;
       els.btnSubmit.disabled = false;
       els.btnSubmit.textContent = originalLabel;
+      renderInspectPanel();
     }
   });
 
