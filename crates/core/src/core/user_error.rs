@@ -139,6 +139,20 @@ impl UserErrorKind {
             Self::Unknown => "unknown",
         }
     }
+
+    pub fn requires_cookie(self) -> bool {
+        matches!(
+            self,
+            Self::PrivateOrLoginRequired
+                | Self::FacebookPrivateOrLogin
+                | Self::TiktokPrivateOrLogin
+                | Self::InstagramLoginOrRateLimit
+                | Self::YoutubePrivate
+                | Self::YoutubeAgeRestricted
+                | Self::YoutubeBotCheck
+                | Self::AgeRestricted
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -146,6 +160,7 @@ pub struct UserError {
     pub kind: UserErrorKind,
     pub code: &'static str,
     pub message: String,
+    pub requires_cookie: bool,
 }
 
 impl UserError {
@@ -154,6 +169,7 @@ impl UserError {
             kind,
             code: kind.code(),
             message: message.into(),
+            requires_cookie: kind.requires_cookie(),
         }
     }
 
@@ -1676,6 +1692,39 @@ mod tests {
                 UserErrorKind::UpstreamServerError,
                 "platform={platform:?}"
             );
+        }
+    }
+
+    #[test]
+    fn requires_cookie_matches_only_login_and_bot_check_errors() {
+        for kind in [
+            UserErrorKind::PrivateOrLoginRequired,
+            UserErrorKind::FacebookPrivateOrLogin,
+            UserErrorKind::TiktokPrivateOrLogin,
+            UserErrorKind::InstagramLoginOrRateLimit,
+            UserErrorKind::YoutubePrivate,
+            UserErrorKind::YoutubeAgeRestricted,
+            UserErrorKind::YoutubeBotCheck,
+            UserErrorKind::AgeRestricted,
+        ] {
+            assert!(kind.requires_cookie(), "expected true for {kind:?}");
+        }
+
+        for kind in [
+            UserErrorKind::YoutubeMembersOnly,
+            UserErrorKind::YoutubeUnavailable,
+            UserErrorKind::YoutubeGeoBlocked,
+            UserErrorKind::TiktokRegionLocked,
+            UserErrorKind::TiktokIpBlocked,
+            UserErrorKind::InvalidCookiesConfig,
+            UserErrorKind::DrmProtected,
+            UserErrorKind::ContentNotFound,
+            UserErrorKind::RateLimited,
+            UserErrorKind::NetworkError,
+            UserErrorKind::ToolMissing,
+            UserErrorKind::Unknown,
+        ] {
+            assert!(!kind.requires_cookie(), "expected false for {kind:?}");
         }
     }
 }

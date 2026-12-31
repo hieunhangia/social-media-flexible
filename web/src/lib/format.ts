@@ -1,4 +1,15 @@
-export function formatBytes(bytes) {
+import type { ApiJob, JobStatus, Platform } from "../types/api.ts";
+
+export const ACTIVE_STATUSES: ReadonlySet<JobStatus> = new Set([
+  "queued",
+  "extracting",
+  "downloading",
+  "remuxing",
+]);
+
+export const RETRYABLE_STATUSES: ReadonlySet<JobStatus> = new Set(["failed", "canceled"]);
+
+export function formatBytes(bytes: number | null | undefined): string {
   const num = Number(bytes);
   if (!Number.isFinite(num) || num <= 0) {
     return "0 B";
@@ -17,7 +28,7 @@ export function formatBytes(bytes) {
   return `${formatted} ${units[unitIdx]}`;
 }
 
-export function formatSpeed(bps) {
+export function formatSpeed(bps: number | null | undefined): string {
   const num = Number(bps);
   if (!Number.isFinite(num) || num <= 0) {
     return "";
@@ -25,12 +36,23 @@ export function formatSpeed(bps) {
   return `${formatBytes(num)}/s`;
 }
 
-export function formatRelativeTime(epochMs) {
+export function formatDurationClock(seconds: number | null | undefined): string {
+  const num = Number(seconds);
+  if (!Number.isFinite(num) || num <= 0) return "";
+  const total = Math.floor(num);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+export function formatRelativeTime(epochMs: number | null | undefined, nowMs = Date.now()): string {
   const ts = Number(epochMs);
   if (!Number.isFinite(ts) || ts <= 0) {
     return "";
   }
-  const diffSec = Math.floor((Date.now() - ts) / 1000);
+  const diffSec = Math.floor((nowMs - ts) / 1000);
   if (diffSec < 10) return "Vừa xong";
   if (diffSec < 60) return `${diffSec} giây trước`;
   const diffMin = Math.floor(diffSec / 60);
@@ -42,29 +64,21 @@ export function formatRelativeTime(epochMs) {
   return new Date(ts).toLocaleDateString("vi-VN");
 }
 
-export function formatDurationSeconds(seconds) {
-  const num = Number(seconds);
-  if (!Number.isFinite(num) || num <= 0) {
-    return "";
-  }
-  const total = Math.floor(num);
-  if (total < 60) return `${total} giây`;
-  if (total % 3600 === 0) return `${total / 3600} giờ`;
-  if (total < 3600) {
-    const mins = Math.floor(total / 60);
-    return `${mins} phút`;
-  }
-  const hours = Math.floor(total / 3600);
-  const mins = Math.floor((total % 3600) / 60);
-  return mins > 0 ? `${hours} giờ ${mins} phút` : `${hours} giờ`;
+export interface ExpiryCountdown {
+  text: string;
+  expired: boolean;
+  urgent: boolean;
 }
 
-export function formatExpiryCountdown(expiresAtMs) {
+export function formatExpiryCountdown(
+  expiresAtMs: number | null | undefined,
+  nowMs = Date.now(),
+): ExpiryCountdown {
   const ts = Number(expiresAtMs);
   if (!Number.isFinite(ts) || ts <= 0) {
     return { text: "", expired: false, urgent: false };
   }
-  const diffMs = ts - Date.now();
+  const diffMs = ts - nowMs;
   if (diffMs <= 0) {
     return { text: "Đã hết hạn", expired: true, urgent: false };
   }
@@ -83,11 +97,11 @@ export function formatExpiryCountdown(expiresAtMs) {
   return { text, expired: false, urgent };
 }
 
-function matchesDomain(host, domain) {
+function matchesDomain(host: string, domain: string): boolean {
   return host === domain || host.endsWith(`.${domain}`);
 }
 
-export function detectPlatformClient(url) {
+export function detectPlatformClient(url: string | null | undefined): Platform {
   if (typeof url !== "string") {
     return "unknown";
   }
@@ -131,18 +145,20 @@ export function detectPlatformClient(url) {
   return "unknown";
 }
 
-const PLATFORM_LABELS = Object.freeze({
+const PLATFORM_LABELS: Readonly<Record<Platform, string>> = {
   facebook: "Facebook",
   instagram: "Instagram",
   tiktok: "TikTok",
   youtube: "YouTube",
-});
+  unknown: "",
+};
 
-export function platformLabel(platform) {
-  return PLATFORM_LABELS[platform] || "";
+export function platformLabel(platform: Platform | string | null | undefined): string {
+  if (!platform) return "";
+  return PLATFORM_LABELS[platform as Platform] || "";
 }
 
-export function isSafeHttpUrl(url) {
+export function isSafeHttpUrl(url: unknown): url is string {
   if (typeof url !== "string") {
     return false;
   }
@@ -158,7 +174,7 @@ export function isSafeHttpUrl(url) {
   }
 }
 
-export function displayUrl(url) {
+export function displayUrl(url: string | null | undefined): string {
   if (!isSafeHttpUrl(url)) {
     return typeof url === "string" ? url : "";
   }
@@ -172,7 +188,7 @@ export function displayUrl(url) {
   }
 }
 
-const STATUS_LABELS = Object.freeze({
+const STATUS_LABELS: Readonly<Record<JobStatus, string>> = {
   queued: "Đang chờ",
   extracting: "Đang chuẩn bị",
   downloading: "Đang tải",
@@ -180,13 +196,14 @@ const STATUS_LABELS = Object.freeze({
   completed: "Đã xong",
   failed: "Không thành công",
   canceled: "Đã hủy",
-});
+};
 
-export function statusLabel(status) {
-  return STATUS_LABELS[status] || "Không rõ";
+export function statusLabel(status: JobStatus | string | null | undefined): string {
+  if (!status) return "Không rõ";
+  return STATUS_LABELS[status as JobStatus] || "Không rõ";
 }
 
-export function friendlyFileType(contentType, filename = "") {
+export function friendlyFileType(contentType: string | null | undefined, filename = ""): string {
   const mime = typeof contentType === "string" ? contentType.toLowerCase() : "";
   if (mime.startsWith("video/")) return "Video";
   if (mime.startsWith("image/")) return "Hình ảnh";
@@ -203,57 +220,50 @@ export function friendlyFileType(contentType, filename = "") {
   return "Tệp tin";
 }
 
-export const LOGIN_REQUIRED_ERROR_CODES = Object.freeze([
-  "private_or_login_required",
-  "facebook_private_or_login",
-  "tiktok_private_or_login",
-  "instagram_login_or_rate_limit",
-  "youtube_private",
-  "youtube_age_restricted",
-  "youtube_bot_check",
-  "age_restricted",
-]);
-
-const LOGIN_REQUIRED_ERROR_SET = new Set(LOGIN_REQUIRED_ERROR_CODES);
-
-export function isLoginRequiredErrorCode(code) {
-  return typeof code === "string" && LOGIN_REQUIRED_ERROR_SET.has(code);
-}
-
-export function formatJobError(job) {
+export function formatJobError(job: Partial<ApiJob> | null | undefined): string {
   if (typeof job?.user_error_message === "string" && job.user_error_message.trim()) {
     return job.user_error_message.trim();
   }
   return "Chưa thể tải nội dung này lúc này. Bạn hãy thử lại hoặc kiểm tra lại đường dẫn.";
 }
 
-export function formatClientError(err, fallbackMessage = "Đã xảy ra lỗi. Vui lòng thử lại.") {
-  if (typeof err?.userMessage === "string" && err.userMessage.trim()) {
-    return err.userMessage.trim();
-  }
+interface ClientErrorShape {
+  status?: number;
+  code?: string;
+  userMessage?: string | null;
+}
+
+export function formatClientError(
+  err: unknown,
+  fallbackMessage = "Đã xảy ra lỗi. Vui lòng thử lại.",
+): string {
   if (err && typeof err === "object") {
-    if (err.status === 0 || err.code === "network_error") {
+    const shaped = err as ClientErrorShape;
+    if (typeof shaped.userMessage === "string" && shaped.userMessage.trim()) {
+      return shaped.userMessage.trim();
+    }
+    if (shaped.status === 0 || shaped.code === "network_error") {
       return "Không thể kết nối tới máy chủ. Vui lòng kiểm tra mạng và thử lại.";
     }
-    if (err.status === 401) {
+    if (shaped.status === 401) {
       return "Mã truy cập chưa đúng. Vui lòng kiểm tra và nhập lại.";
     }
-    if (err.status === 404) {
+    if (shaped.status === 404) {
       return "Không tìm thấy nội dung hoặc tác vụ yêu cầu.";
     }
-    if (err.status === 410) {
+    if (shaped.status === 410) {
       return "Tệp này đã hết thời gian lưu và được dọn dẹp.";
     }
-    if (err.status === 413) {
+    if (shaped.status === 413) {
       return "Yêu cầu gửi lên quá lớn. Vui lòng chọn ít mục hơn rồi thử lại.";
     }
-    if (err.status === 429) {
+    if (shaped.status === 429) {
       return "Bạn thao tác hơi nhanh. Vui lòng đợi một lát rồi thử lại.";
     }
-    if (err.status === 502 || err.status === 503 || err.status === 504) {
+    if (shaped.status === 502 || shaped.status === 503 || shaped.status === 504) {
       return "Máy chủ đang quá tải hoặc gặp sự cố tạm thời. Vui lòng thử lại sau ít phút.";
     }
-    if (typeof err.status === "number" && err.status >= 500) {
+    if (typeof shaped.status === "number" && shaped.status >= 500) {
       return "Máy chủ đang gặp sự cố. Vui lòng thử lại sau.";
     }
   }

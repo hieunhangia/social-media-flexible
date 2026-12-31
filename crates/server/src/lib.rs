@@ -25,8 +25,12 @@ use tower_http::trace::TraceLayer;
 
 use crate::api::state::AppState;
 
+const CACHE_NO_CACHE: &str = "no-cache";
+const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
+const CACHE_FAVICON: &str = "public, max-age=86400";
+
 #[derive(RustEmbed)]
-#[folder = "../../web/"]
+#[folder = "../../web/dist/"]
 struct WebAssets;
 
 #[derive(Serialize)]
@@ -38,17 +42,20 @@ async fn health() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
 }
 
-async fn index_handler(headers: HeaderMap) -> Response {
-    serve_asset("index.html", &headers)
+async fn spa_index_handler(headers: HeaderMap) -> Response {
+    serve_asset("index.html", CACHE_NO_CACHE, &headers)
 }
 
-async fn capture_handler(headers: HeaderMap) -> Response {
-    serve_asset("capture.html", &headers)
-}
-
-async fn static_handler(Path(path): Path<String>, headers: HeaderMap) -> Response {
+async fn hashed_asset_handler(Path(path): Path<String>, headers: HeaderMap) -> Response {
     let trimmed = path.trim_start_matches('/');
-    serve_asset(trimmed, &headers)
+    if trimmed.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    serve_asset(&format!("assets/{trimmed}"), CACHE_IMMUTABLE, &headers)
+}
+
+async fn favicon_handler(headers: HeaderMap) -> Response {
+    serve_asset("favicon.svg", CACHE_FAVICON, &headers)
 }
 
 fn format_etag(hash: [u8; 32]) -> String {
@@ -79,7 +86,7 @@ fn etag_matches(req_headers: &HeaderMap, etag: &str) -> bool {
     })
 }
 
-fn serve_asset(path: &str, req_headers: &HeaderMap) -> Response {
+fn serve_asset(path: &str, cache_control: &'static str, req_headers: &HeaderMap) -> Response {
     match WebAssets::get(path) {
         Some(file) => {
             let etag = format_etag(file.metadata.sha256_hash());
@@ -87,7 +94,7 @@ fn serve_asset(path: &str, req_headers: &HeaderMap) -> Response {
                 return (
                     StatusCode::NOT_MODIFIED,
                     [
-                        (header::CACHE_CONTROL, "no-cache"),
+                        (header::CACHE_CONTROL, cache_control),
                         (header::ETAG, etag.as_str()),
                     ],
                 )
@@ -97,7 +104,7 @@ fn serve_asset(path: &str, req_headers: &HeaderMap) -> Response {
             (
                 [
                     (header::CONTENT_TYPE, mime.as_ref()),
-                    (header::CACHE_CONTROL, "no-cache"),
+                    (header::CACHE_CONTROL, cache_control),
                     (header::ETAG, etag.as_str()),
                 ],
                 file.data,
@@ -145,9 +152,10 @@ pub fn build_router(state: AppState) -> Router {
             get(api::jobs::download_signed_file),
         )
         .route("/dl/archive/{id}", get(api::jobs::download_signed_archive))
-        .route("/", get(index_handler))
-        .route("/capture", get(capture_handler))
-        .route("/static/{*path}", get(static_handler))
+        .route("/", get(spa_index_handler))
+        .route("/capture", get(spa_index_handler))
+        .route("/favicon.svg", get(favicon_handler))
+        .route("/assets/{*path}", get(hashed_asset_handler))
         .merge(protected_api)
         .with_state(state)
         .layer(api::auth::build_cors_layer(allowed_origins))

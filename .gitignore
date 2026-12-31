@@ -2,6 +2,10 @@
 /target/
 /dist/
 
+# Web frontend (React + Vite)
+web/node_modules/
+web/dist/
+
 # Env & local runtime data
 .env
 data/

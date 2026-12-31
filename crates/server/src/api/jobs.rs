@@ -27,6 +27,7 @@ use smf_core::core::models::DirectMediaItem;
 use smf_core::core::models::DownloadMode;
 use smf_core::core::models::Job;
 use smf_core::core::models::JobStatus;
+use smf_core::core::models::detect_platform;
 use smf_core::core::models::now_epoch_ms;
 use smf_core::core::zip_store::prepare_zip_entries_from_stored_files;
 use smf_core::extractors::CookieItem;
@@ -77,24 +78,30 @@ pub struct ApiJob {
     pub job: Job,
     pub error_code: Option<&'static str>,
     pub user_error_message: Option<String>,
+    pub requires_cookie: bool,
 }
 
 impl From<Job> for ApiJob {
     fn from(job: Job) -> Self {
-        let (error_code, user_error_message) = if job.status == JobStatus::Failed {
+        let (error_code, user_error_message, requires_cookie) = if job.status == JobStatus::Failed {
             let user_err = smf_core::format_job_error(
                 job.platform,
                 job.error_message.as_deref(),
                 smf_core::ClientSurface::Web,
             );
-            (Some(user_err.code), Some(user_err.message))
+            (
+                Some(user_err.code),
+                Some(user_err.message),
+                user_err.requires_cookie,
+            )
         } else {
-            (None, None)
+            (None, None, false)
         };
         Self {
             job,
             error_code,
             user_error_message,
+            requires_cookie,
         }
     }
 }
@@ -124,19 +131,24 @@ pub struct DownloadLinkResponse {
     pub size_bytes: u64,
     pub expires_at_ms: i64,
     pub expires_in_seconds: u64,
-    pub mode: &'static str,
 }
 
 pub async fn inspect_media(
     State(state): State<AppState>,
     Json(req): Json<InspectRequest>,
 ) -> Result<Json<InspectResult>, ApiError> {
-    let cookies = decode_optional_cookie_code(req.cookie_code.as_deref())?;
+    let platform = detect_platform(&req.source_url);
+    let cookies = decode_optional_cookie_code(req.cookie_code.as_deref())
+        .map_err(|err| ApiError::with_platform(err, platform))?;
     let input = InspectInput {
         source_url: req.source_url,
         cookies,
     };
-    let result = state.manager.inspect_url(input).await?;
+    let result = state
+        .manager
+        .inspect_url(input)
+        .await
+        .map_err(|err| ApiError::with_platform(err, platform))?;
     Ok(Json(result))
 }
 
@@ -144,7 +156,9 @@ pub async fn create_job(
     State(state): State<AppState>,
     Json(req): Json<CreateJobRequest>,
 ) -> Result<(StatusCode, Json<ApiJob>), ApiError> {
-    let cookies = decode_optional_cookie_code(req.cookie_code.as_deref())?;
+    let platform = detect_platform(&req.source_url);
+    let cookies = decode_optional_cookie_code(req.cookie_code.as_deref())
+        .map_err(|err| ApiError::with_platform(err, platform))?;
     let input = CreateJobInput {
         source_url: req.source_url,
         title: req.title,
@@ -154,7 +168,11 @@ pub async fn create_job(
         audio_format_id: req.audio_format_id,
         download_mode: req.download_mode,
     };
-    let job = state.manager.submit_job(input).await?;
+    let job = state
+        .manager
+        .submit_job(input)
+        .await
+        .map_err(|err| ApiError::with_platform(err, platform))?;
     Ok((StatusCode::CREATED, Json(ApiJob::from(job))))
 }
 
@@ -238,7 +256,6 @@ pub async fn get_job_file_link(
         size_bytes: file.size_bytes,
         expires_at_ms,
         expires_in_seconds: remaining_secs,
-        mode: "signed_local",
     }))
 }
 
@@ -272,7 +289,6 @@ pub async fn get_job_archive_link(
         size_bytes: content_length,
         expires_at_ms,
         expires_in_seconds: remaining_secs,
-        mode: "signed_local",
     }))
 }
 

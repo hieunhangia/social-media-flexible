@@ -3,7 +3,7 @@
 Công cụ tải video và ảnh tốc độ cao từ YouTube, Facebook, Instagram, TikTok và các luồng HLS/DASH. Mã nguồn được tổ chức thành **Cargo workspace 3 crate dùng chung 100% engine tải lõi**:
 
 - **`crates/core` (`smf-core`)**: Toàn bộ engine dùng chung — HLS 12-luồng pipe trực tiếp vào `ffmpeg` (không `.segments.ts`, không pass 2 `+faststart`), bộ tải đa luồng 8 kết nối, trình trích xuất `yt-dlp` / `gallery-dl` / `deno`, giải mã mã `smf1:...` từ extension, SQLite, và `LocalFileStorage` atomic `rename()`. Không chứa mã xác thực, HTTP server hay GUI.
-- **`crates/server` (`smf-server`, bin `social-media-flexible`)**: Bản triển khai Docker Compose / VPS (1 container duy nhất), có xác thực `API_TOKEN`, CORS, link tải ký số HMAC hết hạn 1 giờ, Web UI nhúng sẵn (`web/`).
+- **`crates/server` (`smf-server`, bin `social-media-flexible`)**: Bản triển khai Docker Compose / VPS (1 container duy nhất), có xác thực `API_TOKEN`, CORS, link tải ký số HMAC hết hạn 1 giờ, nhúng sẵn SPA React/TypeScript (`web/dist/`).
 - **`crates/desktop` (`smf-desktop`, bin `social-media-flexible`)**: Ứng dụng cửa sổ native siêu nhẹ cho **Linux (Wayland & X11)** và **Windows**, dựng bằng `iced 0.14` (`tiny-skia` software renderer, không cần GPU driver / WebView nặng). **Không có logic API key hay bảo mật** — mở file là dùng ngay (portable hoàn toàn), lưu toàn bộ dữ liệu vào thư mục `data/` cạnh file chạy và tải trực tiếp từ CDN (0 độ trễ chặng VPS).
 
 ## Ứng dụng Desktop native (`social-media-flexible` — Wayland / X11 / Windows)
@@ -87,12 +87,24 @@ node scripts/build-extension.mjs
 - **Chrome / Edge / Brave / Chromium (MV3):** `chrome://extensions` → **Developer mode** → **Load unpacked** → `dist/chromium/`.
 - **Firefox (128+):** `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** → `dist/firefox/manifest.json`.
 
+## Phát triển Web UI (React + TypeScript + Vite)
+
+```bash
+npm --prefix web ci
+npm --prefix web run dev        # Chạy dev server (proxy /api, /api/ws, /dl -> http://127.0.0.1:8787)
+npm --prefix web run typecheck  # Kiểm tra TypeScript strict
+npm --prefix web run test       # Chạy Vitest unit & component tests
+npm --prefix web run build      # Build production vào web/dist/ (bắt buộc trước khi build smf-server)
+```
+
 ## Chạy kiểm thử
 
 ```bash
+npm --prefix web run typecheck
+npm --prefix web run test
+npm --prefix web run build
 cargo test --offline --locked -p smf-core -p smf-server
 cargo test --offline --locked -p smf-desktop
-cargo clippy --all-targets --offline --locked -p smf-core -p smf-server -- -D warnings
-cargo clippy --all-targets --offline --locked -p smf-desktop -- -D warnings
+cargo clippy --all-targets --offline --locked -p smf-core -p smf-server -p smf-desktop -- -D warnings
 node --test extension/*.test.mjs
 ```

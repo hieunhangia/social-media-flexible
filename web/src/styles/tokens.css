@@ -1,0 +1,47 @@
+:root {
+  color-scheme: light;
+  --bg: #f7f6f3;
+  --surface: #ffffff;
+  --surface-subtle: #f4f3ee;
+  --surface-input: #faf9f6;
+  --border: #e6e4dd;
+  --border-strong: #d4d1c7;
+  --text: #18181b;
+  --text-secondary: #52525b;
+  --muted: #71717a;
+
+  --primary: #18181b;
+  --primary-hover: #27272a;
+  --primary-text: #ffffff;
+
+  --ok: #15803d;
+  --ok-dot: #16a34a;
+  --ok-bg: #f0fdf4;
+  --ok-border: #bbf7d0;
+
+  --info: #1d4ed8;
+  --info-dot: #2563eb;
+  --info-bg: #eff6ff;
+  --info-border: #bfdbfe;
+
+  --warn: #b45309;
+  --warn-dot: #d97706;
+  --warn-bg: #fffbeb;
+  --warn-border: #fde68a;
+
+  --err: #b91c1c;
+  --err-dot: #dc2626;
+  --err-bg: #fef2f2;
+  --err-border: #fecaca;
+
+  --neutral-bg: #f4f4f5;
+  --neutral-border: #e4e4e7;
+
+  --radius-lg: 20px;
+  --radius-md: 12px;
+  --radius-sm: 9px;
+  --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.04), 0 10px 28px -12px rgba(24, 24, 27, 0.07);
+  --shadow-soft: 0 1px 2px rgba(24, 24, 27, 0.03), 0 4px 14px -8px rgba(24, 24, 27, 0.06);
+  --shadow-toast: 0 12px 32px -8px rgba(24, 24, 27, 0.22);
+  --ring: 0 0 0 3px rgba(24, 24, 27, 0.1);
+}

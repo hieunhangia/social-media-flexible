@@ -6,17 +6,6 @@ import test from "node:test";
 
 import { buildExtension, buildManifestForTarget } from "../scripts/build-extension.mjs";
 import {
-  buildCreateJobBody,
-  decodeCaptureHash,
-  summarizeCaptureMedia,
-} from "../web/capture-payload.js";
-import {
-  detectPlatformClient,
-  formatClientError,
-  formatJobError,
-  isLoginRequiredErrorCode,
-} from "../web/format.js";
-import {
   CAPTURE_BASE_URL,
   COOKIE_CODE_PREFIX,
   DESKTOP_CODE_PREFIX,
@@ -108,7 +97,7 @@ test("buildCapturePayload validates URLs, sanitizes items, and caps at MAX_REDIR
   assert.equal(payload.items[0].url, "https://cdn.example.com/img_0.jpg");
 });
 
-test("end-to-end interop: buildCaptureRedirectUrl -> decodeCaptureHash -> summarize -> buildCreateJobBody", () => {
+test("buildCaptureRedirectUrl encodes valid #payload contract for /capture SPA", () => {
   // 1. Direct MP4 + DASH pair + HLS stream
   const redirectUrl = buildCaptureRedirectUrl({
     sourceUrl: "https://www.facebook.com/reel/999",
@@ -136,39 +125,17 @@ test("end-to-end interop: buildCaptureRedirectUrl -> decodeCaptureHash -> summar
 
   assert.ok(redirectUrl.startsWith(`${CAPTURE_BASE_URL}#payload=`));
   const hash = new URL(redirectUrl).hash;
-  const decoded = decodeCaptureHash(hash);
-  assert.equal(decoded.ok, true);
-  assert.equal(decoded.payload.platform, "facebook");
-  assert.equal(decoded.payload.items[0].audio_url, "https://video.fbcdn.net/a128.m4a");
-  assert.equal(decoded.payload.items[1].delivery, "manifest_ffmpeg");
-
-  const summary = summarizeCaptureMedia(decoded.payload);
-  assert.equal(summary.lane, "direct");
-  assert.equal(summary.hasManifest, true);
-  assert.equal(summary.hasDashAudio, true);
-  assert.equal(summary.totalKnownBytes, 12_500_000);
-
-  const jobBody = buildCreateJobBody(decoded.payload, {
-    titleOverride: "Custom Title",
-    selectedIndices: [0],
-  });
-  assert.deepEqual(jobBody, {
-    source_url: "https://www.facebook.com/reel/999",
-    title: "Custom Title",
-    direct_items: [
-      {
-        url: "https://video.fbcdn.net/v1080.mp4",
-        audio_url: "https://video.fbcdn.net/a128.m4a",
-        filename_hint: null,
-        media_kind: "video",
-        delivery: "direct_http",
-        headers: {
-          Referer: "https://www.facebook.com/reel/999",
-          Origin: "https://www.facebook.com",
-        },
-      },
-    ],
-  });
+  const encoded = new URLSearchParams(hash.slice(1)).get("payload");
+  assert.ok(encoded && /^[A-Za-z0-9\-_]+$/.test(encoded));
+  const parsed = JSON.parse(decodeBase64Url(encoded));
+  assert.equal(parsed.source_url, "https://www.facebook.com/reel/999");
+  assert.equal(parsed.title, "Reel Hay Nhất 2026");
+  assert.equal(parsed.platform, "facebook");
+  assert.equal(parsed.items.length, 2);
+  assert.equal(parsed.items[0].audio_url, "https://video.fbcdn.net/a128.m4a");
+  assert.equal(parsed.items[0].referer, "https://www.facebook.com/reel/999");
+  assert.equal(parsed.items[0].origin, "https://www.facebook.com");
+  assert.equal(parsed.items[1].delivery, "manifest_ffmpeg");
 
   // 2. Server-lane (YouTube / URL only)
   const ytRedirect = buildCaptureRedirectUrl({
@@ -176,27 +143,12 @@ test("end-to-end interop: buildCaptureRedirectUrl -> decodeCaptureHash -> summar
     title: "YouTube Clip",
     items: [],
   });
-  const ytDecoded = decodeCaptureHash(new URL(ytRedirect).hash);
-  assert.equal(ytDecoded.ok, true);
-  assert.equal(summarizeCaptureMedia(ytDecoded.payload).lane, "server");
-  assert.deepEqual(buildCreateJobBody(ytDecoded.payload), {
-    source_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-    title: "YouTube Clip",
-  });
-
-  // 3. Tampered platform is recomputed safely & bad hashes rejected
-  const tamperedHash = `#payload=${encodeBase64Url(
-    JSON.stringify({
-      source_url: "https://example.com/v",
-      platform: 'evil" onclick="alert(1)',
-      items: [],
-    }),
-  )}`;
-  const tamperedRes = decodeCaptureHash(tamperedHash);
-  assert.equal(tamperedRes.ok, true);
-  assert.equal(tamperedRes.payload.platform, "unknown");
-  assert.equal(decodeCaptureHash("").ok, false);
-  assert.equal(decodeCaptureHash("#payload=!!!").ok, false);
+  assert.ok(ytRedirect.startsWith(`${CAPTURE_BASE_URL}#payload=`));
+  const ytEncoded = new URLSearchParams(new URL(ytRedirect).hash.slice(1)).get("payload");
+  const ytParsed = JSON.parse(decodeBase64Url(ytEncoded));
+  assert.equal(ytParsed.source_url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+  assert.equal(ytParsed.title, "YouTube Clip");
+  assert.deepEqual(ytParsed.items, []);
 });
 
 test("buildDesktopCaptureCode outputs smf1:<base64url> payload for binary app", () => {
@@ -349,108 +301,6 @@ test("build-extension.mjs outputs clean Chromium and Firefox MV3 packages withou
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
-});
-
-test("web/format.js detects platforms and formats server-provided Vietnamese errors safely", () => {
-  assert.equal(detectPlatformClient("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "youtube");
-  assert.equal(detectPlatformClient("https://youtu.be/dQw4w9WgXcQ"), "youtube");
-  assert.equal(detectPlatformClient("https://music.youtube.com/watch?v=abc"), "youtube");
-  assert.equal(detectPlatformClient("https://www.youtube-nocookie.com/embed/abc"), "youtube");
-  assert.equal(detectPlatformClient("https://notyoutube.com/watch?v=abc"), "unknown");
-
-  assert.equal(detectPlatform("https://www.tiktokv.com/share/video/123"), "tiktok");
-  assert.equal(detectPlatformClient("https://www.tiktokv.com/share/video/123"), "tiktok");
-
-  // formatJobError prefers server user_error_message and falls back safely.
-  assert.equal(
-    formatJobError({
-      user_error_message: "  Video TikTok này bị giới hạn khu vực.  ",
-      error_message: "status == 10231: Region locked",
-    }),
-    "Video TikTok này bị giới hạn khu vực.",
-  );
-  assert.equal(
-    formatJobError({ error_message: "ERROR: raw english stderr" }),
-    "Chưa thể tải nội dung này lúc này. Bạn hãy thử lại hoặc kiểm tra lại đường dẫn.",
-  );
-  assert.equal(
-    formatJobError({ user_error_message: "   " }),
-    "Chưa thể tải nội dung này lúc này. Bạn hãy thử lại hoặc kiểm tra lại đường dẫn.",
-  );
-  assert.equal(
-    formatJobError(null),
-    "Chưa thể tải nội dung này lúc này. Bạn hãy thử lại hoặc kiểm tra lại đường dẫn.",
-  );
-
-  // formatClientError prefers userMessage from server ApiError.
-  assert.equal(
-    formatClientError({
-      status: 400,
-      code: "bad_request",
-      message: "invalid source URL",
-      userMessage: "  Đường dẫn không hợp lệ từ máy chủ.  ",
-    }),
-    "Đường dẫn không hợp lệ từ máy chủ.",
-  );
-  assert.equal(
-    formatClientError({
-      status: 401,
-      code: "unauthorized",
-      message: "server API token is not configured",
-      userMessage: "Máy chủ chưa cấu hình mã truy cập.",
-    }),
-    "Máy chủ chưa cấu hình mã truy cập.",
-  );
-
-  // Local HTTP / network status fallbacks (never leak raw English message / HTML).
-  assert.equal(
-    formatClientError({ status: 0, code: "network_error", message: "TypeError: Failed to fetch" }),
-    "Không thể kết nối tới máy chủ. Vui lòng kiểm tra mạng và thử lại.",
-  );
-  assert.equal(
-    formatClientError({ status: 401, message: "invalid API token" }),
-    "Mã truy cập chưa đúng. Vui lòng kiểm tra và nhập lại.",
-  );
-  assert.equal(
-    formatClientError({ status: 404, message: "Not found" }),
-    "Không tìm thấy nội dung hoặc tác vụ yêu cầu.",
-  );
-  assert.equal(
-    formatClientError({ status: 410, message: "file expired" }),
-    "Tệp này đã hết thời gian lưu và được dọn dẹp.",
-  );
-  assert.equal(
-    formatClientError({ status: 413, message: "Payload Too Large" }),
-    "Yêu cầu gửi lên quá lớn. Vui lòng chọn ít mục hơn rồi thử lại.",
-  );
-  assert.equal(
-    formatClientError({ status: 429, message: "Too Many Requests" }),
-    "Bạn thao tác hơi nhanh. Vui lòng đợi một lát rồi thử lại.",
-  );
-  assert.equal(
-    formatClientError({ status: 502, message: "<html>502 Bad Gateway</html>" }),
-    "Máy chủ đang quá tải hoặc gặp sự cố tạm thời. Vui lòng thử lại sau ít phút.",
-  );
-  assert.equal(
-    formatClientError({ status: 503, message: "Service Unavailable" }),
-    "Máy chủ đang quá tải hoặc gặp sự cố tạm thời. Vui lòng thử lại sau ít phút.",
-  );
-  assert.equal(
-    formatClientError({ status: 504, message: "Gateway Timeout" }),
-    "Máy chủ đang quá tải hoặc gặp sự cố tạm thời. Vui lòng thử lại sau ít phút.",
-  );
-  assert.equal(
-    formatClientError({ status: 500, message: "Internal Server Error" }),
-    "Máy chủ đang gặp sự cố. Vui lòng thử lại sau.",
-  );
-
-  // Unknown errors use contextual fallback and never leak err.message.
-  const rawErr = new Error("Some raw English error");
-  assert.equal(
-    formatClientError(rawErr, "Không thể thực hiện thao tác."),
-    "Không thể thực hiện thao tác.",
-  );
-  assert.equal(formatClientError(null), "Đã xảy ra lỗi. Vui lòng thử lại.");
 });
 
 test("cookie target detection and platform filtering keep only essential cookies", () => {
@@ -624,35 +474,4 @@ test("buildAllVideoCookiesCode bundles all major platforms plus active site in o
       nowSec,
     }),
   );
-});
-
-test("isLoginRequiredErrorCode matches only login-required error codes", () => {
-  for (const code of [
-    "private_or_login_required",
-    "facebook_private_or_login",
-    "tiktok_private_or_login",
-    "instagram_login_or_rate_limit",
-    "youtube_private",
-    "youtube_age_restricted",
-    "youtube_bot_check",
-    "age_restricted",
-  ]) {
-    assert.equal(isLoginRequiredErrorCode(code), true, `expected true for ${code}`);
-  }
-  for (const code of [
-    "youtube_unavailable",
-    "tiktok_region_locked",
-    "tiktok_ip_blocked",
-    "drm_protected",
-    "content_not_found",
-    "rate_limited",
-    "network_error",
-    "youtube_members_only",
-    "invalid_cookies_config",
-    "",
-    null,
-    undefined,
-  ]) {
-    assert.equal(isLoginRequiredErrorCode(code), false, `expected false for ${code}`);
-  }
 });

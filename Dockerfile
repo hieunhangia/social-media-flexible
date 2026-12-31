@@ -1,3 +1,11 @@
+FROM node:22-slim AS web-builder
+
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
 FROM denoland/deno:bin AS deno-bin
 
 FROM rust:1-trixie AS builder
@@ -18,7 +26,7 @@ RUN mkdir -p crates/core/src crates/server/src crates/desktop/src \
 
 COPY crates/core ./crates/core
 COPY crates/server ./crates/server
-COPY web ./web
+COPY --from=web-builder /web/dist ./web/dist
 RUN touch crates/core/src/lib.rs crates/server/src/lib.rs crates/server/src/main.rs \
     && cargo build --release --locked -p smf-server
 

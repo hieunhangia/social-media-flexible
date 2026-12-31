@@ -393,7 +393,7 @@ async fn direct_single_skips_crc32_and_album_commits_atomically_with_lazy_zip() 
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(link_json["mode"], "signed_local");
+    assert!(link_json.get("mode").is_none());
     let zip_url = link_json["url"].as_str().expect("zip url");
     let zip_res = env
         .app
@@ -551,7 +551,7 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(link_json["mode"], "signed_local");
+    assert!(link_json.get("mode").is_none());
     let link_url = link_json["url"].as_str().expect("url string");
     assert!(link_url.starts_with(&format!("/dl/file/{id}/0?exp=")));
     assert!(!link_url.contains(TEST_TOKEN));
@@ -714,7 +714,7 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
 }
 
 #[tokio::test]
-async fn signed_local_mode_and_legacy_routes_404() {
+async fn legacy_routes_return_404_and_links_omit_mode() {
     let env = TestEnv::new();
     let media_bytes = b"LOCAL_FILE_BYTES".to_vec();
     let key = "pre/000_clip.mp4";
@@ -761,7 +761,7 @@ async fn signed_local_mode_and_legacy_routes_404() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(link_json["mode"], "signed_local");
+    assert!(link_json.get("mode").is_none());
     let exp_in = link_json["expires_in_seconds"].as_u64().expect("expires_in");
     assert!((1790..=1800).contains(&exp_in));
 
@@ -1021,12 +1021,13 @@ async fn ws_rejects_missing_token_and_upgrades_with_valid_token() {
 }
 
 #[tokio::test]
-async fn update_ytdlp_missing_binary_returns_502() {
+async fn update_ytdlp_missing_binary_returns_422() {
     let env = TestEnv::new();
     let (status, json) = send_json(&env.app, Method::POST, "/api/system/update-ytdlp", None).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(json["error"]["code"], "external_tool");
     assert_eq!(json["error"]["detail_code"], "tool_missing");
+    assert_eq!(json["error"]["requires_cookie"], false);
     assert!(
         json["error"]["message"]
             .as_str()
@@ -1130,6 +1131,7 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
         send_json(&env.app, Method::GET, &format!("/api/jobs/{failed_id}"), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(failed_json["error_code"], "tiktok_region_locked");
+    assert_eq!(failed_json["requires_cookie"], false);
     let failed_user_msg = failed_json["user_error_message"]
         .as_str()
         .expect("failed user_error_message");
@@ -1140,6 +1142,7 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
     assert_eq!(status, StatusCode::OK);
     assert!(queued_json["error_code"].is_null());
     assert!(queued_json["user_error_message"].is_null());
+    assert_eq!(queued_json["requires_cookie"], false);
 
     // 2. GET /api/jobs list
     let (status, list_json) = send_json(&env.app, Method::GET, "/api/jobs", None).await;
@@ -1340,7 +1343,7 @@ async fn download_job_archive_streams_valid_zip_from_local_storage() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(link_json["mode"], "signed_local");
+    assert!(link_json.get("mode").is_none());
     let archive_url = link_json["url"].as_str().expect("archive url");
     assert!(archive_url.starts_with(&format!("/dl/archive/{album_id}?exp=")));
     assert!(!archive_url.contains(TEST_TOKEN));
@@ -1995,8 +1998,9 @@ async fn server_cookie_code_is_ephemeral_validated_and_bypasses_inspect_cache() 
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(err_json["error"]["detail_code"], "youtube_bot_check");
+    assert_eq!(err_json["error"]["requires_cookie"], true);
 
     // 3. Valid smfc1 cookie_code succeeds for this single session
     let valid_cookie = "smfc1:eyJ2IjoxLCJkb21haW4iOiJ5b3V0dWJlLmNvbSIsImNvb2tpZXMiOlt7ImRvbWFpbiI6Ii55b3V0dWJlLmNvbSIsIm5hbWUiOiJTSUQiLCJ2YWx1ZSI6ImFiYzEyMyIsInBhdGgiOiIvIiwic2VjdXJlIjp0cnVlLCJleHBpcmVzIjoxOTAwMDAwMDAwLCJodHRwX29ubHkiOnRydWV9XX0";
@@ -2023,8 +2027,9 @@ async fn server_cookie_code_is_ephemeral_validated_and_bypasses_inspect_cache() 
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(err_again["error"]["detail_code"], "youtube_bot_check");
+    assert_eq!(err_again["error"]["requires_cookie"], true);
 
     // 5. Repeat inspect with cookie_code hits yt-dlp again (not shared cache)
     let (status, _) = send_json(

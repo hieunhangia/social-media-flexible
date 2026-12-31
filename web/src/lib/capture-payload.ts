@@ -1,11 +1,19 @@
-import { detectPlatformClient, isSafeHttpUrl } from "./format.js";
+import type {
+  CaptureItem,
+  CapturePayload,
+  CreateJobPayload,
+  DirectMediaItem,
+  JobLane,
+  TrackDelivery,
+} from "../types/api.ts";
+import { detectPlatformClient, isSafeHttpUrl } from "./format.ts";
 
-const ALLOWED_MEDIA_KINDS = new Set(["video", "audio", "image"]);
-const ALLOWED_DELIVERIES = new Set(["direct_http", "manifest_ffmpeg"]);
+const ALLOWED_MEDIA_KINDS = new Set<CaptureItem["media_kind"]>(["video", "audio", "image"]);
+const ALLOWED_DELIVERIES = new Set<TrackDelivery>(["direct_http", "manifest_ffmpeg"]);
 const MAX_PAYLOAD_ITEMS = 50;
 
-export function decodeBase64Url(encoded) {
-  if (typeof encoded !== "string" || !encoded) {
+export function decodeBase64Url(encoded: string): string {
+  if (!encoded) {
     throw new Error("Thiếu thông tin nội dung cần tải.");
   }
   if (!/^[A-Za-z0-9\-_]+$/.test(encoded)) {
@@ -25,12 +33,12 @@ export function decodeBase64Url(encoded) {
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
-function toNonNegInt(value) {
+function toNonNegInt(value: unknown): number {
   const num = Number(value);
   return Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;
 }
 
-function normalizeOptionalString(value, maxLen = 200) {
+function normalizeOptionalString(value: unknown, maxLen = 200): string | null {
   if (typeof value !== "string") {
     return null;
   }
@@ -41,7 +49,7 @@ function normalizeOptionalString(value, maxLen = 200) {
   return trimmed.slice(0, maxLen);
 }
 
-export function extractHostname(url) {
+export function extractHostname(url: string): string {
   if (!isSafeHttpUrl(url)) {
     return "";
   }
@@ -52,37 +60,42 @@ export function extractHostname(url) {
   }
 }
 
-function inferDelivery(url, rawDelivery) {
+function inferDelivery(url: string, rawDelivery: unknown): TrackDelivery {
   const clean = url.split(/[?#]/, 1)[0].toLowerCase();
   if (clean.endsWith(".m3u8") || clean.endsWith(".mpd")) {
     return "manifest_ffmpeg";
   }
-  if (typeof rawDelivery === "string" && ALLOWED_DELIVERIES.has(rawDelivery)) {
-    return rawDelivery;
+  if (typeof rawDelivery === "string" && ALLOWED_DELIVERIES.has(rawDelivery as TrackDelivery)) {
+    return rawDelivery as TrackDelivery;
   }
   return "direct_http";
 }
 
-function sanitizeItem(raw) {
-  if (!raw || typeof raw !== "object" || !isSafeHttpUrl(raw.url)) {
+function sanitizeItem(raw: unknown): CaptureItem | null {
+  if (!raw || typeof raw !== "object") {
     return null;
   }
-  const url = raw.url.trim();
-  const audioUrl = raw.audio_url && isSafeHttpUrl(raw.audio_url) ? raw.audio_url.trim() : null;
-  const mediaKind =
-    typeof raw.media_kind === "string" && ALLOWED_MEDIA_KINDS.has(raw.media_kind)
-      ? raw.media_kind
+  const obj = raw as Record<string, unknown>;
+  if (!isSafeHttpUrl(obj.url)) {
+    return null;
+  }
+  const url = obj.url.trim();
+  const audioUrl = isSafeHttpUrl(obj.audio_url) ? obj.audio_url.trim() : null;
+  const rawKind = obj.media_kind;
+  const mediaKind: CaptureItem["media_kind"] =
+    typeof rawKind === "string" && ALLOWED_MEDIA_KINDS.has(rawKind as CaptureItem["media_kind"])
+      ? (rawKind as CaptureItem["media_kind"])
       : "video";
-  const delivery = inferDelivery(url, raw.delivery);
-  const mimeType = normalizeOptionalString(raw.mime_type, 100);
-  const sizeBytes = toNonNegInt(raw.size_bytes);
-  const width = toNonNegInt(raw.width);
-  const height = toNonNegInt(raw.height);
-  const filenameHint = normalizeOptionalString(raw.filename_hint, 180);
-  const referer = raw.referer && isSafeHttpUrl(raw.referer) ? raw.referer.trim() : null;
-  const origin = raw.origin && isSafeHttpUrl(raw.origin) ? raw.origin.trim() : null;
+  const delivery = inferDelivery(url, obj.delivery);
+  const mimeType = normalizeOptionalString(obj.mime_type, 100);
+  const sizeBytes = toNonNegInt(obj.size_bytes);
+  const width = toNonNegInt(obj.width);
+  const height = toNonNegInt(obj.height);
+  const filenameHint = normalizeOptionalString(obj.filename_hint, 180);
+  const referer = isSafeHttpUrl(obj.referer) ? obj.referer.trim() : null;
+  const origin = isSafeHttpUrl(obj.origin) ? obj.origin.trim() : null;
   const label =
-    normalizeOptionalString(raw.label, 100) ||
+    normalizeOptionalString(obj.label, 100) ||
     (mediaKind === "video"
       ? height > 0
         ? `Video ${height}p`
@@ -107,7 +120,11 @@ function sanitizeItem(raw) {
   };
 }
 
-export function decodeCaptureHash(hash) {
+export type DecodeCaptureHashResult =
+  | { ok: true; payload: CapturePayload }
+  | { ok: false; error: string };
+
+export function decodeCaptureHash(hash: string): DecodeCaptureHashResult {
   const rawHash = typeof hash === "string" ? hash.trim() : "";
   if (!rawHash || rawHash === "#") {
     return {
@@ -125,7 +142,7 @@ export function decodeCaptureHash(hash) {
     };
   }
 
-  let jsonText;
+  let jsonText: string;
   try {
     jsonText = decodeBase64Url(encoded);
   } catch (err) {
@@ -135,7 +152,7 @@ export function decodeCaptureHash(hash) {
     };
   }
 
-  let raw;
+  let raw: unknown;
   try {
     raw = JSON.parse(jsonText);
   } catch {
@@ -145,22 +162,29 @@ export function decodeCaptureHash(hash) {
     };
   }
 
-  if (!raw || typeof raw !== "object" || !isSafeHttpUrl(raw.source_url)) {
+  if (!raw || typeof raw !== "object") {
+    return {
+      ok: false,
+      error: "Đường dẫn trang nguồn không hợp lệ. Vui lòng thử lại.",
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (!isSafeHttpUrl(obj.source_url)) {
     return {
       ok: false,
       error: "Đường dẫn trang nguồn không hợp lệ. Vui lòng thử lại.",
     };
   }
 
-  const sourceUrl = raw.source_url.trim();
-  const title = normalizeOptionalString(raw.title, 300);
-  // Always recompute platform from source_url (never trust raw platform string for CSS classes).
+  const sourceUrl = obj.source_url.trim();
+  const title = normalizeOptionalString(obj.title, 300);
+  // Always recompute platform from source_url rather than trusting raw payload strings.
   const platform = detectPlatformClient(sourceUrl);
 
-  const items = [];
-  if (Array.isArray(raw.items)) {
-    for (let i = 0; i < raw.items.length && items.length < MAX_PAYLOAD_ITEMS; i += 1) {
-      const sanitized = sanitizeItem(raw.items[i]);
+  const items: CaptureItem[] = [];
+  if (Array.isArray(obj.items)) {
+    for (let i = 0; i < obj.items.length && items.length < MAX_PAYLOAD_ITEMS; i += 1) {
+      const sanitized = sanitizeItem(obj.items[i]);
       if (sanitized) {
         items.push(sanitized);
       }
@@ -178,7 +202,7 @@ export function decodeCaptureHash(hash) {
   };
 }
 
-function extFromUrl(url) {
+function extFromUrl(url: string): string {
   try {
     const path = new URL(url).pathname;
     const last = path.split("/").pop() || "";
@@ -192,8 +216,8 @@ function extFromUrl(url) {
   }
 }
 
-export function inferMediaFormat(item) {
-  if (!item || typeof item !== "object") {
+export function inferMediaFormat(item: CaptureItem | null | undefined): string {
+  if (!item) {
     return "Tệp tin";
   }
   if (item.delivery === "manifest_ffmpeg" || item.audio_url) {
@@ -221,7 +245,18 @@ export function inferMediaFormat(item) {
   return "Video";
 }
 
-export function summarizeCaptureMedia(payload) {
+export interface CaptureSummary {
+  lane: JobLane;
+  laneLabel: string;
+  kindLabel: string;
+  itemCount: number;
+  totalKnownBytes: number;
+  hasManifest: boolean;
+  hasDashAudio: boolean;
+  sourceHost: string;
+}
+
+export function summarizeCaptureMedia(payload: CapturePayload | null | undefined): CaptureSummary {
   const items = Array.isArray(payload?.items) ? payload.items : [];
   const sourceHost = extractHostname(payload?.source_url || "");
   if (items.length === 0) {
@@ -253,12 +288,9 @@ export function summarizeCaptureMedia(payload) {
     else videoCount += 1;
   }
 
-  const laneLabel = "Sẵn sàng tải về";
-
-  let kindLabel;
+  let kindLabel: string;
   if (items.length > 1) {
-    if (imageCount === items.length) kindLabel = `Album ${items.length} ảnh`;
-    else kindLabel = `${items.length} mục`;
+    kindLabel = imageCount === items.length ? `Album ${items.length} ảnh` : `${items.length} mục`;
   } else if (videoCount === 1) {
     kindLabel = "Video";
   } else if (audioCount === 1) {
@@ -269,7 +301,7 @@ export function summarizeCaptureMedia(payload) {
 
   return {
     lane: "direct",
-    laneLabel,
+    laneLabel: "Sẵn sàng tải về",
     kindLabel,
     itemCount: items.length,
     totalKnownBytes,
@@ -279,7 +311,15 @@ export function summarizeCaptureMedia(payload) {
   };
 }
 
-export function buildCreateJobBody(payload, { titleOverride, selectedIndices } = {}) {
+export interface BuildCreateJobOptions {
+  titleOverride?: string | null;
+  selectedIndices?: number[];
+}
+
+export function buildCreateJobBody(
+  payload: CapturePayload,
+  { titleOverride, selectedIndices }: BuildCreateJobOptions = {},
+): CreateJobPayload {
   if (!payload || !isSafeHttpUrl(payload.source_url)) {
     throw new Error("Thông tin đường dẫn không hợp lệ.");
   }
@@ -303,12 +343,12 @@ export function buildCreateJobBody(payload, { titleOverride, selectedIndices } =
     throw new Error("Vui lòng chọn ít nhất một mục để tải.");
   }
 
-  const direct_items = indices.map((idx) => {
+  const direct_items: DirectMediaItem[] = indices.map((idx) => {
     const item = items[idx];
-    const headers = {};
-    const referer = item.referer && isSafeHttpUrl(item.referer) ? item.referer : payload.source_url;
-    headers.Referer = referer;
-    if (item.origin && isSafeHttpUrl(item.origin)) {
+    const headers: Record<string, string> = {
+      Referer: isSafeHttpUrl(item.referer) ? item.referer : payload.source_url,
+    };
+    if (isSafeHttpUrl(item.origin)) {
       headers.Origin = item.origin;
     }
 
