@@ -8,7 +8,7 @@ Công cụ tải video và ảnh tốc độ cao từ YouTube, Facebook, Instagr
 
 ## Ứng dụng Desktop native (`social-media-flexible` — Wayland / X11 / Windows)
 
-- **Portable hoàn toàn, không cần API token:** Toàn bộ dữ liệu của ứng dụng nằm gọn trong một thư mục **`data/` cạnh file chạy**: `data/settings.json` (cấu hình), `data/desktop_jobs.db` (lịch sử tải), `data/downloads/` (thư mục tải mặc định, file được giữ vĩnh viễn và tự đổi tên `video (2).mp4` nếu trùng tên; có thể đổi trong Cài đặt), và `data/tools/` (các công cụ phụ thuộc).
+- **Portable hoàn toàn, không cần API token:** Dữ liệu ứng dụng nằm gọn trong thư mục **`data/` cạnh file chạy**: `data/settings.json` (cấu hình), `data/desktop_jobs.db` (lịch sử tải), và `data/tools/` (các công cụ phụ thuộc). Media được lưu mặc định vào thư mục **`downloads/` cạnh file chạy** (file được giữ vĩnh viễn và tự đổi tên `video (2).mp4` nếu trùng tên; có thể đổi trong Cài đặt).
 - **Nhận mọi dạng link từ extension:** Dán URL Facebook / Instagram / TikTok / web (qua `yt-dlp`/`gallery-dl`), link `.m3u8`/`.mpd` (pipe thẳng vào `ffmpeg` đa luồng), hoặc link file trực tiếp `.mp4`/`.jpg`/... (8 kết nối) sao chép từ nút **Copy link tải trên máy** trên extension.
 - **Bắt buộc tự kiểm tra & tải phụ thuộc vào thư mục `data/tools/`:** Ứng dụng Desktop chỉ đọc trực tiếp `ffmpeg`, `yt-dlp`, `gallery-dl`, `deno`, `bgutil-pot` (đuôi `.exe` trên Windows) và plugin trong thư mục **`data/tools/` cạnh file chạy**. Khi khởi chạy mà thiếu bất kỳ công cụ bắt buộc nào, app sẽ hiện màn hình thiết lập bắt buộc để tải và giải nén trực tiếp vào `<thư_mục_chứa_binary>/data/tools/` trước khi mở giao diện chính. Trên Windows không hiện cửa sổ console đen (`CREATE_NO_WINDOW`).
 

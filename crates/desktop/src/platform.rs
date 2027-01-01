@@ -11,7 +11,13 @@ pub const DOWNLOADS_SUBDIR: &str = "downloads";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn default_download_dir() -> PathBuf {
-    default_data_dir().join(DOWNLOADS_SUBDIR)
+    if let Ok(current_exe) = std::env::current_exe()
+        && let Some(exe_dir) = current_exe.parent()
+    {
+        return exe_dir.join(DOWNLOADS_SUBDIR);
+    }
+
+    PathBuf::from(DOWNLOADS_SUBDIR)
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -84,7 +90,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_dirs_live_inside_portable_data_dir_next_to_exe() {
+    fn default_dirs_are_portable_next_to_exe() {
         let exe_dir = std::env::current_exe()
             .expect("current exe")
             .parent()
@@ -92,6 +98,6 @@ mod tests {
             .to_path_buf();
         let data_dir = default_data_dir();
         assert_eq!(data_dir, exe_dir.join(smf_core::tools::APP_DATA_SUBDIR));
-        assert_eq!(default_download_dir(), data_dir.join(DOWNLOADS_SUBDIR));
+        assert_eq!(default_download_dir(), exe_dir.join(DOWNLOADS_SUBDIR));
     }
 }
