@@ -44,8 +44,9 @@ pub use manifest_runner::{
     Aes128KeySpec, ByteRangeSpec, ManifestRunnerConfig, PhaseCallback, SegmentSpec, TrackPlan,
 };
 pub use remux::{
-    RemuxRequest, build_mp3_ffmpeg_args, build_strip_audio_ffmpeg_args, convert_to_mp3,
-    convert_to_mp4, remux_lossless, remux_to_mp4, strip_audio_lossless,
+    RemuxRequest, build_ffmpeg_args_with_codec, build_mp3_ffmpeg_args,
+    build_strip_audio_ffmpeg_args, convert_to_mp3, convert_to_mp4, is_hevc_codec,
+    is_mp4_compatible_vcodec, remux_lossless, remux_to_mp4, strip_audio_lossless,
 };
 pub use speed::SpeedEstimator;
 pub use transport::{TransportConfig, TransportPool, parse_retry_after};

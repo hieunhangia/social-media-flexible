@@ -271,6 +271,7 @@ pub async fn download_manifest(
                         audio_path: audio_temp.clone(),
                         output_path: req.output_path.clone(),
                         delete_inputs: true,
+                        video_codec: None,
                     },
                     cancel,
                 )
@@ -433,6 +434,7 @@ pub async fn download_split_manifests(
             audio_path: audio_temp.clone(),
             output_path: req.output_path.clone(),
             delete_inputs: true,
+            video_codec: None,
         },
         cancel,
     )

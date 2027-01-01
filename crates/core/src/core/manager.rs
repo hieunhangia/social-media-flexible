@@ -51,6 +51,8 @@ use crate::downloaders::convert_to_mp3;
 use crate::downloaders::convert_to_mp4;
 use crate::downloaders::download_manifest;
 use crate::downloaders::download_split_manifests;
+use crate::downloaders::is_hevc_codec;
+use crate::downloaders::is_mp4_compatible_vcodec;
 use crate::downloaders::remux_lossless;
 use crate::downloaders::remux_to_mp4;
 use crate::downloaders::transport::TransportPool;
@@ -1583,9 +1585,13 @@ async fn process_and_commit_item(
     let source_ext = item.primary.ext.to_ascii_lowercase();
     let needs_strip_audio = item.strip_audio && item.audio.is_none();
     let needs_audio_convert = force_mp3 && item.audio.is_none() && source_ext != "mp3";
+    let needs_mp4_codec_fix = force_mp4
+        && item.audio.is_none()
+        && (is_hevc_codec(item.primary.vcodec.as_deref())
+            || !is_mp4_compatible_vcodec(item.primary.vcodec.as_deref(), &source_ext));
     let needs_video_convert = force_mp4
         && item.audio.is_none()
-        && (needs_strip_audio || source_ext != "mp4");
+        && (needs_strip_audio || source_ext != "mp4" || needs_mp4_codec_fix);
 
     let filename_stem = item.filename_stem.clone();
     let mut display_filename = build_display_filename(&filename_stem, target_ext);
@@ -1615,6 +1621,7 @@ async fn process_and_commit_item(
             target_ext,
             fallback_cookies.as_deref(),
             selection.as_ref(),
+            item.force_keyframes_at_cuts,
             Arc::clone(&atomics),
             Arc::clone(&remux_notify),
             &cancel,
@@ -1685,6 +1692,7 @@ async fn process_and_commit_item(
                     target_ext,
                     fallback_cookies.as_deref(),
                     selection.as_ref(),
+                    item.force_keyframes_at_cuts,
                     Arc::clone(&atomics),
                     Arc::clone(&remux_notify),
                     &cancel,
@@ -1711,6 +1719,8 @@ async fn process_and_commit_item(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
+    let mp3_title = item.title.as_deref().or(job_title.as_deref());
+    let video_codec = item.primary.vcodec.as_deref();
     let inline_crc = if used_native_ytdlp {
         if force_mp3 && current_ext != "mp3" {
             remux_notify.notify_one();
@@ -1720,6 +1730,7 @@ async fn process_and_commit_item(
                 &inner.config.ffmpeg_path,
                 &local_path,
                 &final_path,
+                mp3_title,
                 true,
                 cancel.clone(),
             )
@@ -1741,6 +1752,7 @@ async fn process_and_commit_item(
                 &local_path,
                 &final_path,
                 needs_strip_audio,
+                video_codec,
                 true,
                 cancel.clone(),
             )
@@ -1762,6 +1774,7 @@ async fn process_and_commit_item(
             &inner.config.ffmpeg_path,
             &download_path,
             &local_path,
+            mp3_title,
             true,
             cancel.clone(),
         )
@@ -1779,6 +1792,7 @@ async fn process_and_commit_item(
             &download_path,
             &local_path,
             needs_strip_audio,
+            video_codec,
             true,
             cancel.clone(),
         )
@@ -1982,6 +1996,7 @@ async fn download_and_remux_item(
         Arc::clone(&atomics),
     );
 
+    let video_codec = item.primary.vcodec.clone();
     let dl_res = tokio::try_join!(
         download_track_to_path(inner, dl, item.primary, &video_temp, resumable, v_cb, cancel),
         download_track_to_path(inner, dl, audio_track, &audio_temp, resumable, a_cb, cancel),
@@ -2008,6 +2023,7 @@ async fn download_and_remux_item(
         audio_path: audio_temp.clone(),
         output_path: final_path.to_path_buf(),
         delete_inputs: true,
+        video_codec,
     };
     let remux_res = if force_mp4 {
         remux_to_mp4(&inner.config.ffmpeg_path, remux_req, cancel.clone()).await
@@ -2085,6 +2101,7 @@ async fn run_ytdlp_native_for_item(
     default_ext: &str,
     cookies: Option<&[CookieItem]>,
     selection: Option<&FormatSelection>,
+    force_keyframes_at_cuts: bool,
     atomics: Arc<TrackProgressAtomics>,
     remux_notify: Arc<tokio::sync::Notify>,
     cancel: &CancelToken,
@@ -2102,6 +2119,7 @@ async fn run_ytdlp_native_for_item(
         cookies,
         &inner.config.ytdlp,
         selection,
+        force_keyframes_at_cuts,
         cancel.clone(),
         Some(atomics.callback()),
         Some(Arc::new(move || {
@@ -2511,6 +2529,8 @@ fn sanitize_windows_safe_filename(raw: &str) -> String {
     let limited: String = trimmed.chars().take(140).collect();
     if limited.is_empty() {
         "media".to_owned()
+    } else if crate::extractors::types::is_windows_reserved_name(&limited) {
+        format!("_{limited}")
     } else {
         limited
     }
@@ -3109,12 +3129,15 @@ mod tests {
                 headers: HashMap::new(),
                 delivery: TrackDelivery::DirectHttp,
                 mirrors: Vec::new(),
+                vcodec: None,
+                acodec: None,
             },
             audio: None,
             output_ext: ext.to_owned(),
             available_at_epoch_secs: None,
             requires_ytdlp_downloader: false,
             strip_audio: false,
+            force_keyframes_at_cuts: false,
         };
 
         let gdl_images = ExtractionResult {
@@ -3177,12 +3200,15 @@ mod tests {
                 headers: HashMap::new(),
                 delivery: TrackDelivery::DirectHttp,
                 mirrors: Vec::new(),
+                vcodec: None,
+                acodec: None,
             },
             audio: None,
             output_ext: ext.to_owned(),
             available_at_epoch_secs: None,
             requires_ytdlp_downloader: false,
             strip_audio: false,
+            force_keyframes_at_cuts: false,
         };
 
         let mut single_video = ExtractionResult {
@@ -3214,5 +3240,15 @@ mod tests {
         assert_eq!(mixed_album.items[1].kind, MediaKind::Video);
         assert!(mixed_album.items[1].strip_audio);
         assert_eq!(mixed_album.items[1].output_ext, "mp4");
+    }
+
+    #[test]
+    fn sanitize_windows_safe_filename_prefixes_reserved_names() {
+        assert_eq!(sanitize_windows_safe_filename("CON"), "_CON");
+        assert_eq!(sanitize_windows_safe_filename("CON.mp4"), "_CON.mp4");
+        assert_eq!(sanitize_windows_safe_filename("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_windows_safe_filename("aux.jpg"), "_aux.jpg");
+        assert_eq!(sanitize_windows_safe_filename("NUL"), "_NUL");
+        assert_eq!(sanitize_windows_safe_filename("normal.mp4"), "normal.mp4");
     }
 }

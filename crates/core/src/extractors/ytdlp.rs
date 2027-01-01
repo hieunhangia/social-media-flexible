@@ -189,6 +189,8 @@ pub fn build_ytdlp_args(source_url: &str, opts: &YtdlpArgOptions<'_>) -> Vec<OsS
     if is_youtube {
         push_plugin_dirs_arg(&mut args, opts.plugin_dirs);
         push_youtube_extractor_args(&mut args, opts.pot_provider_url, opts.youtube_player_clients);
+        args.push(OsString::from("-S"));
+        args.push(OsString::from("lang"));
     }
 
     if opts.impersonate && !is_youtube {
@@ -209,6 +211,7 @@ pub fn build_ytdlp_download_args(
     ffmpeg_path: &str,
     opts: &YtdlpArgOptions<'_>,
     selection: Option<&FormatSelection>,
+    force_keyframes_at_cuts: bool,
 ) -> Vec<OsString> {
     let platform = detect_platform(source_url);
     let is_youtube = platform == Platform::Youtube;
@@ -263,6 +266,12 @@ pub fn build_ytdlp_download_args(
     if is_youtube {
         push_plugin_dirs_arg(&mut args, opts.plugin_dirs);
         push_youtube_extractor_args(&mut args, opts.pot_provider_url, opts.youtube_player_clients);
+        args.push(OsString::from("-S"));
+        args.push(OsString::from("lang"));
+    }
+
+    if force_keyframes_at_cuts {
+        args.push(OsString::from("--force-keyframes-at-cuts"));
     }
 
     if opts.impersonate && !is_youtube {
@@ -355,6 +364,15 @@ pub(crate) fn apply_download_mode_to_item(item: &mut ExtractedMedia, mode: Downl
     }
 }
 
+fn has_clip_section(obj: &Map<String, Value>) -> bool {
+    let is_positive = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_f64)
+            .is_some_and(|v| v.is_finite() && v > 0.0)
+    };
+    is_positive("section_end") || is_positive("section_start")
+}
+
 pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionResult, AppError> {
     let root: Value = serde_json::from_str(raw_json)
         .map_err(|err| AppError::ExternalTool(format!("failed to parse yt-dlp JSON: {err}")))?;
@@ -396,6 +414,10 @@ pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionRe
         let mut item = resolve_entry(entry, entry_title, &entry_headers, &root_cookies)?;
         if item.available_at_epoch_secs.is_none() {
             item.available_at_epoch_secs = root_available_at;
+        }
+        if has_clip_section(root_obj) || has_clip_section(entry) {
+            item.requires_ytdlp_downloader = true;
+            item.force_keyframes_at_cuts = true;
         }
         items.push(item);
     }
@@ -592,6 +614,7 @@ pub async fn download_with_ytdlp_native(
     cookies: Option<&[CookieItem]>,
     ytdlp_cfg: &YtdlpConfig,
     selection: Option<&FormatSelection>,
+    force_keyframes_at_cuts: bool,
     cancel: CancelToken,
     on_progress: Option<ProgressCallback>,
     on_remux_start: Option<PhaseCallback>,
@@ -635,6 +658,7 @@ pub async fn download_with_ytdlp_native(
         output_dir,
         &base_opts,
         selection,
+        force_keyframes_at_cuts,
         &cancel,
         on_progress.clone(),
         on_remux_start.clone(),
@@ -658,6 +682,7 @@ pub async fn download_with_ytdlp_native(
                 output_dir,
                 &retry_opts,
                 selection,
+                force_keyframes_at_cuts,
                 &cancel,
                 on_progress,
                 on_remux_start,
@@ -679,6 +704,7 @@ pub async fn download_with_ytdlp_native(
                 output_dir,
                 &imp_opts,
                 selection,
+                force_keyframes_at_cuts,
                 &cancel,
                 on_progress,
                 on_remux_start,
@@ -706,6 +732,7 @@ async fn run_ytdlp_download_once(
     output_dir: &Path,
     opts: &YtdlpArgOptions<'_>,
     selection: Option<&FormatSelection>,
+    force_keyframes_at_cuts: bool,
     cancel: &CancelToken,
     on_progress: Option<ProgressCallback>,
     on_remux_start: Option<PhaseCallback>,
@@ -714,7 +741,14 @@ async fn run_ytdlp_download_once(
         return Err(AppError::Canceled("yt-dlp download canceled".to_owned()));
     }
 
-    let args = build_ytdlp_download_args(source_url, output_dir, ffmpeg_path, opts, selection);
+    let args = build_ytdlp_download_args(
+        source_url,
+        output_dir,
+        ffmpeg_path,
+        opts,
+        selection,
+        force_keyframes_at_cuts,
+    );
     let mut command = crate::tools::new_background_command(ytdlp_path);
     command
         .args(args)
@@ -1262,6 +1296,7 @@ fn resolve_from_requested_formats(
             available_at_epoch_secs: avail,
             requires_ytdlp_downloader: false,
             strip_audio: false,
+            force_keyframes_at_cuts: false,
         });
     }
 
@@ -1288,6 +1323,7 @@ fn resolve_from_requested_formats(
         available_at_epoch_secs: extract_available_at(single).or(entry_avail),
         requires_ytdlp_downloader: false,
         strip_audio: false,
+        force_keyframes_at_cuts: false,
     })
 }
 
@@ -1319,12 +1355,15 @@ fn build_ytdlp_native_item(
             headers,
             delivery: TrackDelivery::DirectHttp,
             mirrors: Vec::new(),
+            vcodec: extract_codec(fmt.get("vcodec")),
+            acodec: extract_codec(fmt.get("acodec")),
         },
         audio: None,
         output_ext: ext,
         available_at_epoch_secs,
         requires_ytdlp_downloader: true,
         strip_audio: false,
+        force_keyframes_at_cuts: false,
     }
 }
 
@@ -1384,6 +1423,8 @@ fn resolve_from_entry_url(
         headers,
         delivery: TrackDelivery::DirectHttp,
         mirrors,
+        vcodec: extract_codec(entry.get("vcodec")),
+        acodec: extract_codec(entry.get("acodec")),
     };
 
     Some(ExtractedMedia {
@@ -1396,6 +1437,7 @@ fn resolve_from_entry_url(
         available_at_epoch_secs: extract_available_at(entry),
         requires_ytdlp_downloader: false,
         strip_audio: false,
+        force_keyframes_at_cuts: false,
     })
 }
 
@@ -1434,7 +1476,7 @@ fn resolve_from_formats_fallback(
         .iter()
         .copied()
         .filter(|fmt| is_present_codec(fmt.get("acodec")) && is_none_codec(fmt.get("vcodec")))
-        .max_by_key(|fmt| format_rank(fmt));
+        .max_by_key(|fmt| audio_format_rank(fmt));
 
     if let (Some(v), Some(a)) = (best_video_only, best_audio_only) {
         let use_split = match best_progressive {
@@ -1462,6 +1504,7 @@ fn resolve_from_formats_fallback(
                 available_at_epoch_secs: avail,
                 requires_ytdlp_downloader: false,
                 strip_audio: false,
+                force_keyframes_at_cuts: false,
             });
         }
     }
@@ -1480,6 +1523,7 @@ fn resolve_from_formats_fallback(
             available_at_epoch_secs: extract_available_at(prog).or(entry_avail),
             requires_ytdlp_downloader: false,
             strip_audio: false,
+            force_keyframes_at_cuts: false,
         });
     }
 
@@ -1497,6 +1541,7 @@ fn resolve_from_formats_fallback(
             available_at_epoch_secs: extract_available_at(v).or(entry_avail),
             requires_ytdlp_downloader: false,
             strip_audio: false,
+            force_keyframes_at_cuts: false,
         });
     }
 
@@ -1514,6 +1559,7 @@ fn resolve_from_formats_fallback(
             available_at_epoch_secs: extract_available_at(a).or(entry_avail),
             requires_ytdlp_downloader: false,
             strip_audio: false,
+            force_keyframes_at_cuts: false,
         });
     }
 
@@ -1572,7 +1618,7 @@ fn resolve_manifest_fallback(
         .iter()
         .copied()
         .filter(|fmt| is_present_codec(fmt.get("acodec")) && !is_present_codec(fmt.get("vcodec")))
-        .max_by_key(|fmt| format_rank(fmt));
+        .max_by_key(|fmt| audio_format_rank(fmt));
 
     if let (Some(v), Some(a)) = (best_video_only, best_audio_only) {
         let use_split = match best_muxed {
@@ -1599,6 +1645,7 @@ fn resolve_manifest_fallback(
                 available_at_epoch_secs: avail,
                 requires_ytdlp_downloader: false,
                 strip_audio: false,
+                force_keyframes_at_cuts: false,
             });
         }
     }
@@ -1630,6 +1677,7 @@ fn resolve_manifest_fallback(
         available_at_epoch_secs: extract_available_at(best).or(entry_avail),
         requires_ytdlp_downloader: false,
         strip_audio: false,
+        force_keyframes_at_cuts: false,
     })
 }
 
@@ -1678,6 +1726,8 @@ fn build_direct_track(
         headers,
         delivery: TrackDelivery::DirectHttp,
         mirrors,
+        vcodec: extract_codec(fmt.get("vcodec")),
+        acodec: extract_codec(fmt.get("acodec")),
     })
 }
 
@@ -1704,6 +1754,8 @@ fn build_manifest_track(
         headers,
         delivery: TrackDelivery::ManifestFfmpeg,
         mirrors: Vec::new(),
+        vcodec: extract_codec(fmt.get("vcodec")),
+        acodec: extract_codec(fmt.get("acodec")),
     })
 }
 
@@ -2025,6 +2077,59 @@ fn is_none_codec(val: Option<&Value>) -> bool {
 fn is_present_codec(val: Option<&Value>) -> bool {
     val.and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("none"))
+}
+
+fn extract_codec(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .map(str::to_owned)
+}
+
+fn extract_language_preference(fmt: &Map<String, Value>) -> i64 {
+    fmt.get("language_preference")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+}
+
+fn is_audio_description(
+    fmt: &Map<String, Value>,
+    language: Option<&str>,
+    note: Option<&str>,
+) -> bool {
+    if extract_language_preference(fmt) <= -10 {
+        return true;
+    }
+    if language.is_some_and(|l| l.trim().to_ascii_lowercase().ends_with("-desc")) {
+        return true;
+    }
+    note.is_some_and(|n| {
+        let lower = n.to_ascii_lowercase();
+        lower.contains("descriptive") || lower.contains("audio description")
+    })
+}
+
+fn is_original_audio(lang_pref: i64, note: Option<&str>) -> bool {
+    lang_pref >= 10 || note.is_some_and(|n| n.to_ascii_lowercase().contains("original"))
+}
+
+fn audio_format_rank(fmt: &Map<String, Value>) -> (bool, bool, i64, u64, u64) {
+    let healthy = format_is_healthy(fmt);
+    let lang_pref = extract_language_preference(fmt);
+    let language = fmt.get("language").and_then(Value::as_str);
+    let note = fmt.get("format_note").and_then(Value::as_str);
+    let is_audio_desc = is_audio_description(fmt, language, note);
+    let tbr = fmt
+        .get("tbr")
+        .and_then(Value::as_f64)
+        .map(|v| v.max(0.0).round() as u64)
+        .unwrap_or(0);
+    let filesize = fmt
+        .get("filesize")
+        .or_else(|| fmt.get("filesize_approx"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    (healthy, !is_audio_desc, lang_pref, tbr, filesize)
 }
 
 fn extract_available_at(obj: &Map<String, Value>) -> Option<i64> {
@@ -2393,7 +2498,7 @@ pub fn parse_ytdlp_inspect_json(
     };
 
     let mut video_candidates: Vec<(FormatOption, bool, u8)> = Vec::new();
-    let mut audio_candidates: Vec<(FormatOption, bool, u8)> = Vec::new();
+    let mut audio_candidates: Vec<(FormatOption, bool, bool, i64, u8)> = Vec::new();
     let mut seen_video_keys: HashMap<String, usize> = HashMap::new();
     let mut seen_audio_keys: HashMap<String, usize> = HashMap::new();
 
@@ -2530,7 +2635,15 @@ pub fn parse_ytdlp_inspect_json(
             let acodec_short = raw_acodec.as_deref().map(shorten_codec);
             let bitrate = abr_kbps.or(tbr_kbps);
             let kbps_rounded = bitrate.map(|b| b.round() as u64);
-            let label = build_audio_option_label(kbps_rounded, filesize_bytes);
+            let lang_pref = extract_language_preference(fmt);
+            let is_audio_desc = is_audio_description(fmt, language.as_deref(), note.as_deref());
+            let is_orig = is_original_audio(lang_pref, note.as_deref());
+            let label = build_audio_option_label(
+                kbps_rounded,
+                language.as_deref(),
+                is_orig,
+                is_audio_desc,
+            );
             let option = FormatOption {
                 id: format_id,
                 label,
@@ -2551,20 +2664,31 @@ pub fn parse_ytdlp_inspect_json(
                 is_direct_fallback: false,
             };
 
-            let dedup_key = match kbps_rounded {
+            let kbps_part = match kbps_rounded {
                 Some(k) => format!("{k}kbps"),
                 None => "audio".to_owned(),
             };
+            let lang_part = language
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let desc_part = if is_audio_desc { "desc" } else { "" };
+            let dedup_key = format!("{kbps_part}|{lang_part}|{desc_part}");
             let candidate_rank = (
                 healthy,
+                !is_audio_desc,
+                lang_pref,
                 bitrate.map(|b| (b * 10.0).round() as u64).unwrap_or(0),
                 proto_pref,
                 filesize_bytes.unwrap_or(0),
             );
             if let Some(&existing_idx) = seen_audio_keys.get(&dedup_key) {
-                let (ref ex_opt, ex_healthy, ex_proto_pref) = audio_candidates[existing_idx];
+                let (ref ex_opt, ex_healthy, ex_is_audio_desc, ex_lang_pref, ex_proto_pref) =
+                    audio_candidates[existing_idx];
                 let existing_rank = (
                     ex_healthy,
+                    !ex_is_audio_desc,
+                    ex_lang_pref,
                     ex_opt
                         .abr_kbps
                         .or(ex_opt.tbr_kbps)
@@ -2574,12 +2698,13 @@ pub fn parse_ytdlp_inspect_json(
                     ex_opt.filesize_bytes.unwrap_or(0),
                 );
                 if candidate_rank > existing_rank {
-                    audio_candidates[existing_idx] = (option, healthy, proto_pref);
+                    audio_candidates[existing_idx] =
+                        (option, healthy, is_audio_desc, lang_pref, proto_pref);
                 }
             } else {
                 let idx = audio_candidates.len();
                 seen_audio_keys.insert(dedup_key, idx);
-                audio_candidates.push((option, healthy, proto_pref));
+                audio_candidates.push((option, healthy, is_audio_desc, lang_pref, proto_pref));
             }
         }
     }
@@ -2599,15 +2724,17 @@ pub fn parse_ytdlp_inspect_json(
     });
 
     audio_candidates.sort_by(|a, b| {
-        let key = |item: &(FormatOption, bool, u8)| {
+        let key = |item: &(FormatOption, bool, bool, i64, u8)| {
             (
                 item.1,
+                !item.2,
+                item.3,
                 item.0
                     .abr_kbps
                     .or(item.0.tbr_kbps)
                     .map(|t| t.round() as u64)
                     .unwrap_or(0),
-                item.2,
+                item.4,
                 item.0.filesize_bytes.unwrap_or(0),
             )
         };
@@ -2615,7 +2742,10 @@ pub fn parse_ytdlp_inspect_json(
     });
 
     let video_options: Vec<FormatOption> = video_candidates.into_iter().map(|(o, _, _)| o).collect();
-    let audio_options: Vec<FormatOption> = audio_candidates.into_iter().map(|(o, _, _)| o).collect();
+    let audio_options: Vec<FormatOption> = audio_candidates
+        .into_iter()
+        .map(|(o, _, _, _, _)| o)
+        .collect();
 
     let default_video_id = video_options.first().map(|o| o.id.clone());
     let default_audio_id = audio_options.first().map(|o| o.id.clone());
@@ -2701,6 +2831,10 @@ pub fn parse_ytdlp_json_with_selection(
             if item.available_at_epoch_secs.is_none() {
                 item.available_at_epoch_secs = root_available_at;
             }
+            if has_clip_section(root_obj) || has_clip_section(entry) {
+                item.requires_ytdlp_downloader = true;
+                item.force_keyframes_at_cuts = true;
+            }
             apply_download_mode_to_item(&mut item, sel.download_mode);
             items.push(item);
         }
@@ -2785,6 +2919,7 @@ pub fn parse_ytdlp_json_with_selection(
                 available_at_epoch_secs: avail,
                 requires_ytdlp_downloader: false,
                 strip_audio,
+                force_keyframes_at_cuts: false,
             },
             None => {
                 let mut native = build_ytdlp_native_item(
@@ -2876,6 +3011,7 @@ pub fn parse_ytdlp_json_with_selection(
                             available_at_epoch_secs: avail,
                             requires_ytdlp_downloader: false,
                             strip_audio: false,
+                            force_keyframes_at_cuts: false,
                         }
                     } else {
                         let mut native = build_ytdlp_native_item(
@@ -2911,6 +3047,10 @@ pub fn parse_ytdlp_json_with_selection(
     };
 
     let mut final_item = item;
+    if has_clip_section(root_obj) || has_clip_section(entry) {
+        final_item.requires_ytdlp_downloader = true;
+        final_item.force_keyframes_at_cuts = true;
+    }
     let base_title = final_item.title.as_deref().unwrap_or("media");
     final_item.filename_stem = sanitize_filename(base_title, MAX_STEM_LEN);
     let media_kind = final_item.kind;
@@ -2940,9 +3080,23 @@ fn build_video_option_label(height: Option<u64>, _filesize_bytes: Option<u64>) -
     }
 }
 
-fn build_audio_option_label(kbps: Option<u64>, _filesize_bytes: Option<u64>) -> String {
-    match kbps {
+fn build_audio_option_label(
+    kbps: Option<u64>,
+    language: Option<&str>,
+    is_original: bool,
+    is_descriptive: bool,
+) -> String {
+    let mut label = match kbps {
         Some(k) => format!("{k} kbps"),
         None => "Audio".to_owned(),
+    };
+    if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
+        label.push_str(&format!(" · {lang}"));
     }
+    if is_original {
+        label.push_str(" (Original)");
+    } else if is_descriptive {
+        label.push_str(" (Descriptive)");
+    }
+    label
 }

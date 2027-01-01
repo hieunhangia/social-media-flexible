@@ -17,14 +17,66 @@ pub struct RemuxRequest {
     pub audio_path: PathBuf,
     pub output_path: PathBuf,
     pub delete_inputs: bool,
+    pub video_codec: Option<String>,
 }
 
-pub fn build_ffmpeg_args(
+pub fn is_hevc_codec(codec: Option<&str>) -> bool {
+    let Some(raw) = codec else {
+        return false;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("hev")
+        || lower.starts_with("hvc")
+        || lower.starts_with("h265")
+        || lower.starts_with("h.265")
+        || lower.starts_with("hevc")
+}
+
+pub fn is_mp4_compatible_vcodec(codec: Option<&str>, ext: &str) -> bool {
+    if let Some(raw) = codec.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        return lower.starts_with("avc")
+            || lower.starts_with("h264")
+            || lower.starts_with("h.264")
+            || lower.starts_with("hev")
+            || lower.starts_with("hvc")
+            || lower.starts_with("h265")
+            || lower.starts_with("h.265")
+            || lower.starts_with("hevc")
+            || lower.starts_with("mp4v");
+    }
+    matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov")
+}
+
+fn is_mp4_family_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov"))
+}
+
+fn push_mp4_output_flags(
+    args: &mut Vec<OsString>,
+    temp_output_path: &Path,
+    video_codec: Option<&str>,
+    copy_video: bool,
+) {
+    if is_mp4_family_path(temp_output_path) {
+        if copy_video && is_hevc_codec(video_codec) {
+            args.push(OsString::from("-tag:v"));
+            args.push(OsString::from("hvc1"));
+        }
+        args.push(OsString::from("-movflags"));
+        args.push(OsString::from("+faststart"));
+    }
+}
+
+pub fn build_ffmpeg_args_with_codec(
     video_path: &Path,
     audio_path: &Path,
     temp_output_path: &Path,
+    video_codec: Option<&str>,
 ) -> Vec<OsString> {
-    vec![
+    let mut args = vec![
         OsString::from("-y"),
         OsString::from("-hide_banner"),
         OsString::from("-loglevel"),
@@ -39,12 +91,26 @@ pub fn build_ffmpeg_args(
         OsString::from("1:a:0"),
         OsString::from("-c"),
         OsString::from("copy"),
-        temp_output_path.as_os_str().to_os_string(),
-    ]
+    ];
+    push_mp4_output_flags(&mut args, temp_output_path, video_codec, true);
+    args.push(temp_output_path.as_os_str().to_os_string());
+    args
 }
 
-pub fn build_strip_audio_ffmpeg_args(input_path: &Path, temp_output_path: &Path) -> Vec<OsString> {
-    vec![
+pub fn build_ffmpeg_args(
+    video_path: &Path,
+    audio_path: &Path,
+    temp_output_path: &Path,
+) -> Vec<OsString> {
+    build_ffmpeg_args_with_codec(video_path, audio_path, temp_output_path, None)
+}
+
+pub fn build_strip_audio_ffmpeg_args(
+    input_path: &Path,
+    temp_output_path: &Path,
+    video_codec: Option<&str>,
+) -> Vec<OsString> {
+    let mut args = vec![
         OsString::from("-y"),
         OsString::from("-hide_banner"),
         OsString::from("-loglevel"),
@@ -56,8 +122,10 @@ pub fn build_strip_audio_ffmpeg_args(input_path: &Path, temp_output_path: &Path)
         OsString::from("-an"),
         OsString::from("-c:v"),
         OsString::from("copy"),
-        temp_output_path.as_os_str().to_os_string(),
-    ]
+    ];
+    push_mp4_output_flags(&mut args, temp_output_path, video_codec, true);
+    args.push(temp_output_path.as_os_str().to_os_string());
+    args
 }
 
 pub async fn remux_lossless(
@@ -93,7 +161,12 @@ pub async fn remux_lossless(
     let temp_output_path = make_temp_output_path(&req.output_path);
     remove_file_if_exists(&temp_output_path).await;
 
-    let args = build_ffmpeg_args(&req.video_path, &req.audio_path, &temp_output_path);
+    let args = build_ffmpeg_args_with_codec(
+        &req.video_path,
+        &req.audio_path,
+        &temp_output_path,
+        req.video_codec.as_deref(),
+    );
     run_ffmpeg_to_temp(ffmpeg_path, args, &temp_output_path, &req.output_path, cancel).await?;
 
     if req.delete_inputs {
@@ -111,11 +184,24 @@ pub async fn strip_audio_lossless(
     delete_input: bool,
     cancel: CancelToken,
 ) -> Result<PathBuf, AppError> {
-    convert_to_mp4(ffmpeg_path, input_path, output_path, true, delete_input, cancel).await
+    convert_to_mp4(
+        ffmpeg_path,
+        input_path,
+        output_path,
+        true,
+        None,
+        delete_input,
+        cancel,
+    )
+    .await
 }
 
-pub fn build_mp3_ffmpeg_args(input_path: &Path, temp_output_path: &Path) -> Vec<OsString> {
-    vec![
+pub fn build_mp3_ffmpeg_args(
+    input_path: &Path,
+    temp_output_path: &Path,
+    title: Option<&str>,
+) -> Vec<OsString> {
+    let mut args = vec![
         OsString::from("-y"),
         OsString::from("-hide_banner"),
         OsString::from("-loglevel"),
@@ -127,14 +213,29 @@ pub fn build_mp3_ffmpeg_args(input_path: &Path, temp_output_path: &Path) -> Vec<
         OsString::from("libmp3lame"),
         OsString::from("-q:a"),
         OsString::from("2"),
-        temp_output_path.as_os_str().to_os_string(),
-    ]
+        OsString::from("-id3v2_version"),
+        OsString::from("3"),
+    ];
+    if let Some(raw_title) = title {
+        let cleaned: String = raw_title
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect();
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            args.push(OsString::from("-metadata"));
+            args.push(OsString::from(format!("title={trimmed}")));
+        }
+    }
+    args.push(temp_output_path.as_os_str().to_os_string());
+    args
 }
 
 pub async fn convert_to_mp3(
     ffmpeg_path: &str,
     input_path: &Path,
     output_path: &Path,
+    title: Option<&str>,
     delete_input: bool,
     cancel: CancelToken,
 ) -> Result<PathBuf, AppError> {
@@ -158,7 +259,7 @@ pub async fn convert_to_mp3(
     let temp_output_path = make_temp_output_path(output_path);
     remove_file_if_exists(&temp_output_path).await;
 
-    let args = build_mp3_ffmpeg_args(input_path, &temp_output_path);
+    let args = build_mp3_ffmpeg_args(input_path, &temp_output_path, title);
     run_ffmpeg_to_temp(ffmpeg_path, args, &temp_output_path, output_path, cancel).await?;
 
     if delete_input && input_path != output_path {
@@ -173,6 +274,7 @@ pub async fn convert_to_mp4(
     input_path: &Path,
     output_path: &Path,
     strip_audio: bool,
+    video_codec: Option<&str>,
     delete_input: bool,
     cancel: CancelToken,
 ) -> Result<PathBuf, AppError> {
@@ -193,47 +295,67 @@ pub async fn convert_to_mp4(
         })?;
     }
 
+    let in_ext = input_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let can_try_copy = match video_codec {
+        Some(_) => is_mp4_compatible_vcodec(video_codec, &in_ext),
+        None => true,
+    };
+
     let temp_output_path = make_temp_output_path(output_path);
     remove_file_if_exists(&temp_output_path).await;
 
-    let copy_args = if strip_audio {
-        build_strip_audio_ffmpeg_args(input_path, &temp_output_path)
-    } else {
-        vec![
-            OsString::from("-y"),
-            OsString::from("-hide_banner"),
-            OsString::from("-loglevel"),
-            OsString::from("error"),
-            OsString::from("-i"),
-            input_path.as_os_str().to_os_string(),
-            OsString::from("-map"),
-            OsString::from("0:v:0"),
-            OsString::from("-map"),
-            OsString::from("0:a?"),
-            OsString::from("-c:v"),
-            OsString::from("copy"),
-            OsString::from("-c:a"),
-            OsString::from("aac"),
-            OsString::from("-b:a"),
-            OsString::from("192k"),
-            temp_output_path.as_os_str().to_os_string(),
-        ]
-    };
+    let mut need_transcode = !can_try_copy;
+    if can_try_copy {
+        let copy_args = if strip_audio {
+            build_strip_audio_ffmpeg_args(input_path, &temp_output_path, video_codec)
+        } else {
+            let mut args = vec![
+                OsString::from("-y"),
+                OsString::from("-hide_banner"),
+                OsString::from("-loglevel"),
+                OsString::from("error"),
+                OsString::from("-i"),
+                input_path.as_os_str().to_os_string(),
+                OsString::from("-map"),
+                OsString::from("0:v:0"),
+                OsString::from("-map"),
+                OsString::from("0:a?"),
+                OsString::from("-c:v"),
+                OsString::from("copy"),
+                OsString::from("-c:a"),
+                OsString::from("aac"),
+                OsString::from("-b:a"),
+                OsString::from("192k"),
+            ];
+            push_mp4_output_flags(&mut args, &temp_output_path, video_codec, true);
+            args.push(temp_output_path.as_os_str().to_os_string());
+            args
+        };
 
-    let first_res = run_ffmpeg_to_temp(
-        ffmpeg_path,
-        copy_args,
-        &temp_output_path,
-        output_path,
-        cancel.clone(),
-    )
-    .await;
-
-    if let Err(err) = first_res {
-        if cancel.is_canceled() || matches!(err, AppError::Canceled(_)) || is_ffmpeg_spawn_error(&err)
+        if let Err(err) = run_ffmpeg_to_temp(
+            ffmpeg_path,
+            copy_args,
+            &temp_output_path,
+            output_path,
+            cancel.clone(),
+        )
+        .await
         {
-            return Err(err);
+            if cancel.is_canceled()
+                || matches!(err, AppError::Canceled(_))
+                || is_ffmpeg_spawn_error(&err)
+            {
+                return Err(err);
+            }
+            need_transcode = true;
         }
+    }
+
+    if need_transcode {
         remove_file_if_exists(&temp_output_path).await;
         let mut transcode_args = vec![
             OsString::from("-y"),
@@ -260,12 +382,15 @@ pub async fn convert_to_mp4(
         transcode_args.extend([
             OsString::from("-c:v"),
             OsString::from("libx264"),
+            OsString::from("-pix_fmt"),
+            OsString::from("yuv420p"),
             OsString::from("-preset"),
             OsString::from("veryfast"),
             OsString::from("-crf"),
             OsString::from("22"),
-            temp_output_path.as_os_str().to_os_string(),
         ]);
+        push_mp4_output_flags(&mut transcode_args, &temp_output_path, None, false);
+        transcode_args.push(temp_output_path.as_os_str().to_os_string());
         run_ffmpeg_to_temp(
             ffmpeg_path,
             transcode_args,
@@ -324,53 +449,73 @@ pub async fn remux_to_mp4(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     let mp4_native_audio = matches!(a_ext.as_str(), "m4a" | "aac" | "mp4" | "mp3");
-    let mp4_native_video = matches!(v_ext.as_str(), "mp4" | "m4v" | "mov");
+    let mp4_native_video = is_mp4_compatible_vcodec(req.video_codec.as_deref(), &v_ext);
 
     let temp_output_path = make_temp_output_path(&req.output_path);
     remove_file_if_exists(&temp_output_path).await;
 
-    let first_args = if mp4_native_video && mp4_native_audio {
-        build_ffmpeg_args(&req.video_path, &req.audio_path, &temp_output_path)
-    } else {
-        vec![
-            OsString::from("-y"),
-            OsString::from("-hide_banner"),
-            OsString::from("-loglevel"),
-            OsString::from("error"),
-            OsString::from("-i"),
-            req.video_path.as_os_str().to_os_string(),
-            OsString::from("-i"),
-            req.audio_path.as_os_str().to_os_string(),
-            OsString::from("-map"),
-            OsString::from("0:v:0"),
-            OsString::from("-map"),
-            OsString::from("1:a:0"),
-            OsString::from("-c:v"),
-            OsString::from("copy"),
-            OsString::from("-c:a"),
-            OsString::from("aac"),
-            OsString::from("-b:a"),
-            OsString::from("192k"),
-            temp_output_path.as_os_str().to_os_string(),
-        ]
-    };
+    let mut need_transcode = !mp4_native_video;
+    if mp4_native_video {
+        let first_args = if mp4_native_audio {
+            build_ffmpeg_args_with_codec(
+                &req.video_path,
+                &req.audio_path,
+                &temp_output_path,
+                req.video_codec.as_deref(),
+            )
+        } else {
+            let mut args = vec![
+                OsString::from("-y"),
+                OsString::from("-hide_banner"),
+                OsString::from("-loglevel"),
+                OsString::from("error"),
+                OsString::from("-i"),
+                req.video_path.as_os_str().to_os_string(),
+                OsString::from("-i"),
+                req.audio_path.as_os_str().to_os_string(),
+                OsString::from("-map"),
+                OsString::from("0:v:0"),
+                OsString::from("-map"),
+                OsString::from("1:a:0"),
+                OsString::from("-c:v"),
+                OsString::from("copy"),
+                OsString::from("-c:a"),
+                OsString::from("aac"),
+                OsString::from("-b:a"),
+                OsString::from("192k"),
+            ];
+            push_mp4_output_flags(
+                &mut args,
+                &temp_output_path,
+                req.video_codec.as_deref(),
+                true,
+            );
+            args.push(temp_output_path.as_os_str().to_os_string());
+            args
+        };
 
-    let first_res = run_ffmpeg_to_temp(
-        ffmpeg_path,
-        first_args,
-        &temp_output_path,
-        &req.output_path,
-        cancel.clone(),
-    )
-    .await;
-
-    if let Err(err) = first_res {
-        if cancel.is_canceled() || matches!(err, AppError::Canceled(_)) || is_ffmpeg_spawn_error(&err)
+        if let Err(err) = run_ffmpeg_to_temp(
+            ffmpeg_path,
+            first_args,
+            &temp_output_path,
+            &req.output_path,
+            cancel.clone(),
+        )
+        .await
         {
-            return Err(err);
+            if cancel.is_canceled()
+                || matches!(err, AppError::Canceled(_))
+                || is_ffmpeg_spawn_error(&err)
+            {
+                return Err(err);
+            }
+            need_transcode = true;
         }
+    }
+
+    if need_transcode {
         remove_file_if_exists(&temp_output_path).await;
-        let transcode_args = vec![
+        let mut transcode_args = vec![
             OsString::from("-y"),
             OsString::from("-hide_banner"),
             OsString::from("-loglevel"),
@@ -385,6 +530,8 @@ pub async fn remux_to_mp4(
             OsString::from("1:a:0"),
             OsString::from("-c:v"),
             OsString::from("libx264"),
+            OsString::from("-pix_fmt"),
+            OsString::from("yuv420p"),
             OsString::from("-preset"),
             OsString::from("veryfast"),
             OsString::from("-crf"),
@@ -393,8 +540,9 @@ pub async fn remux_to_mp4(
             OsString::from("aac"),
             OsString::from("-b:a"),
             OsString::from("192k"),
-            temp_output_path.as_os_str().to_os_string(),
         ];
+        push_mp4_output_flags(&mut transcode_args, &temp_output_path, None, false);
+        transcode_args.push(temp_output_path.as_os_str().to_os_string());
         run_ffmpeg_to_temp(
             ffmpeg_path,
             transcode_args,
@@ -569,5 +717,99 @@ async fn remove_file_if_exists(path: &Path) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_helpers_classify_hevc_and_mp4_compatibility() {
+        assert!(is_hevc_codec(Some("hev1.1.6.L93.B0")));
+        assert!(is_hevc_codec(Some("hvc1")));
+        assert!(is_hevc_codec(Some("H265")));
+        assert!(is_hevc_codec(Some("h.265")));
+        assert!(is_hevc_codec(Some("hevc")));
+        assert!(!is_hevc_codec(Some("avc1.640028")));
+        assert!(!is_hevc_codec(None));
+
+        assert!(is_mp4_compatible_vcodec(Some("avc1.640028"), "mkv"));
+        assert!(is_mp4_compatible_vcodec(Some("hev1"), "mp4"));
+        assert!(is_mp4_compatible_vcodec(Some("hvc1"), "mp4"));
+        assert!(is_mp4_compatible_vcodec(Some("mp4v.20.8"), "webm"));
+        assert!(!is_mp4_compatible_vcodec(Some("vp09.00.51.08"), "mp4"));
+        assert!(!is_mp4_compatible_vcodec(Some("av01.0.05M.08"), "mp4"));
+        assert!(!is_mp4_compatible_vcodec(Some("vp8"), "webm"));
+        assert!(!is_mp4_compatible_vcodec(Some("theora"), "ogg"));
+        assert!(is_mp4_compatible_vcodec(None, "mp4"));
+        assert!(is_mp4_compatible_vcodec(None, "m4v"));
+        assert!(is_mp4_compatible_vcodec(None, "mov"));
+        assert!(!is_mp4_compatible_vcodec(None, "webm"));
+        assert!(!is_mp4_compatible_vcodec(None, "mkv"));
+    }
+
+    #[test]
+    fn build_ffmpeg_args_with_codec_applies_mp4_faststart_and_hvc1_tag() {
+        let v = Path::new("v.mp4");
+        let a = Path::new("a.m4a");
+
+        let mp4_avc: Vec<String> =
+            build_ffmpeg_args_with_codec(v, a, Path::new("out.remuxing.mp4"), Some("avc1.640028"))
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert!(mp4_avc.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+        assert!(!mp4_avc.contains(&"-tag:v".to_owned()));
+
+        let mp4_hevc: Vec<String> =
+            build_ffmpeg_args_with_codec(v, a, Path::new("out.remuxing.mp4"), Some("hev1.1.6.L93"))
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert!(mp4_hevc.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+        assert!(mp4_hevc.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+
+        let mkv_hevc: Vec<String> =
+            build_ffmpeg_args_with_codec(v, a, Path::new("out.remuxing.mkv"), Some("hev1.1.6.L93"))
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert!(!mkv_hevc.contains(&"-tag:v".to_owned()));
+        assert!(!mkv_hevc.contains(&"-movflags".to_owned()));
+    }
+
+    #[test]
+    fn build_mp3_ffmpeg_args_sets_id3v2_3_and_sanitized_title() {
+        let with_title: Vec<String> = build_mp3_ffmpeg_args(
+            Path::new("in.m4a"),
+            Path::new("out.mp3"),
+            Some("  Hello\r\nWorld\0!  "),
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(with_title.windows(2).any(|w| w == ["-id3v2_version", "3"]));
+        assert!(
+            with_title
+                .windows(2)
+                .any(|w| w == ["-metadata", "title=HelloWorld!"])
+        );
+
+        let blank_title: Vec<String> =
+            build_mp3_ffmpeg_args(Path::new("in.m4a"), Path::new("out.mp3"), Some(" \r\n\0 "))
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert!(blank_title.windows(2).any(|w| w == ["-id3v2_version", "3"]));
+        assert!(!blank_title.contains(&"-metadata".to_owned()));
+
+        let no_title: Vec<String> =
+            build_mp3_ffmpeg_args(Path::new("in.m4a"), Path::new("out.mp3"), None)
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert!(no_title.windows(2).any(|w| w == ["-id3v2_version", "3"]));
+        assert!(!no_title.contains(&"-metadata".to_owned()));
     }
 }

@@ -525,15 +525,18 @@ async fn cancel_handle_drop_does_not_trigger_cancellation() {
 }
 
 #[test]
-fn build_ffmpeg_args_omits_faststart_for_single_pass_remux() {
+fn build_ffmpeg_args_adds_faststart_only_for_mp4_family() {
     let v = Path::new("v.mp4");
     let a = Path::new("a.m4a");
 
     let mp4_args = build_ffmpeg_args(v, a, Path::new("out.remuxing.mp4"));
     assert!(mp4_args.iter().any(|x| x == OsStr::new("-c")));
     assert!(mp4_args.iter().any(|x| x == OsStr::new("copy")));
-    assert!(!mp4_args.iter().any(|x| x == OsStr::new("-movflags")));
-    assert!(!mp4_args.iter().any(|x| x == OsStr::new("+faststart")));
+    assert!(
+        mp4_args
+            .windows(2)
+            .any(|w| w == [OsStr::new("-movflags"), OsStr::new("+faststart")])
+    );
 
     let mkv_args = build_ffmpeg_args(v, a, Path::new("out.remuxing.mkv"));
     assert!(!mkv_args.iter().any(|x| x == OsStr::new("-movflags")));
@@ -572,6 +575,7 @@ async fn remux_lossless_error_paths_and_no_leftover_temp() {
             audio_path: existing_a.clone(),
             output_path: output.clone(),
             delete_inputs: false,
+            video_codec: None,
         },
         token.clone(),
     )
@@ -589,6 +593,7 @@ async fn remux_lossless_error_paths_and_no_leftover_temp() {
             audio_path: existing_a,
             output_path: output,
             delete_inputs: false,
+            video_codec: None,
         },
         token,
     )

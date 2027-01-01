@@ -946,6 +946,7 @@ fn build_ytdlp_args_youtube_options_and_no_impersonate() {
         args.windows(2)
             .any(|w| w == ["--extractor-args", "youtube:player_client=tv_downgraded,web"])
     );
+    assert!(args.windows(2).any(|w| w == ["-S", "lang"]));
     assert!(args.windows(2).any(|w| w == ["--cookies", "/tmp/ephemeral.txt"]));
 }
 
@@ -1279,6 +1280,7 @@ async fn ytdlp_progress_parser_and_native_download_mock() {
             ..Default::default()
         },
         None,
+        false,
     )
     .into_iter()
     .map(|s| s.to_string_lossy().into_owned())
@@ -1325,6 +1327,7 @@ async fn ytdlp_progress_parser_and_native_download_mock() {
         None,
         &YtdlpConfig::default(),
         None,
+        false,
         t,
         Some(Arc::new(move |prog| {
             seen_dl_c.store(prog.downloaded_bytes, Ordering::Relaxed);
@@ -1660,6 +1663,7 @@ fn build_ytdlp_download_args_impersonates_tiktok_but_not_youtube() {
             ..Default::default()
         },
         None,
+        false,
     )
     .into_iter()
     .map(|s| s.to_string_lossy().into_owned())
@@ -1676,6 +1680,7 @@ fn build_ytdlp_download_args_impersonates_tiktok_but_not_youtube() {
             ..Default::default()
         },
         None,
+        false,
     )
     .into_iter()
     .map(|s| s.to_string_lossy().into_owned())
@@ -1864,6 +1869,7 @@ fn build_ytdlp_args_uses_muxed_first_format_selector_for_tiktok() {
             ..Default::default()
         },
         None,
+        false,
     )
     .into_iter()
     .map(|s| s.to_string_lossy().into_owned())
@@ -2029,7 +2035,7 @@ fn parse_ytdlp_inspect_json_lists_dedups_and_sorts_video_and_audio_options() {
     assert_eq!(inspected.audio_options[0].id, "251");
     assert_eq!(inspected.audio_options[0].label, "160 kbps");
     assert_eq!(inspected.audio_options[1].id, "140");
-    assert_eq!(inspected.audio_options[1].label, "128 kbps");
+    assert_eq!(inspected.audio_options[1].label, "128 kbps · vi");
     assert_eq!(inspected.default_audio_id.as_deref(), Some("251"));
 
     // Selection: Merged (video + audio)
@@ -2427,4 +2433,187 @@ fn parse_ytdlp_json_with_selection_preserves_all_entries_for_multi_entry_carouse
     assert_eq!(audio_only.items[1].output_ext, "jpg");
     assert_eq!(audio_only.items[2].kind, MediaKind::Audio);
     assert_eq!(audio_only.items[2].output_ext, "mp3");
+}
+
+#[test]
+fn build_ytdlp_download_args_handles_force_keyframes_and_youtube_lang_sort() {
+    let yt_args: Vec<String> = build_ytdlp_download_args(
+        "https://www.youtube.com/clip/UgkxExample",
+        Path::new("/tmp/yt"),
+        "ffmpeg",
+        &YtdlpArgOptions {
+            deno_path: "deno",
+            ..Default::default()
+        },
+        None,
+        true,
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    assert!(yt_args.windows(2).any(|w| w == ["-S", "lang"]));
+    assert!(yt_args.contains(&"--force-keyframes-at-cuts".to_owned()));
+
+    let tt_args: Vec<String> = build_ytdlp_download_args(
+        "https://www.tiktok.com/@u/video/1",
+        Path::new("/tmp/tt"),
+        "ffmpeg",
+        &YtdlpArgOptions {
+            deno_path: "deno",
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .into_iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect();
+    assert!(!tt_args.windows(2).any(|w| w == ["-S", "lang"]));
+    assert!(!tt_args.contains(&"--force-keyframes-at-cuts".to_owned()));
+}
+
+#[test]
+fn parse_ytdlp_json_marks_clip_sections_for_native_keyframe_cuts() {
+    use smf_core::core::models::DownloadMode;
+    use smf_core::extractors::FormatSelection;
+    use smf_core::extractors::parse_ytdlp_json_with_selection;
+
+    let clip_raw = r#"{
+        "title": "Highlight Clip",
+        "section_start": 12.5,
+        "section_end": 42.0,
+        "formats": [
+            {
+                "format_id": "137",
+                "url": "https://rr1.googlevideo.com/v1080.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "vcodec": "avc1.640028",
+                "acodec": "none",
+                "height": 1080
+            },
+            {
+                "format_id": "140",
+                "url": "https://rr1.googlevideo.com/a128.m4a",
+                "ext": "m4a",
+                "protocol": "https",
+                "vcodec": "none",
+                "acodec": "mp4a.40.2",
+                "abr": 128.0
+            }
+        ]
+    }"#;
+
+    let parsed =
+        parse_ytdlp_json("https://www.youtube.com/clip/UgkxClip", clip_raw).expect("clip parse");
+    assert!(parsed.items[0].requires_ytdlp_downloader);
+    assert!(parsed.items[0].force_keyframes_at_cuts);
+    assert_eq!(parsed.items[0].primary.vcodec.as_deref(), Some("avc1.640028"));
+
+    let selected = parse_ytdlp_json_with_selection(
+        "https://www.youtube.com/clip/UgkxClip",
+        clip_raw,
+        &FormatSelection {
+            video_format_id: Some("137".to_owned()),
+            audio_format_id: Some("140".to_owned()),
+            download_mode: DownloadMode::Merged,
+        },
+    )
+    .expect("clip selection parse");
+    assert!(selected.items[0].requires_ytdlp_downloader);
+    assert!(selected.items[0].force_keyframes_at_cuts);
+    assert_eq!(
+        selected.items[0].primary.vcodec.as_deref(),
+        Some("avc1.640028")
+    );
+}
+
+#[test]
+fn parse_ytdlp_audio_dubbing_preserves_languages_labels_and_prefers_original() {
+    use smf_core::extractors::parse_ytdlp_inspect_json;
+
+    let raw = r#"{
+        "title": "Dubbed Video",
+        "formats": [
+            {
+                "format_id": "137",
+                "url": "https://rr1.googlevideo.com/v1080.mp4",
+                "ext": "mp4",
+                "protocol": "https",
+                "vcodec": "avc1.640028",
+                "acodec": "none",
+                "height": 1080
+            },
+            {
+                "format_id": "140-desc",
+                "url": "https://rr1.googlevideo.com/a_desc.m4a",
+                "ext": "m4a",
+                "protocol": "https",
+                "vcodec": "none",
+                "acodec": "mp4a.40.2",
+                "abr": 128.0,
+                "tbr": 128.0,
+                "language": "en-US",
+                "language_preference": -10,
+                "format_note": "English (US) descriptive"
+            },
+            {
+                "format_id": "140-vi",
+                "url": "https://rr1.googlevideo.com/a_vi.m4a",
+                "ext": "m4a",
+                "protocol": "https",
+                "vcodec": "none",
+                "acodec": "mp4a.40.2",
+                "abr": 128.0,
+                "tbr": 128.0,
+                "language": "vi",
+                "language_preference": -1,
+                "format_note": "Vietnamese dubbed"
+            },
+            {
+                "format_id": "140-en",
+                "url": "https://rr1.googlevideo.com/a_en.m4a",
+                "ext": "m4a",
+                "protocol": "https",
+                "vcodec": "none",
+                "acodec": "mp4a.40.2",
+                "abr": 128.0,
+                "tbr": 128.0,
+                "language": "en-US",
+                "language_preference": 10,
+                "format_note": "English (US) original"
+            }
+        ]
+    }"#;
+
+    let inspected =
+        parse_ytdlp_inspect_json("https://www.youtube.com/watch?v=dub1", raw).expect("inspect");
+    assert_eq!(inspected.audio_options.len(), 3);
+    assert_eq!(inspected.default_audio_id.as_deref(), Some("140-en"));
+    assert_eq!(inspected.audio_options[0].id, "140-en");
+    assert_eq!(
+        inspected.audio_options[0].label,
+        "128 kbps · en-US (Original)"
+    );
+    assert_eq!(inspected.audio_options[1].id, "140-vi");
+    assert_eq!(inspected.audio_options[1].label, "128 kbps · vi");
+    assert_eq!(inspected.audio_options[2].id, "140-desc");
+    assert_eq!(
+        inspected.audio_options[2].label,
+        "128 kbps · en-US (Descriptive)"
+    );
+
+    let fallback =
+        parse_ytdlp_json("https://www.youtube.com/watch?v=dub1", raw).expect("fallback");
+    assert_eq!(
+        fallback.items[0].audio.as_ref().map(|a| a.url.as_str()),
+        Some("https://rr1.googlevideo.com/a_en.m4a")
+    );
+    assert_eq!(
+        fallback.items[0]
+            .audio
+            .as_ref()
+            .and_then(|a| a.acodec.as_deref()),
+        Some("mp4a.40.2")
+    );
 }

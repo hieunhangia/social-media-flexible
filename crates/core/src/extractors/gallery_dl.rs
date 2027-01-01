@@ -149,12 +149,15 @@ pub fn parse_gallery_dl_json(
                         headers,
                         delivery,
                         mirrors: Vec::new(),
+                        vcodec: None,
+                        acodec: None,
                     },
                     audio: None,
                     output_ext: ext,
                     available_at_epoch_secs: None,
                     requires_ytdlp_downloader: false,
                     strip_audio: false,
+                    force_keyframes_at_cuts: false,
                 });
             }
             _ => {}

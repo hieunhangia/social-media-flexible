@@ -745,6 +745,7 @@ pub async fn run_split_tracks(
             audio_path: audio_temp.clone(),
             output_path: final_output_path.to_path_buf(),
             delete_inputs: true,
+            video_codec: None,
         },
         cancel,
     )

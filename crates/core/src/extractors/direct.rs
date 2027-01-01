@@ -65,6 +65,8 @@ pub fn extract_direct(
         headers: item.headers,
         delivery,
         mirrors: Vec::new(),
+        vcodec: None,
+        acodec: None,
     };
 
     Ok(ExtractionResult {
@@ -82,6 +84,7 @@ pub fn extract_direct(
             available_at_epoch_secs: None,
             requires_ytdlp_downloader: false,
             strip_audio: false,
+            force_keyframes_at_cuts: false,
         }],
     })
 }

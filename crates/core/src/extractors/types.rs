@@ -47,6 +47,10 @@ pub struct ExtractedTrack {
     pub delivery: TrackDelivery,
     #[serde(default)]
     pub mirrors: Vec<TrackMirror>,
+    #[serde(default)]
+    pub vcodec: Option<String>,
+    #[serde(default)]
+    pub acodec: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +67,8 @@ pub struct ExtractedMedia {
     pub requires_ytdlp_downloader: bool,
     #[serde(default)]
     pub strip_audio: bool,
+    #[serde(default)]
+    pub force_keyframes_at_cuts: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -266,9 +272,10 @@ pub(crate) fn is_audio_ext(ext: &str) -> bool {
     AUDIO_EXTS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
-fn is_windows_reserved_name(name: &str) -> bool {
+pub fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
     matches!(
-        name.to_ascii_uppercase().as_str(),
+        stem.to_ascii_uppercase().as_str(),
         "CON"
             | "PRN"
             | "AUX"
@@ -292,4 +299,20 @@ fn is_windows_reserved_name(name: &str) -> bool {
             | "LPT8"
             | "LPT9"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_windows_reserved_name;
+
+    #[test]
+    fn is_windows_reserved_name_checks_stem_before_first_dot() {
+        assert!(is_windows_reserved_name("CON"));
+        assert!(is_windows_reserved_name("CON.mp4"));
+        assert!(is_windows_reserved_name("nul.txt"));
+        assert!(is_windows_reserved_name("aux.jpg"));
+        assert!(is_windows_reserved_name("COM1.tar.gz"));
+        assert!(!is_windows_reserved_name("normal.mp4"));
+        assert!(!is_windows_reserved_name("CON2.mp4"));
+    }
 }
