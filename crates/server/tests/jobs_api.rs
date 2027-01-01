@@ -158,6 +158,7 @@ impl TestEnv {
             public_base_url: None,
             file_ttl_seconds: 3600,
             cleanup_interval_seconds: 60,
+            tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
         };
         let state = AppState::new(config, storage.clone()).expect("app state");
@@ -446,6 +447,7 @@ async fn direct_single_skips_crc32_and_album_commits_atomically_with_lazy_zip() 
             public_base_url: None,
             file_ttl_seconds: 3600,
             cleanup_interval_seconds: 60,
+            tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
         };
         let album_state = AppState::new(album_config, album_storage.clone()).expect("album state");
@@ -1090,23 +1092,16 @@ async fn ws_rejects_missing_token_and_upgrades_with_valid_token() {
 }
 
 #[tokio::test]
-async fn update_ytdlp_missing_binary_returns_422() {
+async fn update_ytdlp_endpoint_removed_returns_404() {
     let env = TestEnv::new();
-    let (status, json) = send_json(&env.app, Method::POST, "/api/system/update-ytdlp", None).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(json["error"]["code"], "external_tool");
-    assert_eq!(json["error"]["detail_code"], "tool_missing");
-    assert_eq!(json["error"]["requires_cookie"], false);
-    assert!(
-        json["error"]["message"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-    );
-    assert!(
-        json["error"]["user_message"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty() && !s.is_ascii())
-    );
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/system/update-ytdlp")
+        .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .body(Body::empty())
+        .expect("build request");
+    let res = env.app.clone().oneshot(req).await.expect("send request");
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -1633,6 +1628,7 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_commits() {
         public_base_url: None,
         file_ttl_seconds: 3600,
         cleanup_interval_seconds: 60,
+        tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
     let state = AppState::new(config, storage.clone()).expect("app state");
@@ -1736,6 +1732,7 @@ async fn parallel_album_downloads_concurrently_and_preserves_order() {
         public_base_url: None,
         file_ttl_seconds: 3600,
         cleanup_interval_seconds: 60,
+        tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
     let state = AppState::new(config, storage.clone()).expect("app state");
@@ -1881,6 +1878,7 @@ async fn retry_failed_server_job_resumes_from_checkpoint() {
         public_base_url: None,
         file_ttl_seconds: 3600,
         cleanup_interval_seconds: 60,
+        tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
     let state = AppState::new(config, storage.clone()).expect("state");
@@ -2019,6 +2017,7 @@ async fn inspect_endpoint_returns_options_caches_and_supports_selected_audio_job
         public_base_url: None,
         file_ttl_seconds: 3600,
         cleanup_interval_seconds: 60,
+        tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
     let state = AppState::new(config, storage.clone()).expect("state");
@@ -2134,6 +2133,7 @@ async fn server_cookie_code_is_ephemeral_validated_and_bypasses_inspect_cache() 
         public_base_url: None,
         file_ttl_seconds: 3600,
         cleanup_interval_seconds: 60,
+        tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
     let state = AppState::new(config, storage).expect("state");

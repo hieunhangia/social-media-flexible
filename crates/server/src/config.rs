@@ -21,6 +21,8 @@ const MIN_FILE_TTL_SECONDS: u64 = 60;
 const MAX_FILE_TTL_SECONDS: u64 = 604_800;
 const DEFAULT_CLEANUP_INTERVAL_SECONDS: u64 = 60;
 const MIN_CLEANUP_INTERVAL_SECONDS: u64 = 10;
+const DEFAULT_TOOL_UPDATE_INTERVAL_SECONDS: u64 = 86_400;
+const MIN_TOOL_UPDATE_INTERVAL_SECONDS: u64 = 3_600;
 const DEFAULT_MAX_STORAGE_MB: u64 = 20480;
 const FORBIDDEN_DEFAULT_TOKEN: &str = "change-me-local-token";
 
@@ -40,6 +42,7 @@ pub struct AppConfig {
     pub public_base_url: Option<String>,
     pub file_ttl_seconds: u64,
     pub cleanup_interval_seconds: u64,
+    pub tool_update_interval_seconds: u64,
     pub max_storage_mb: u64,
 }
 
@@ -136,6 +139,22 @@ impl AppConfig {
             None => DEFAULT_CLEANUP_INTERVAL_SECONDS,
         };
 
+        let tool_update_interval_seconds = match non_empty("TOOL_UPDATE_INTERVAL_SECONDS") {
+            Some(raw) => {
+                let parsed = raw.parse::<u64>().map_err(|_| {
+                    AppError::BadRequest(
+                        "TOOL_UPDATE_INTERVAL_SECONDS must be 0 or a positive integer".to_owned(),
+                    )
+                })?;
+                if parsed == 0 {
+                    0
+                } else {
+                    parsed.max(MIN_TOOL_UPDATE_INTERVAL_SECONDS)
+                }
+            }
+            None => DEFAULT_TOOL_UPDATE_INTERVAL_SECONDS,
+        };
+
         let max_storage_mb = non_empty("MAX_STORAGE_MB")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(DEFAULT_MAX_STORAGE_MB);
@@ -155,6 +174,7 @@ impl AppConfig {
             public_base_url,
             file_ttl_seconds,
             cleanup_interval_seconds,
+            tool_update_interval_seconds,
             max_storage_mb,
         })
     }

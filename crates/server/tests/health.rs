@@ -31,6 +31,7 @@ fn test_state() -> AppState {
             public_base_url: None,
             file_ttl_seconds: 3600,
             cleanup_interval_seconds: 60,
+            tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
         },
         storage,

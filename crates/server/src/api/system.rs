@@ -5,9 +5,7 @@ use serde::Serialize;
 use smf_core::core::retention::calculate_storage_usage;
 use smf_core::tools::BinariesStatus;
 use smf_core::tools::probe_all_binaries;
-use smf_core::tools::update_ytdlp as run_update_ytdlp;
 
-use crate::ApiError;
 use crate::api::state::AppState;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,12 +25,6 @@ pub struct SystemStatusResponse {
     pub version: &'static str,
     pub binaries: BinariesStatus,
     pub storage: StorageStatus,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct UpdateYtdlpResponse {
-    pub updated: bool,
-    pub output: String,
 }
 
 pub async fn system_status(State(state): State<AppState>) -> Json<SystemStatusResponse> {
@@ -69,14 +61,4 @@ pub async fn system_status(State(state): State<AppState>) -> Json<SystemStatusRe
             file_ttl_seconds: state.config.file_ttl_seconds,
         },
     })
-}
-
-pub async fn update_ytdlp(
-    State(state): State<AppState>,
-) -> Result<Json<UpdateYtdlpResponse>, ApiError> {
-    let res = run_update_ytdlp(&state.config.ytdlp_path).await?;
-    Ok(Json(UpdateYtdlpResponse {
-        updated: res.updated,
-        output: res.output,
-    }))
 }

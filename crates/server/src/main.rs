@@ -91,6 +91,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let tool_updater = if cfg.tool_update_interval_seconds > 0 {
+        let (tool_update_cancel, tool_update_token) = smf_core::core::cancel::cancel_pair();
+        let tool_update_task = smf_server::tool_updater::spawn_tool_update_task(
+            cfg.ytdlp_path.clone(),
+            cfg.gallery_dl_path.clone(),
+            Duration::from_secs(cfg.tool_update_interval_seconds),
+            tool_update_token,
+        );
+        tracing::info!(
+            "Scheduled automatic tool updates every {}s (yt-dlp, gallery-dl)",
+            cfg.tool_update_interval_seconds
+        );
+        Some((tool_update_cancel, tool_update_task))
+    } else {
+        tracing::info!("Automatic tool updates disabled (TOOL_UPDATE_INTERVAL_SECONDS=0)");
+        None
+    };
+
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("Server running at http://{addr}");
@@ -102,6 +120,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     retention_cancel.cancel();
     let _ = retention_task.await;
+    if let Some((tool_update_cancel, tool_update_task)) = tool_updater {
+        tool_update_cancel.cancel();
+        let _ = tool_update_task.await;
+    }
     manager.shutdown().await;
     tracing::info!("Shutdown complete");
     Ok(())

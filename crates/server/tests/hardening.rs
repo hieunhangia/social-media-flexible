@@ -161,6 +161,7 @@ fn make_state(
         public_base_url: None,
         file_ttl_seconds: 3600,
         cleanup_interval_seconds: 60,
+        tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
     let state = AppState::new(config, storage.clone()).expect("app state");
@@ -1008,6 +1009,7 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
         public_base_url: None,
         file_ttl_seconds: 3600,
         cleanup_interval_seconds: 60,
+        tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
     let state3 = AppState::new(cfg3, storage3).expect("state3");
@@ -1249,6 +1251,7 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
         public_base_url: None,
         file_ttl_seconds: 3600,
         cleanup_interval_seconds: 60,
+        tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
     let state4 = AppState::new(cfg4, storage4.clone()).expect("state4");
@@ -1372,6 +1375,7 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
             public_base_url: None,
             file_ttl_seconds: 3600,
             cleanup_interval_seconds: 60,
+            tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
         },
         storage1.clone(),
@@ -1449,6 +1453,7 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
             public_base_url: None,
             file_ttl_seconds: 3600,
             cleanup_interval_seconds: 60,
+            tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
         },
         storage2.clone(),
@@ -1527,6 +1532,7 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
             public_base_url: None,
             file_ttl_seconds: 3600,
             cleanup_interval_seconds: 60,
+            tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
         },
         storage3.clone(),
@@ -1765,6 +1771,7 @@ async fn instagram_avatar_uses_gallery_dl_only_on_success_and_429_failure() {
             public_base_url: None,
             file_ttl_seconds: 3600,
             cleanup_interval_seconds: 60,
+            tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
         },
         storage1.clone(),
@@ -1857,6 +1864,7 @@ async fn instagram_avatar_uses_gallery_dl_only_on_success_and_429_failure() {
             public_base_url: None,
             file_ttl_seconds: 3600,
             cleanup_interval_seconds: 60,
+            tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
         },
         storage2,

@@ -37,6 +37,7 @@ fn test_config(token: &str, allowed_origins: Vec<String>, base: &std::path::Path
         public_base_url: None,
         file_ttl_seconds: 3600,
         cleanup_interval_seconds: 60,
+        tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     }
 }
@@ -368,4 +369,33 @@ async fn probe_binary_reports_unavailable_for_missing_program() {
     assert!(!status.available);
     assert_eq!(status.path, "definitely-missing-executable-12345");
     assert_eq!(status.version, None);
+}
+
+#[test]
+fn app_config_parses_tool_update_interval_seconds() {
+    let parse_with = |interval: Option<&str>| {
+        AppConfig::from_lookup(|key| match key {
+            "API_TOKEN" => Some("super-secret-token".to_owned()),
+            "TOOL_UPDATE_INTERVAL_SECONDS" => interval.map(ToOwned::to_owned),
+            _ => None,
+        })
+    };
+
+    let default_cfg = parse_with(None).expect("default config");
+    assert_eq!(default_cfg.tool_update_interval_seconds, 86_400);
+
+    let empty_cfg = parse_with(Some("  ")).expect("empty config");
+    assert_eq!(empty_cfg.tool_update_interval_seconds, 86_400);
+
+    let disabled_cfg = parse_with(Some("0")).expect("disabled config");
+    assert_eq!(disabled_cfg.tool_update_interval_seconds, 0);
+
+    let clamped_cfg = parse_with(Some("120")).expect("clamped config");
+    assert_eq!(clamped_cfg.tool_update_interval_seconds, 3_600);
+
+    let custom_cfg = parse_with(Some("43200")).expect("custom config");
+    assert_eq!(custom_cfg.tool_update_interval_seconds, 43_200);
+
+    let invalid_err = parse_with(Some("abc")).expect_err("invalid should error");
+    assert!(matches!(invalid_err, smf_core::core::error::AppError::BadRequest(_)));
 }

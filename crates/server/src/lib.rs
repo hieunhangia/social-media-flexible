@@ -2,6 +2,7 @@ pub mod api;
 pub mod config;
 pub mod error;
 pub mod signed_link;
+pub mod tool_updater;
 pub mod zip_stream;
 
 pub use error::ApiError;
@@ -120,7 +121,6 @@ pub fn build_router(state: AppState) -> Router {
     let protected_api = Router::new()
         .route("/api/auth/verify", get(api::auth::verify_auth))
         .route("/api/system/status", get(api::system::system_status))
-        .route("/api/system/update-ytdlp", post(api::system::update_ytdlp))
         .route("/api/inspect", post(api::jobs::inspect_media))
         .route("/api/jobs", post(api::jobs::create_job))
         .route(
