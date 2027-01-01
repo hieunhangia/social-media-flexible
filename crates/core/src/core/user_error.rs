@@ -70,6 +70,7 @@ pub enum UserErrorKind {
     InvalidJobState,
     InvalidCookiesConfig,
     DrmProtected,
+    LiveStreamNotSupported,
     GeoRestricted,
     AgeRestricted,
     PrivateOrLoginRequired,
@@ -120,6 +121,7 @@ impl UserErrorKind {
             Self::InvalidJobState => "invalid_job_state",
             Self::InvalidCookiesConfig => "invalid_cookies_config",
             Self::DrmProtected => "drm_protected",
+            Self::LiveStreamNotSupported => "live_stream_not_supported",
             Self::GeoRestricted => "geo_restricted",
             Self::AgeRestricted => "age_restricted",
             Self::PrivateOrLoginRequired => "private_or_login_required",
@@ -570,6 +572,8 @@ fn classify_platform_specific(
                     "upcoming",
                     "this live event",
                     "live stream is offline",
+                    "live stream is currently active",
+                    "live event or premiere has not started",
                 ],
             ) {
                 Some(UserErrorKind::YoutubePremiereOrLive)
@@ -757,6 +761,16 @@ fn classify_platform_specific(
 
 fn classify_generic(lower: &str, cleaned: &str) -> Option<UserErrorKind> {
     if contains_any(
+        lower,
+        &[
+            "live stream is currently active",
+            "live event or premiere has not started",
+            "live stream is offline",
+            "cannot download live",
+        ],
+    ) {
+        Some(UserErrorKind::LiveStreamNotSupported)
+    } else if contains_any(
         lower,
         &[
             "geo-restricted",
@@ -1080,6 +1094,9 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
         },
         UserErrorKind::DrmProtected => {
             "Nội dung này được bảo vệ bản quyền (DRM) nên không thể tải xuống."
+        }
+        UserErrorKind::LiveStreamNotSupported => {
+            "Nội dung đang phát trực tiếp (Livestream) chưa thể tải. Vui lòng đợi buổi phát kết thúc rồi thử lại."
         }
         UserErrorKind::GeoRestricted => match surface {
             ClientSurface::Web => {
@@ -1718,6 +1735,7 @@ mod tests {
             UserErrorKind::TiktokIpBlocked,
             UserErrorKind::InvalidCookiesConfig,
             UserErrorKind::DrmProtected,
+            UserErrorKind::LiveStreamNotSupported,
             UserErrorKind::ContentNotFound,
             UserErrorKind::RateLimited,
             UserErrorKind::NetworkError,
@@ -1725,6 +1743,42 @@ mod tests {
             UserErrorKind::Unknown,
         ] {
             assert!(!kind.requires_cookie(), "expected false for {kind:?}");
+        }
+    }
+
+    #[test]
+    fn live_stream_errors_classify_by_platform() {
+        for platform in [
+            Platform::Tiktok,
+            Platform::Facebook,
+            Platform::Instagram,
+            Platform::Unknown,
+        ] {
+            for msg in [
+                "live stream is currently active and cannot be downloaded until it ends",
+                "live event or premiere has not started yet",
+                "ERROR: live stream is offline",
+                "cannot download live stream",
+            ] {
+                let res = classify_raw_error(platform, msg, ClientSurface::Web);
+                assert_eq!(
+                    res.kind,
+                    UserErrorKind::LiveStreamNotSupported,
+                    "platform={platform:?}, msg={msg}"
+                );
+                assert_eq!(res.code, "live_stream_not_supported");
+                assert!(!res.requires_cookie);
+                assert!(res.message.contains("Livestream"));
+            }
+        }
+
+        for msg in [
+            "live stream is currently active and cannot be downloaded until it ends",
+            "live event or premiere has not started yet",
+        ] {
+            let res = classify_raw_error(Platform::Youtube, msg, ClientSurface::Web);
+            assert_eq!(res.kind, UserErrorKind::YoutubePremiereOrLive, "msg={msg}");
+            assert!(!res.requires_cookie);
         }
     }
 }

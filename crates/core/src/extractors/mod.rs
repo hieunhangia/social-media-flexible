@@ -31,6 +31,7 @@ pub use ytdlp::build_ytdlp_inspect_args;
 pub use ytdlp::download_with_ytdlp_native;
 pub use ytdlp::extract_with_ytdlp;
 pub use ytdlp::inspect_with_ytdlp;
+pub use ytdlp::is_live_stream_error;
 pub use ytdlp::parse_ytdlp_inspect_json;
 pub use ytdlp::parse_ytdlp_json;
 pub use ytdlp::parse_ytdlp_json_with_selection;

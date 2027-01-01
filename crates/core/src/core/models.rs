@@ -273,6 +273,7 @@ pub fn detect_platform(url: &str) -> Platform {
     if matches_domain(&normalized, "facebook.com")
         || matches_domain(&normalized, "fb.watch")
         || matches_domain(&normalized, "fb.com")
+        || matches_domain(&normalized, "fb.me")
     {
         Platform::Facebook
     } else if matches_domain(&normalized, "instagram.com")
@@ -298,4 +299,231 @@ fn matches_domain(host: &str, domain: &str) -> bool {
         || host
             .strip_suffix(domain)
             .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn extract_host_and_path_segments(url: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let without_scheme = match trimmed.split_once("://") {
+        Some((_, rest)) => rest,
+        None => trimmed,
+    };
+
+    let (authority, rest) = match without_scheme.find(['/', '?', '#', '\\']) {
+        Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
+        None => (without_scheme, ""),
+    };
+
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, r)) => r,
+        None => authority,
+    };
+
+    let host = if host_port.starts_with('[') {
+        host_port
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+
+    let normalized_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized_host.is_empty() {
+        return None;
+    }
+
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    let segments = path
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| seg.to_ascii_lowercase())
+        .collect();
+
+    Some((normalized_host, segments))
+}
+
+pub fn is_tiktok_photo_url(url: &str) -> bool {
+    if detect_platform(url) != Platform::Tiktok {
+        return false;
+    }
+    let Some((_, segs)) = extract_host_and_path_segments(url) else {
+        return false;
+    };
+    segs.iter().any(|s| s == "photo")
+}
+
+pub fn is_instagram_gallery_preferred_url(url: &str) -> bool {
+    if detect_platform(url) != Platform::Instagram {
+        return false;
+    }
+    let Some((_, segs)) = extract_host_and_path_segments(url) else {
+        return false;
+    };
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    match refs.as_slice() {
+        ["p", _] | ["stories", _, _] => true,
+        [user, "p", _] => !matches!(*user, "reel" | "reels" | "tv"),
+        _ => false,
+    }
+}
+
+pub fn is_facebook_photo_url(url: &str) -> bool {
+    if detect_platform(url) != Platform::Facebook {
+        return false;
+    }
+    let Some((_, segs)) = extract_host_and_path_segments(url) else {
+        return false;
+    };
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    matches!(
+        refs.as_slice(),
+        ["photo" | "photo.php", ..] | ["media", "set", ..]
+    )
+}
+
+pub fn is_facebook_post_url(url: &str) -> bool {
+    if detect_platform(url) != Platform::Facebook {
+        return false;
+    }
+    let Some((_, segs)) = extract_host_and_path_segments(url) else {
+        return false;
+    };
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    matches!(
+        refs.as_slice(),
+        [_, "posts", _]
+            | ["permalink.php"]
+            | ["story.php"]
+            | ["groups", _, "posts", _]
+            | ["groups", _, "permalink", _]
+    )
+}
+
+pub fn is_facebook_share_url(url: &str) -> bool {
+    if detect_platform(url) != Platform::Facebook {
+        return false;
+    }
+    let Some((host, segs)) = extract_host_and_path_segments(url) else {
+        return false;
+    };
+    matches_domain(&host, "fb.watch")
+        || matches_domain(&host, "fb.me")
+        || segs.first().map(String::as_str) == Some("share")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_platform_recognizes_fb_me() {
+        assert_eq!(detect_platform("https://fb.me/abc123"), Platform::Facebook);
+        assert_eq!(
+            detect_platform("https://www.fb.me/share/p/1"),
+            Platform::Facebook
+        );
+        assert_eq!(detect_platform("https://notfb.me/abc"), Platform::Unknown);
+    }
+
+    #[test]
+    fn tiktok_photo_url_classifier() {
+        assert!(is_tiktok_photo_url(
+            "https://www.tiktok.com/@creator/photo/7381234567890?lang=en"
+        ));
+        assert!(is_tiktok_photo_url(
+            "https://m.tiktok.com/@creator/PHOTO/123#frag"
+        ));
+        assert!(!is_tiktok_photo_url(
+            "https://www.tiktok.com/@creator/video/7381234567890"
+        ));
+        assert!(!is_tiktok_photo_url(
+            "https://www.instagram.com/@creator/photo/123"
+        ));
+    }
+
+    #[test]
+    fn instagram_gallery_preferred_url_classifier() {
+        assert!(is_instagram_gallery_preferred_url(
+            "https://www.instagram.com/p/C8abc123/"
+        ));
+        assert!(is_instagram_gallery_preferred_url(
+            "https://www.instagram.com/someuser/p/C8abc123/?img_index=2"
+        ));
+        assert!(is_instagram_gallery_preferred_url(
+            "https://www.instagram.com/stories/someuser/123456789/"
+        ));
+        assert!(is_instagram_gallery_preferred_url(
+            "https://www.instagram.com/stories/highlights/17912345678/"
+        ));
+        assert!(!is_instagram_gallery_preferred_url(
+            "https://www.instagram.com/reel/C8abc123/"
+        ));
+        assert!(!is_instagram_gallery_preferred_url(
+            "https://www.instagram.com/reels/C8abc123/"
+        ));
+        assert!(!is_instagram_gallery_preferred_url(
+            "https://www.instagram.com/tv/C8abc123/"
+        ));
+        assert!(!is_instagram_gallery_preferred_url(
+            "https://www.instagram.com/p/"
+        ));
+        assert!(!is_instagram_gallery_preferred_url(
+            "https://www.facebook.com/p/C8abc123/"
+        ));
+    }
+
+    #[test]
+    fn facebook_photo_post_and_share_url_classifiers() {
+        assert!(is_facebook_photo_url(
+            "https://www.facebook.com/photo/?fbid=123&set=a.456"
+        ));
+        assert!(is_facebook_photo_url(
+            "https://www.facebook.com/photo.php?fbid=123"
+        ));
+        assert!(is_facebook_photo_url(
+            "https://www.facebook.com/media/set/?set=a.123"
+        ));
+        assert!(!is_facebook_photo_url(
+            "https://www.facebook.com/media/settings"
+        ));
+        assert!(!is_facebook_photo_url(
+            "https://www.facebook.com/reel/12345"
+        ));
+
+        assert!(is_facebook_post_url(
+            "https://www.facebook.com/page/posts/123456"
+        ));
+        assert!(is_facebook_post_url(
+            "https://www.facebook.com/permalink.php?story_fbid=1&id=2"
+        ));
+        assert!(is_facebook_post_url(
+            "https://m.facebook.com/story.php?story_fbid=1&id=2"
+        ));
+        assert!(is_facebook_post_url(
+            "https://www.facebook.com/groups/mygroup/posts/999/"
+        ));
+        assert!(is_facebook_post_url(
+            "https://www.facebook.com/groups/mygroup/permalink/888"
+        ));
+        assert!(!is_facebook_post_url(
+            "https://www.facebook.com/reel/12345"
+        ));
+        assert!(!is_facebook_post_url(
+            "https://www.facebook.com/watch/?v=12345"
+        ));
+
+        assert!(is_facebook_share_url("https://fb.watch/abc123/"));
+        assert!(is_facebook_share_url("https://fb.me/xyz999"));
+        assert!(is_facebook_share_url(
+            "https://www.facebook.com/share/p/12345/"
+        ));
+        assert!(is_facebook_share_url(
+            "https://m.facebook.com/share/v/67890/"
+        ));
+        assert!(!is_facebook_share_url(
+            "https://www.facebook.com/page/posts/12345"
+        ));
+        assert!(!is_facebook_share_url("https://example.com/share/p/12345"));
+    }
 }

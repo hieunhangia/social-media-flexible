@@ -1276,3 +1276,400 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
 
     server.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_post() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use smf_core::core::manager::InspectInput;
+
+    async fn wait_terminal(manager: &smf_core::JobManager, id: Uuid) -> smf_core::core::models::Job {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let job = manager.get_job(id).await.expect("get job");
+            if matches!(
+                job.status,
+                JobStatus::Completed | JobStatus::Failed | JobStatus::Canceled
+            ) {
+                return job;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for job {id} (status={:?})",
+                job.status
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    let dir = TempDir::new("smf-routing-matrix");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = Router::new()
+        .route(
+            "/slide1.jpg",
+            get(|| async { (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], b"JPG1".to_vec()) }),
+        )
+        .route(
+            "/slide2.jpg",
+            get(|| async { (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], b"JPG2".to_vec()) }),
+        )
+        .route(
+            "/vid.mp4",
+            get(|| async { (StatusCode::OK, [(header::CONTENT_TYPE, "video/mp4")], b"MP4V".to_vec()) }),
+        )
+        .route(
+            "/audio.m4a",
+            get(|| async { (StatusCode::OK, [(header::CONTENT_TYPE, "audio/mp4")], b"M4AA".to_vec()) }),
+        );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let chmod = |p: &Path| {
+        let mut perms = std::fs::metadata(p).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(p, perms).expect("chmod");
+    };
+
+    // 1. Inspect then submit TikTok slideshow must NOT poison inspect_cache with audio-only JSON
+    let tt_yt = dir.path().join("tt-yt.sh");
+    let tt_gdl = dir.path().join("tt-gdl.sh");
+    std::fs::write(
+        &tt_yt,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s' '{{\"title\":\"TT Audio\",\"ext\":\"m4a\",\"format_id\":\"a1\",\"vcodec\":\"none\",\"acodec\":\"aac\",\"url\":\"http://{addr}/audio.m4a\"}}'\n"
+        ),
+    )
+    .expect("write tt-yt");
+    std::fs::write(
+        &tt_gdl,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s' '[[2,{{\"title\":\"TT Slides\"}}],[3,\"http://{addr}/slide1.jpg\",{{\"extension\":\"jpg\"}}],[3,\"http://{addr}/slide2.jpg\",{{\"extension\":\"jpg\"}}]]'\n"
+        ),
+    )
+    .expect("write tt-gdl");
+    chmod(&tt_yt);
+    chmod(&tt_gdl);
+
+    let storage1 = Arc::new(FaultInjectStorage::new(dir.path().join("files1")));
+    std::fs::create_dir_all(dir.path().join("files1")).expect("files1");
+    let state1 = AppState::new(
+        AppConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            api_token: "hardening-test-token".to_owned(),
+            temp_dir: dir.path().join("work1"),
+            storage_dir: dir.path().join("files1"),
+            ytdlp_path: tt_yt.to_string_lossy().into_owned(),
+            gallery_dl_path: tt_gdl.to_string_lossy().into_owned(),
+            ffmpeg_path: "missing-ffmpeg".to_owned(),
+            deno_path: "missing-deno".to_owned(),
+            ytdlp: Default::default(),
+            allowed_origins: Vec::new(),
+            public_base_url: None,
+            file_ttl_seconds: 3600,
+            cleanup_interval_seconds: 60,
+            max_storage_mb: 20480,
+        },
+        storage1.clone(),
+    )
+    .expect("state1");
+
+    let tt_url = "https://www.tiktok.com/@u/video/9001";
+    let inspected_tt = state1
+        .manager
+        .inspect_url(InspectInput {
+            source_url: tt_url.to_owned(),
+            cookies: None,
+        })
+        .await
+        .expect("inspect tt");
+    assert_eq!(inspected_tt.media_kind, MediaKind::Album);
+    assert_eq!(inspected_tt.item_count, 2);
+
+    let tt_job = state1
+        .manager
+        .submit_job(CreateJobInput {
+            source_url: tt_url.to_owned(),
+            title: None,
+            referer: None,
+            origin: None,
+            cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
+        })
+        .await
+        .expect("submit tt");
+    let tt_done = wait_terminal(&state1.manager, tt_job.id).await;
+    assert_eq!(tt_done.status, JobStatus::Completed, "err={:?}", tt_done.error_message);
+    assert_eq!(tt_done.media_kind, MediaKind::Album);
+    assert_eq!(tt_done.output_files.len(), 2);
+
+    // 2. Instagram /p/ mixed carousel calls gallery-dl FIRST (yt-dlp must not be invoked)
+    let ig_yt_marker = dir.path().join("ig_yt_called");
+    let ig_yt = dir.path().join("ig-yt.sh");
+    let ig_gdl = dir.path().join("ig-gdl.sh");
+    std::fs::write(
+        &ig_yt,
+        format!("#!/usr/bin/env bash\ntouch '{}'\nexit 1\n", ig_yt_marker.display()),
+    )
+    .expect("write ig-yt");
+    std::fs::write(
+        &ig_gdl,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s' '[[2,{{\"title\":\"IG Mix\"}}],[3,\"http://{addr}/slide1.jpg\",{{\"extension\":\"jpg\"}}],[3,\"http://{addr}/vid.mp4\",{{\"extension\":\"mp4\"}}]]'\n"
+        ),
+    )
+    .expect("write ig-gdl");
+    chmod(&ig_yt);
+    chmod(&ig_gdl);
+
+    let storage2 = Arc::new(FaultInjectStorage::new(dir.path().join("files2")));
+    std::fs::create_dir_all(dir.path().join("files2")).expect("files2");
+    let state2 = AppState::new(
+        AppConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            api_token: "hardening-test-token".to_owned(),
+            temp_dir: dir.path().join("work2"),
+            storage_dir: dir.path().join("files2"),
+            ytdlp_path: ig_yt.to_string_lossy().into_owned(),
+            gallery_dl_path: ig_gdl.to_string_lossy().into_owned(),
+            ffmpeg_path: "missing-ffmpeg".to_owned(),
+            deno_path: "missing-deno".to_owned(),
+            ytdlp: Default::default(),
+            allowed_origins: Vec::new(),
+            public_base_url: None,
+            file_ttl_seconds: 3600,
+            cleanup_interval_seconds: 60,
+            max_storage_mb: 20480,
+        },
+        storage2.clone(),
+    )
+    .expect("state2");
+
+    let ig_url = "https://www.instagram.com/p/C8mixed123/";
+    let inspected_ig = state2
+        .manager
+        .inspect_url(InspectInput {
+            source_url: ig_url.to_owned(),
+            cookies: None,
+        })
+        .await
+        .expect("inspect ig");
+    assert_eq!(inspected_ig.media_kind, MediaKind::Album);
+    assert_eq!(inspected_ig.item_count, 2);
+
+    let ig_job = state2
+        .manager
+        .submit_job(CreateJobInput {
+            source_url: ig_url.to_owned(),
+            title: None,
+            referer: None,
+            origin: None,
+            cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
+        })
+        .await
+        .expect("submit ig");
+    let ig_done = wait_terminal(&state2.manager, ig_job.id).await;
+    assert_eq!(ig_done.status, JobStatus::Completed, "err={:?}", ig_done.error_message);
+    assert_eq!(ig_done.media_kind, MediaKind::Album);
+    assert_eq!(ig_done.output_files.len(), 2);
+    assert!(!ig_yt_marker.exists(), "yt-dlp must not run for IG /p/ when gallery-dl succeeds");
+
+    // 3. Facebook /posts/ mixed post merges gallery-dl images with yt-dlp video
+    let fb_yt = dir.path().join("fb-yt.sh");
+    let fb_gdl = dir.path().join("fb-gdl.sh");
+    std::fs::write(
+        &fb_yt,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s' '{{\"title\":\"FB Video\",\"ext\":\"mp4\",\"format_id\":\"hd\",\"vcodec\":\"h264\",\"acodec\":\"aac\",\"url\":\"http://{addr}/vid.mp4\"}}'\n"
+        ),
+    )
+    .expect("write fb-yt");
+    std::fs::write(
+        &fb_gdl,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s' '[[2,{{\"title\":\"FB Post\"}}],[3,\"http://{addr}/slide1.jpg\",{{\"extension\":\"jpg\"}}],[3,\"http://{addr}/slide2.jpg\",{{\"extension\":\"jpg\"}}]]'\n"
+        ),
+    )
+    .expect("write fb-gdl");
+    chmod(&fb_yt);
+    chmod(&fb_gdl);
+
+    let storage3 = Arc::new(FaultInjectStorage::new(dir.path().join("files3")));
+    std::fs::create_dir_all(dir.path().join("files3")).expect("files3");
+    let state3 = AppState::new(
+        AppConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            api_token: "hardening-test-token".to_owned(),
+            temp_dir: dir.path().join("work3"),
+            storage_dir: dir.path().join("files3"),
+            ytdlp_path: fb_yt.to_string_lossy().into_owned(),
+            gallery_dl_path: fb_gdl.to_string_lossy().into_owned(),
+            ffmpeg_path: "missing-ffmpeg".to_owned(),
+            deno_path: "missing-deno".to_owned(),
+            ytdlp: Default::default(),
+            allowed_origins: Vec::new(),
+            public_base_url: None,
+            file_ttl_seconds: 3600,
+            cleanup_interval_seconds: 60,
+            max_storage_mb: 20480,
+        },
+        storage3.clone(),
+    )
+    .expect("state3");
+
+    let fb_url = "https://www.facebook.com/mypage/posts/123456";
+    let inspected_fb = state3
+        .manager
+        .inspect_url(InspectInput {
+            source_url: fb_url.to_owned(),
+            cookies: None,
+        })
+        .await
+        .expect("inspect fb");
+    assert_eq!(inspected_fb.media_kind, MediaKind::Album);
+    assert_eq!(inspected_fb.item_count, 3);
+    assert!(inspected_fb.video_options.is_empty());
+    assert!(inspected_fb.audio_options.is_empty());
+    assert!(inspected_fb.default_video_id.is_none());
+    assert!(inspected_fb.default_audio_id.is_none());
+
+    let fb_job = state3
+        .manager
+        .submit_job(CreateJobInput {
+            source_url: fb_url.to_owned(),
+            title: None,
+            referer: None,
+            origin: None,
+            cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
+        })
+        .await
+        .expect("submit fb");
+    let fb_done = wait_terminal(&state3.manager, fb_job.id).await;
+    assert_eq!(fb_done.status, JobStatus::Completed, "err={:?}", fb_done.error_message);
+    assert_eq!(fb_done.media_kind, MediaKind::Album);
+    assert_eq!(fb_done.output_files.len(), 3);
+    assert!(fb_done.output_files[0].filename.ends_with(".jpg"));
+    assert!(fb_done.output_files[1].filename.ends_with(".jpg"));
+    assert!(fb_done.output_files[2].filename.ends_with(".mp4"));
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inspect_cache_hit_with_audio_only_mode_without_format_id_succeeds() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use smf_core::core::manager::InspectInput;
+    use smf_core::core::models::DownloadMode;
+
+    async fn wait_terminal(manager: &smf_core::JobManager, id: Uuid) -> smf_core::core::models::Job {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let job = manager.get_job(id).await.expect("get job");
+            if matches!(
+                job.status,
+                JobStatus::Completed | JobStatus::Failed | JobStatus::Canceled
+            ) {
+                return job;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for job {id} (status={:?})",
+                job.status
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    let dir = TempDir::new("smf-cache-audio-only");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = Router::new().route(
+        "/track.mp3",
+        get(|| async {
+            (StatusCode::OK, [(header::CONTENT_TYPE, "audio/mpeg")], b"MP3BYTES".to_vec())
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let calls_file = dir.path().join("yt_calls.log");
+    let yt_script = dir.path().join("yt.sh");
+    std::fs::write(
+        &yt_script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             echo call >> '{}'\n\
+             printf '%s' '{{\"title\":\"Split Video\",\"requested_formats\":[{{\"format_id\":\"v1\",\"url\":\"http://{addr}/video.mp4\",\"ext\":\"mp4\",\"vcodec\":\"h264\",\"acodec\":\"none\"}},{{\"format_id\":\"a1\",\"url\":\"http://{addr}/track.mp3\",\"ext\":\"mp3\",\"vcodec\":\"none\",\"acodec\":\"mp3\"}}]}}'\n",
+            calls_file.display()
+        ),
+    )
+    .expect("write yt.sh");
+    let mut perms = std::fs::metadata(&yt_script).expect("stat").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&yt_script, perms).expect("chmod");
+
+    let (state, storage) = make_state(
+        dir.path().join("work"),
+        dir.path().join("files"),
+        yt_script.to_string_lossy().into_owned(),
+    );
+
+    let url = "https://www.instagram.com/reel/C8cacheAudio/";
+    let inspected = state
+        .manager
+        .inspect_url(InspectInput {
+            source_url: url.to_owned(),
+            cookies: None,
+        })
+        .await
+        .expect("inspect reel");
+    assert_eq!(inspected.source_url, url);
+
+    let job = state
+        .manager
+        .submit_job(CreateJobInput {
+            source_url: url.to_owned(),
+            title: None,
+            referer: None,
+            origin: None,
+            cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: Some(DownloadMode::AudioOnly),
+        })
+        .await
+        .expect("submit audio_only without format id");
+    let done = wait_terminal(&state.manager, job.id).await;
+    assert_eq!(done.status, JobStatus::Completed, "err={:?}", done.error_message);
+    assert_eq!(done.media_kind, MediaKind::Audio);
+    assert_eq!(done.output_files.len(), 1);
+    assert!(done.output_files[0].filename.ends_with(".mp3"));
+    assert!(storage.contains_key(&done.output_files[0].storage_key));
+
+    let call_count = std::fs::read_to_string(&calls_file)
+        .expect("read calls")
+        .lines()
+        .count();
+    assert_eq!(call_count, 1, "submit_job should have hit inspect_cache");
+
+    server.abort();
+}

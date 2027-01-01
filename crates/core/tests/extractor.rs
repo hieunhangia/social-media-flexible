@@ -677,6 +677,8 @@ fn parse_gallery_dl_json_single_and_album_and_args() {
         vec![
             "--dump-json",
             "--no-download",
+            "--range",
+            "1-50",
             "--cookies",
             "/tmp/c.txt",
             "--",
@@ -1695,6 +1697,8 @@ fn build_gallery_dl_args_supports_ephemeral_cookie_file() {
         vec![
             "--dump-json",
             "--no-download",
+            "--range",
+            "1-50",
             "--cookies",
             "/tmp/ephemeral.txt",
             "--",
@@ -2266,4 +2270,161 @@ async fn ytdlp_config_cookies_are_passed_via_ephemeral_cookie_file() {
     assert!(dumped.contains(".youtube.com\tTRUE\t/\tTRUE\t1900000000\tSID\tsecret-sid"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_gallery_dl_json_marks_manifests_for_ffmpeg() {
+    let raw = r#"[
+        [2, {"title": "GDL Streams"}],
+        [3, "https://cdn.example.com/video/master.m3u8?token=1", {"extension": "m3u8"}],
+        [3, "https://cdn.example.com/video/stream.mpd#frag", {"extension": "bin"}],
+        [3, "https://cdn.example.com/audio/stream.m3u8?t=2", {"extension": "m4a"}]
+    ]"#;
+    let res = parse_gallery_dl_json("https://www.instagram.com/p/stream/", raw).expect("manifests");
+    assert_eq!(res.media_kind, MediaKind::Album);
+    assert_eq!(res.items.len(), 3);
+
+    for (idx, (expected_kind, expected_ext)) in [
+        (MediaKind::Video, "mp4"),
+        (MediaKind::Video, "mp4"),
+        (MediaKind::Audio, "m4a"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let item = &res.items[idx];
+        assert_eq!(item.kind, expected_kind, "idx={idx}");
+        assert_eq!(item.primary.delivery, TrackDelivery::ManifestFfmpeg, "idx={idx}");
+        assert_eq!(item.primary.ext, expected_ext, "idx={idx}");
+        assert_eq!(item.output_ext, expected_ext, "idx={idx}");
+    }
+}
+
+#[test]
+fn ytdlp_parsers_reject_active_and_upcoming_live_but_allow_vod() {
+    use smf_core::core::models::DownloadMode;
+    use smf_core::extractors::FormatSelection;
+    use smf_core::extractors::is_live_stream_error;
+    use smf_core::extractors::parse_ytdlp_inspect_json;
+    use smf_core::extractors::parse_ytdlp_json_with_selection;
+
+    let sel = FormatSelection {
+        video_format_id: None,
+        audio_format_id: None,
+        download_mode: DownloadMode::Merged,
+    };
+
+    let blocked_payloads = [
+        r#"{"title":"Live","is_live":true,"url":"https://cdn.example.com/a.mp4","ext":"mp4"}"#,
+        r#"{"title":"Live","live_status":"is_live","url":"https://cdn.example.com/a.mp4","ext":"mp4"}"#,
+        r#"{"title":"Soon","live_status":"is_upcoming","url":"https://cdn.example.com/a.mp4","ext":"mp4"}"#,
+        r#"{"title":"Mix","entries":[{"id":"1","is_live":true,"url":"https://cdn.example.com/a.mp4","ext":"mp4"}]}"#,
+        r#"{"title":"Mix","entries":[{"id":"1","live_status":"is_upcoming","url":"https://cdn.example.com/a.mp4","ext":"mp4"}]}"#,
+    ];
+
+    for payload in blocked_payloads {
+        let e1 = parse_ytdlp_json("https://www.youtube.com/watch?v=live1", payload).unwrap_err();
+        assert!(is_live_stream_error(&e1), "parse_ytdlp_json err={e1:?}");
+
+        let e2 =
+            parse_ytdlp_inspect_json("https://www.youtube.com/watch?v=live1", payload).unwrap_err();
+        assert!(is_live_stream_error(&e2), "inspect err={e2:?}");
+
+        let e3 =
+            parse_ytdlp_json_with_selection("https://www.youtube.com/watch?v=live1", payload, &sel)
+                .unwrap_err();
+        assert!(is_live_stream_error(&e3), "selection err={e3:?}");
+    }
+
+    for status in ["was_live", "post_live", "not_live"] {
+        let vod = format!(
+            r#"{{"title":"VOD","live_status":"{status}","is_live":false,"url":"https://cdn.example.com/vod.mp4","ext":"mp4","format_id":"18","vcodec":"h264","acodec":"aac"}}"#
+        );
+        let r1 = parse_ytdlp_json("https://www.youtube.com/watch?v=vod1", &vod)
+            .expect("vod parse_ytdlp_json");
+        assert_eq!(r1.items.len(), 1);
+        let r2 = parse_ytdlp_inspect_json("https://www.youtube.com/watch?v=vod1", &vod)
+            .expect("vod inspect");
+        assert_eq!(r2.media_kind, MediaKind::Video);
+        let r3 = parse_ytdlp_json_with_selection("https://www.youtube.com/watch?v=vod1", &vod, &sel)
+            .expect("vod selection");
+        assert_eq!(r3.items.len(), 1);
+    }
+}
+
+#[test]
+fn parse_ytdlp_json_with_selection_preserves_all_entries_for_multi_entry_carousel() {
+    use smf_core::core::models::DownloadMode;
+    use smf_core::extractors::FormatSelection;
+    use smf_core::extractors::parse_ytdlp_json_with_selection;
+
+    let raw = r#"{
+        "title": "Carousel",
+        "entries": [
+            {
+                "id": "e1",
+                "title": "Clip One",
+                "requested_formats": [
+                    {"url": "https://cdn.example.com/v1.mp4", "ext": "mp4", "vcodec": "h264", "acodec": "none"},
+                    {"url": "https://cdn.example.com/a1.m4a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a"}
+                ]
+            },
+            {
+                "id": "e2",
+                "title": "Photo Two",
+                "url": "https://cdn.example.com/p2.jpg",
+                "ext": "jpg"
+            },
+            {
+                "id": "e3",
+                "title": "Clip Three",
+                "url": "https://cdn.example.com/v3.webm",
+                "ext": "webm",
+                "vcodec": "vp9",
+                "acodec": "opus"
+            }
+        ]
+    }"#;
+
+    let merged = parse_ytdlp_json_with_selection(
+        "https://www.instagram.com/p/multi/",
+        raw,
+        &FormatSelection {
+            download_mode: DownloadMode::Merged,
+            ..Default::default()
+        },
+    )
+    .expect("merged multi");
+    assert_eq!(merged.media_kind, MediaKind::Album);
+    assert_eq!(merged.items.len(), 3);
+    assert_eq!(merged.items[0].filename_stem, "Clip_One_01");
+    assert_eq!(merged.items[0].output_ext, "mp4");
+    assert!(merged.items[0].audio.is_some());
+    assert_eq!(merged.items[1].kind, MediaKind::Image);
+    assert_eq!(merged.items[1].filename_stem, "Photo_Two_02");
+    assert_eq!(merged.items[2].filename_stem, "Clip_Three_03");
+    assert_eq!(merged.items[2].output_ext, "mp4");
+
+    let audio_only = parse_ytdlp_json_with_selection(
+        "https://www.instagram.com/p/multi/",
+        raw,
+        &FormatSelection {
+            download_mode: DownloadMode::AudioOnly,
+            ..Default::default()
+        },
+    )
+    .expect("audio multi");
+    assert_eq!(audio_only.media_kind, MediaKind::Album);
+    assert_eq!(audio_only.items.len(), 3);
+    assert_eq!(audio_only.items[0].kind, MediaKind::Audio);
+    assert_eq!(audio_only.items[0].output_ext, "mp3");
+    assert_eq!(
+        audio_only.items[0].primary.url,
+        "https://cdn.example.com/a1.m4a"
+    );
+    assert!(audio_only.items[0].audio.is_none());
+    assert_eq!(audio_only.items[1].kind, MediaKind::Image);
+    assert_eq!(audio_only.items[1].output_ext, "jpg");
+    assert_eq!(audio_only.items[2].kind, MediaKind::Audio);
+    assert_eq!(audio_only.items[2].output_ext, "mp3");
 }

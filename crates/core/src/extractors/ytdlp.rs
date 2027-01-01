@@ -297,6 +297,64 @@ pub fn parse_ytdlp_progress_line(line: &str) -> Option<DownloadProgress> {
     })
 }
 
+const LIVE_ACTIVE_ERROR: &str =
+    "live stream is currently active and cannot be downloaded until it ends";
+const LIVE_UPCOMING_ERROR: &str = "live event or premiere has not started yet";
+
+fn is_active_or_upcoming_live(obj: &Map<String, Value>) -> Option<&'static str> {
+    if obj.get("is_live") == Some(&Value::Bool(true))
+        || obj.get("live_status").and_then(Value::as_str) == Some("is_live")
+    {
+        return Some(LIVE_ACTIVE_ERROR);
+    }
+    if obj.get("live_status").and_then(Value::as_str) == Some("is_upcoming") {
+        return Some(LIVE_UPCOMING_ERROR);
+    }
+    None
+}
+
+pub fn is_live_stream_error(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::ExternalTool(msg)
+            if msg.contains("live stream is currently active")
+                || msg.contains("live event or premiere has not started")
+    )
+}
+
+pub(crate) fn apply_download_mode_to_item(item: &mut ExtractedMedia, mode: DownloadMode) {
+    match mode {
+        DownloadMode::AudioOnly => {
+            if let Some(a) = item.audio.take() {
+                item.primary = a;
+                item.kind = MediaKind::Audio;
+                item.output_ext = "mp3".to_owned();
+            } else if item.kind != MediaKind::Image {
+                item.kind = MediaKind::Audio;
+                item.output_ext = "mp3".to_owned();
+            }
+        }
+        DownloadMode::VideoOnly => {
+            if item.kind == MediaKind::Video {
+                if item.audio.is_some() {
+                    item.audio = None;
+                } else {
+                    item.strip_audio = true;
+                }
+                item.output_ext = "mp4".to_owned();
+            }
+        }
+        DownloadMode::Merged => {
+            if item.kind == MediaKind::Video {
+                item.output_ext = "mp4".to_owned();
+            } else if item.kind == MediaKind::Audio {
+                item.output_ext = "mp3".to_owned();
+            }
+        }
+        DownloadMode::Auto => {}
+    }
+}
+
 pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionResult, AppError> {
     let root: Value = serde_json::from_str(raw_json)
         .map_err(|err| AppError::ExternalTool(format!("failed to parse yt-dlp JSON: {err}")))?;
@@ -304,6 +362,10 @@ pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionRe
     let root_obj = root
         .as_object()
         .ok_or_else(|| AppError::ExternalTool("yt-dlp JSON root must be an object".to_owned()))?;
+
+    if let Some(msg) = is_active_or_upcoming_live(root_obj) {
+        return Err(AppError::ExternalTool(msg.to_owned()));
+    }
 
     let root_title = non_empty_str(root_obj.get("title"));
     let root_headers = extract_headers(root_obj.get("http_headers"));
@@ -324,6 +386,9 @@ pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionRe
 
     let mut items = Vec::with_capacity(entries.len());
     for entry in entries {
+        if let Some(msg) = is_active_or_upcoming_live(entry) {
+            return Err(AppError::ExternalTool(msg.to_owned()));
+        }
         let entry_title = non_empty_str(entry.get("title"))
             .or_else(|| root_title.clone())
             .or_else(|| non_empty_str(entry.get("id")));
@@ -2284,6 +2349,10 @@ pub fn parse_ytdlp_inspect_json(
         .as_object()
         .ok_or_else(|| AppError::ExternalTool("yt-dlp JSON root must be an object".to_owned()))?;
 
+    if let Some(msg) = is_active_or_upcoming_live(root_obj) {
+        return Err(AppError::ExternalTool(msg.to_owned()));
+    }
+
     let root_title = non_empty_str(root_obj.get("title"));
     let entries: Vec<&Map<String, Value>> = match root_obj.get("entries").and_then(Value::as_array)
     {
@@ -2295,6 +2364,12 @@ pub fn parse_ytdlp_inspect_json(
         return Err(AppError::ExternalTool(
             "yt-dlp returned no usable entries".to_owned(),
         ));
+    }
+
+    for entry in &entries {
+        if let Some(msg) = is_active_or_upcoming_live(entry) {
+            return Err(AppError::ExternalTool(msg.to_owned()));
+        }
     }
 
     let item_count = entries.len();
@@ -2590,6 +2665,10 @@ pub fn parse_ytdlp_json_with_selection(
         .as_object()
         .ok_or_else(|| AppError::ExternalTool("yt-dlp JSON root must be an object".to_owned()))?;
 
+    if let Some(msg) = is_active_or_upcoming_live(root_obj) {
+        return Err(AppError::ExternalTool(msg.to_owned()));
+    }
+
     let root_title = non_empty_str(root_obj.get("title"));
     let root_headers = extract_headers(root_obj.get("http_headers"));
     let root_cookies = parse_cookies_field(root_obj.get("cookies"));
@@ -2600,11 +2679,59 @@ pub fn parse_ytdlp_json_with_selection(
         Some(arr) if !arr.is_empty() => arr.iter().filter_map(Value::as_object).collect(),
         _ => vec![root_obj],
     };
-    let Some(entry) = entries.first().copied() else {
+    if entries.is_empty() {
         return Err(AppError::ExternalTool(
             "yt-dlp returned no usable entries".to_owned(),
         ));
-    };
+    }
+    for entry in &entries {
+        if let Some(msg) = is_active_or_upcoming_live(entry) {
+            return Err(AppError::ExternalTool(msg.to_owned()));
+        }
+    }
+
+    if entries.len() > 1 {
+        let mut items = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let entry_title = non_empty_str(entry.get("title"))
+                .or_else(|| root_title.clone())
+                .or_else(|| non_empty_str(entry.get("id")));
+            let entry_headers = merge_headers(&root_headers, entry.get("http_headers"));
+            let mut item = resolve_entry(entry, entry_title, &entry_headers, &root_cookies)?;
+            if item.available_at_epoch_secs.is_none() {
+                item.available_at_epoch_secs = root_available_at;
+            }
+            apply_download_mode_to_item(&mut item, sel.download_mode);
+            items.push(item);
+        }
+
+        if items.is_empty() {
+            return Err(AppError::ExternalTool(
+                "yt-dlp returned no downloadable media items".to_owned(),
+            ));
+        }
+
+        let total_items = items.len();
+        for (idx, item) in items.iter_mut().enumerate() {
+            let base_title = item.title.as_deref().unwrap_or("media");
+            let sanitized = sanitize_filename(base_title, MAX_STEM_LEN);
+            item.filename_stem = if total_items > 1 {
+                format!("{sanitized}_{:02}", idx + 1)
+            } else {
+                sanitized
+            };
+        }
+
+        return Ok(ExtractionResult {
+            platform: detect_platform(source_url),
+            lane: JobLane::Server,
+            media_kind: MediaKind::Album,
+            title: root_title,
+            items,
+        });
+    }
+
+    let entry = entries[0];
 
     let entry_title = non_empty_str(entry.get("title"))
         .or_else(|| root_title.clone())

@@ -31,8 +31,14 @@ use crate::core::models::Platform;
 use crate::core::models::StoredFile;
 use crate::core::models::TrackDelivery;
 use crate::core::models::detect_platform;
+use crate::core::models::is_facebook_photo_url;
+use crate::core::models::is_facebook_post_url;
+use crate::core::models::is_facebook_share_url;
+use crate::core::models::is_instagram_gallery_preferred_url;
+use crate::core::models::is_tiktok_photo_url;
 use crate::core::models::now_epoch_ms;
 use crate::core::zip_store::compute_file_size_and_crc32;
+use crate::downloaders::DEFAULT_USER_AGENT;
 use crate::downloaders::DownloadMirror;
 use crate::downloaders::DownloadRequest;
 use crate::downloaders::ManifestDownloadRequest;
@@ -47,6 +53,7 @@ use crate::downloaders::download_manifest;
 use crate::downloaders::download_split_manifests;
 use crate::downloaders::remux_lossless;
 use crate::downloaders::remux_to_mp4;
+use crate::downloaders::transport::TransportPool;
 use crate::extractors::CookieItem;
 use crate::extractors::ExtractedMedia;
 use crate::extractors::ExtractedTrack;
@@ -61,7 +68,10 @@ use crate::extractors::extract_direct;
 use crate::extractors::extract_with_gallery_dl;
 use crate::extractors::extract_with_ytdlp;
 use crate::extractors::inspect_with_ytdlp;
+use crate::extractors::is_live_stream_error;
 use crate::extractors::parse_ytdlp_json_with_selection;
+use crate::extractors::sanitize_filename;
+use crate::extractors::ytdlp::apply_download_mode_to_item;
 use crate::storage::FileStorage;
 use crate::storage::JobStore;
 
@@ -74,6 +84,8 @@ const GLOBAL_CONNECTION_BUDGET: usize = 32;
 const ALBUM_ITEM_CONCURRENCY: usize = 8;
 const INSPECT_CACHE_TTL: Duration = Duration::from_secs(300);
 const INSPECT_CACHE_MAX_ENTRIES: usize = 32;
+const FB_SHARE_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_STEM_LEN: usize = 80;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -332,8 +344,6 @@ impl JobManager {
             ));
         }
 
-        let source_url = built.source_url;
-        let platform = detect_platform(&source_url);
         let (_, cancel) = cancel_pair();
         let effective_cookies = input
             .cookies
@@ -347,11 +357,75 @@ impl JobManager {
                     .as_deref()
                     .filter(|c| !c.is_empty())
             });
+        let effective_url = resolve_facebook_share_url(
+            self.inner.downloader.transport(),
+            &built.source_url,
+            effective_cookies,
+            &cancel,
+        )
+        .await;
+        let platform = detect_platform(&effective_url);
+
+        if is_tiktok_photo_url(&effective_url)
+            || is_instagram_gallery_preferred_url(&effective_url)
+            || is_facebook_photo_url(&effective_url)
+        {
+            match extract_with_gallery_dl(
+                &self.inner.config.gallery_dl_path,
+                &effective_url,
+                effective_cookies,
+                &self.inner.config.ytdlp,
+                cancel.clone(),
+            )
+            .await
+            {
+                Ok(gdl_res) => {
+                    return Ok(build_gallery_dl_inspect_result(
+                        effective_url,
+                        platform,
+                        gdl_res,
+                    ));
+                }
+                Err(gdl_err) => {
+                    if cancel.is_canceled() || matches!(gdl_err, AppError::Canceled(_)) {
+                        return Err(gdl_err);
+                    }
+                    return match inspect_with_ytdlp(
+                        &self.inner.config.ytdlp_path,
+                        &self.inner.config.deno_path,
+                        &effective_url,
+                        effective_cookies,
+                        &self.inner.config.ytdlp,
+                        Some(self.inner.downloader.transport()),
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok((res, raw_json)) => {
+                            if effective_cookies.is_none() {
+                                let cache_key = inspect_cache_key(&effective_url);
+                                store_inspect_cache(&self.inner.inspect_cache, cache_key, raw_json);
+                            }
+                            Ok(res)
+                        }
+                        Err(yt_err) => {
+                            if matches!(yt_err, AppError::Canceled(_)) {
+                                Err(yt_err)
+                            } else {
+                                Err(AppError::ExternalTool(format!(
+                                    "gallery-dl failed: {gdl_err}; yt-dlp fallback failed: {yt_err}"
+                                )))
+                            }
+                        }
+                    };
+                }
+            }
+        }
 
         match inspect_with_ytdlp(
             &self.inner.config.ytdlp_path,
             &self.inner.config.deno_path,
-            &source_url,
+            &effective_url,
             effective_cookies,
             &self.inner.config.ytdlp,
             Some(self.inner.downloader.transport()),
@@ -360,6 +434,8 @@ impl JobManager {
         .await
         {
             Ok((mut res, raw_json)) => {
+                let mut upgraded_to_gallery_dl = false;
+
                 // TikTok photo slideshows return audio-only from yt-dlp; probe gallery-dl too
                 // so the UI can offer downloading the full image album as well.
                 if platform == Platform::Tiktok
@@ -367,10 +443,10 @@ impl JobManager {
                     && res.media_kind == MediaKind::Audio
                     && let Ok(gdl_res) = extract_with_gallery_dl(
                         &self.inner.config.gallery_dl_path,
-                        &source_url,
+                        &effective_url,
                         effective_cookies,
                         &self.inner.config.ytdlp,
-                        cancel,
+                        cancel.clone(),
                     )
                     .await
                     && (gdl_res.items.len() > 1
@@ -378,40 +454,60 @@ impl JobManager {
                 {
                     res.media_kind = MediaKind::Album;
                     res.item_count = gdl_res.items.len();
+                    upgraded_to_gallery_dl = true;
                 }
 
-                if effective_cookies.is_none() {
-                    let cache_key = inspect_cache_key(&source_url);
+                // Facebook /posts/ may mix images (missed by yt-dlp) and videos.
+                if is_facebook_post_url(&effective_url)
+                    && !upgraded_to_gallery_dl
+                    && let Ok(gdl_res) = extract_with_gallery_dl(
+                        &self.inner.config.gallery_dl_path,
+                        &effective_url,
+                        effective_cookies,
+                        &self.inner.config.ytdlp,
+                        cancel,
+                    )
+                    .await
+                    && gdl_res.items.iter().any(|i| i.kind == MediaKind::Image)
+                {
+                    res.media_kind = MediaKind::Album;
+                    res.video_options.clear();
+                    res.audio_options.clear();
+                    res.default_video_id = None;
+                    res.default_audio_id = None;
+                    res.item_count = if gdl_res.items.iter().any(|i| i.kind == MediaKind::Video) {
+                        gdl_res.items.len()
+                    } else {
+                        gdl_res.items.len() + res.item_count
+                    };
+                    upgraded_to_gallery_dl = true;
+                }
+
+                if effective_cookies.is_none() && !upgraded_to_gallery_dl {
+                    let cache_key = inspect_cache_key(&effective_url);
                     store_inspect_cache(&self.inner.inspect_cache, cache_key, raw_json);
                 }
                 Ok(res)
             }
             Err(err)
                 if platform != Platform::Youtube
+                    && !is_live_stream_error(&err)
                     && !matches!(err, AppError::Canceled(_) | AppError::BadRequest(_)) =>
             {
                 match extract_with_gallery_dl(
                     &self.inner.config.gallery_dl_path,
-                    &source_url,
+                    &effective_url,
                     effective_cookies,
                     &self.inner.config.ytdlp,
                     cancel,
                 )
                 .await
                 {
-                    Ok(gdl_res) => Ok(InspectResult {
-                        source_url,
+                    Ok(gdl_res) => Ok(build_gallery_dl_inspect_result(
+                        effective_url,
                         platform,
-                        media_kind: gdl_res.media_kind,
-                        title: gdl_res.title,
-                        duration_seconds: None,
-                        thumbnail_url: None,
-                        video_options: Vec::new(),
-                        audio_options: Vec::new(),
-                        default_video_id: None,
-                        default_audio_id: None,
-                        item_count: gdl_res.items.len(),
-                    }),
+                        gdl_res,
+                    )),
                     Err(gdl_err) => {
                         if matches!(gdl_err, AppError::Canceled(_)) {
                             Err(gdl_err)
@@ -877,144 +973,296 @@ async fn run_job(
         .filter(|c| !c.is_empty())
         .or_else(|| inner.config.ytdlp.cookies.clone().filter(|c| !c.is_empty()));
 
-    let (extracted_res, fallback_cookies, extracted_by_ytdlp) = match pre_extracted {
-        Some(mut res) => {
-            if let Some(cookie_list) = cookies.as_deref() {
-                attach_cookies_to_extraction(&mut res, cookie_list);
+    let (extracted_res, fallback_cookies, extracted_by_ytdlp, effective_url, effective_platform) =
+        match pre_extracted {
+            Some(mut res) => {
+                if let Some(cookie_list) = cookies.as_deref() {
+                    attach_cookies_to_extraction(&mut res, cookie_list);
+                }
+                drop(cookies);
+                (Ok(res), None, false, job.source_url.clone(), job.platform)
             }
-            drop(cookies);
-            (Ok(res), None, false)
-        }
-        None => {
-            let mut used_ytdlp = false;
-            let has_cookies = cookies.as_deref().is_some_and(|c| !c.is_empty());
-            let cache_key = (!has_cookies).then(|| inspect_cache_key(&job.source_url));
-            let cached_raw = cache_key
-                .as_deref()
-                .and_then(|key| load_inspect_cache(&inner.inspect_cache, key));
+            None => {
+                let effective_url = resolve_facebook_share_url(
+                    inner.downloader.transport(),
+                    &job.source_url,
+                    cookies.as_deref(),
+                    &cancel,
+                )
+                .await;
+                let effective_platform = detect_platform(&effective_url);
+                let has_explicit_format_ids =
+                    selection.video_format_id.is_some() || selection.audio_format_id.is_some();
+                let prefer_gallery_dl = !has_explicit_format_ids
+                    && (is_tiktok_photo_url(&effective_url)
+                        || is_instagram_gallery_preferred_url(&effective_url)
+                        || is_facebook_photo_url(&effective_url));
 
-            let res = if !selection.is_default() {
-                if let Some(raw_json) = cached_raw {
-                    used_ytdlp = true;
-                    parse_ytdlp_json_with_selection(&job.source_url, &raw_json, &selection)
-                } else {
-                    match inspect_with_ytdlp(
-                        &inner.config.ytdlp_path,
-                        &inner.config.deno_path,
-                        &job.source_url,
+                let mut used_ytdlp = false;
+                let res = if prefer_gallery_dl {
+                    match extract_with_gallery_dl(
+                        &inner.config.gallery_dl_path,
+                        &effective_url,
                         cookies.as_deref(),
                         &inner.config.ytdlp,
-                        Some(inner.downloader.transport()),
                         cancel.clone(),
                     )
                     .await
                     {
-                        Ok((_, raw_json)) => {
-                            if let Some(key) = cache_key {
-                                store_inspect_cache(
-                                    &inner.inspect_cache,
-                                    key,
-                                    raw_json.clone(),
-                                );
-                            }
-                            used_ytdlp = true;
-                            parse_ytdlp_json_with_selection(&job.source_url, &raw_json, &selection)
+                        Ok(mut gdl_res) => {
+                            apply_download_mode_to_extraction(&mut gdl_res, selection.download_mode);
+                            Ok(gdl_res)
                         }
-                        Err(err) => Err(err),
+                        Err(gdl_err) => {
+                            if cancel.is_canceled() || matches!(gdl_err, AppError::Canceled(_)) {
+                                Err(gdl_err)
+                            } else {
+                                let yt_res = if has_explicit_format_ids {
+                                    match inspect_with_ytdlp(
+                                        &inner.config.ytdlp_path,
+                                        &inner.config.deno_path,
+                                        &effective_url,
+                                        cookies.as_deref(),
+                                        &inner.config.ytdlp,
+                                        Some(inner.downloader.transport()),
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                    {
+                                        Ok((_, raw_json)) => parse_ytdlp_json_with_selection(
+                                            &effective_url,
+                                            &raw_json,
+                                            &selection,
+                                        ),
+                                        Err(e) => Err(e),
+                                    }
+                                } else {
+                                    extract_with_ytdlp(
+                                        &inner.config.ytdlp_path,
+                                        &inner.config.deno_path,
+                                        &effective_url,
+                                        cookies.as_deref(),
+                                        &inner.config.ytdlp,
+                                        Some(inner.downloader.transport()),
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                    .map(|mut r| {
+                                        apply_download_mode_to_extraction(
+                                            &mut r,
+                                            selection.download_mode,
+                                        );
+                                        r
+                                    })
+                                };
+                                match yt_res {
+                                    Ok(r) => {
+                                        used_ytdlp = true;
+                                        Ok(r)
+                                    }
+                                    Err(yt_err) => {
+                                        if cancel.is_canceled()
+                                            || matches!(yt_err, AppError::Canceled(_))
+                                        {
+                                            Err(yt_err)
+                                        } else {
+                                            Err(AppError::ExternalTool(format!(
+                                                "gallery-dl failed: {gdl_err}; yt-dlp fallback failed: {yt_err}"
+                                            )))
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-            } else if let Some(raw_json) = cached_raw {
-                used_ytdlp = true;
-                crate::extractors::parse_ytdlp_json(&job.source_url, &raw_json)
-            } else {
-                match extract_with_ytdlp(
-                    &inner.config.ytdlp_path,
-                    &inner.config.deno_path,
-                    &job.source_url,
-                    cookies.as_deref(),
-                    &inner.config.ytdlp,
-                    Some(inner.downloader.transport()),
-                    cancel.clone(),
-                )
-                .await
-                {
-                    Ok(res) => {
-                        // TikTok photo slideshows shared via /video/ return audio-only from yt-dlp;
-                        // try gallery-dl opportunistically to recover the full image album.
-                        if job.platform == Platform::Tiktok
-                            && res.media_kind == MediaKind::Audio
-                            && !cancel.is_canceled()
+                } else {
+                    let has_cookies = cookies.as_deref().is_some_and(|c| !c.is_empty());
+                    let cache_key = (!has_cookies).then(|| inspect_cache_key(&effective_url));
+                    let cached_raw = cache_key
+                        .as_deref()
+                        .and_then(|key| load_inspect_cache(&inner.inspect_cache, key));
+
+                    let yt_res = if has_explicit_format_ids {
+                        if let Some(raw_json) = cached_raw {
+                            used_ytdlp = true;
+                            parse_ytdlp_json_with_selection(&effective_url, &raw_json, &selection)
+                        } else {
+                            match inspect_with_ytdlp(
+                                &inner.config.ytdlp_path,
+                                &inner.config.deno_path,
+                                &effective_url,
+                                cookies.as_deref(),
+                                &inner.config.ytdlp,
+                                Some(inner.downloader.transport()),
+                                cancel.clone(),
+                            )
+                            .await
+                            {
+                                Ok((_, raw_json)) => {
+                                    if let Some(key) = cache_key {
+                                        store_inspect_cache(
+                                            &inner.inspect_cache,
+                                            key,
+                                            raw_json.clone(),
+                                        );
+                                    }
+                                    used_ytdlp = true;
+                                    parse_ytdlp_json_with_selection(
+                                        &effective_url,
+                                        &raw_json,
+                                        &selection,
+                                    )
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                    } else if let Some(raw_json) = cached_raw {
+                        used_ytdlp = true;
+                        crate::extractors::parse_ytdlp_json(&effective_url, &raw_json).map(
+                            |mut res| {
+                                apply_download_mode_to_extraction(
+                                    &mut res,
+                                    selection.download_mode,
+                                );
+                                res
+                            },
+                        )
+                    } else {
+                        match extract_with_ytdlp(
+                            &inner.config.ytdlp_path,
+                            &inner.config.deno_path,
+                            &effective_url,
+                            cookies.as_deref(),
+                            &inner.config.ytdlp,
+                            Some(inner.downloader.transport()),
+                            cancel.clone(),
+                        )
+                        .await
                         {
+                            Ok(mut res) => {
+                                apply_download_mode_to_extraction(
+                                    &mut res,
+                                    selection.download_mode,
+                                );
+                                used_ytdlp = true;
+                                Ok(res)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    };
+
+                    match yt_res {
+                        Ok(res) => {
+                            // TikTok photo slideshows shared via /video/ return audio-only from yt-dlp;
+                            // try gallery-dl opportunistically to recover the full image album.
+                            if effective_platform == Platform::Tiktok
+                                && !has_explicit_format_ids
+                                && selection.download_mode != DownloadMode::AudioOnly
+                                && res.media_kind == MediaKind::Audio
+                                && !cancel.is_canceled()
+                            {
+                                match extract_with_gallery_dl(
+                                    &inner.config.gallery_dl_path,
+                                    &effective_url,
+                                    cookies.as_deref(),
+                                    &inner.config.ytdlp,
+                                    cancel.clone(),
+                                )
+                                .await
+                                {
+                                    Ok(gdl_res)
+                                        if gdl_res.items.len() > 1
+                                            || gdl_res
+                                                .items
+                                                .iter()
+                                                .any(|i| i.kind == MediaKind::Image) =>
+                                    {
+                                        used_ytdlp = false;
+                                        Ok(gdl_res)
+                                    }
+                                    _ => Ok(res),
+                                }
+                            } else if is_facebook_post_url(&effective_url)
+                                && !has_explicit_format_ids
+                                && !cancel.is_canceled()
+                            {
+                                match extract_with_gallery_dl(
+                                    &inner.config.gallery_dl_path,
+                                    &effective_url,
+                                    cookies.as_deref(),
+                                    &inner.config.ytdlp,
+                                    cancel.clone(),
+                                )
+                                .await
+                                {
+                                    Ok(gdl_res)
+                                        if gdl_res
+                                            .items
+                                            .iter()
+                                            .any(|i| i.kind == MediaKind::Image) =>
+                                    {
+                                        used_ytdlp = false;
+                                        Ok(merge_facebook_post_items(gdl_res, res))
+                                    }
+                                    _ => Ok(res),
+                                }
+                            } else {
+                                Ok(res)
+                            }
+                        }
+                        Err(err)
+                            if !cancel.is_canceled()
+                                && effective_platform != Platform::Youtube
+                                && !is_live_stream_error(&err)
+                                && !matches!(
+                                    err,
+                                    AppError::Canceled(_) | AppError::BadRequest(_)
+                                ) =>
+                        {
+                            used_ytdlp = false;
                             match extract_with_gallery_dl(
                                 &inner.config.gallery_dl_path,
-                                &job.source_url,
+                                &effective_url,
                                 cookies.as_deref(),
                                 &inner.config.ytdlp,
                                 cancel.clone(),
                             )
                             .await
                             {
-                                Ok(gdl_res)
-                                    if gdl_res.items.len() > 1
-                                        || gdl_res
-                                            .items
-                                            .iter()
-                                            .any(|i| i.kind == MediaKind::Image) =>
-                                {
-                                    Ok(gdl_res)
-                                }
-                                _ => {
-                                    used_ytdlp = true;
-                                    Ok(res)
-                                }
-                            }
-                        } else {
-                            used_ytdlp = true;
-                            Ok(res)
-                        }
-                    }
-                    Err(err)
-                        if !cancel.is_canceled()
-                            && job.platform != Platform::Youtube
-                            && !matches!(err, AppError::Canceled(_) | AppError::BadRequest(_)) =>
-                    {
-                        match extract_with_gallery_dl(
-                            &inner.config.gallery_dl_path,
-                            &job.source_url,
-                            cookies.as_deref(),
-                            &inner.config.ytdlp,
-                            cancel.clone(),
-                        )
-                        .await
-                        {
-                            Ok(res) => Ok(res),
-                            Err(gdl_err) => {
-                                if cancel.is_canceled() || matches!(gdl_err, AppError::Canceled(_))
-                                {
-                                    Err(gdl_err)
-                                } else {
-                                    Err(AppError::ExternalTool(format!(
-                                        "yt-dlp failed: {err}; gallery-dl fallback failed: {gdl_err}"
-                                    )))
+                                Ok(res) => Ok(res),
+                                Err(gdl_err) => {
+                                    if cancel.is_canceled()
+                                        || matches!(gdl_err, AppError::Canceled(_))
+                                    {
+                                        Err(gdl_err)
+                                    } else {
+                                        Err(AppError::ExternalTool(format!(
+                                            "yt-dlp failed: {err}; gallery-dl fallback failed: {gdl_err}"
+                                        )))
+                                    }
                                 }
                             }
                         }
+                        Err(err) => Err(err),
                     }
-                    Err(err) => Err(err),
-                }
-            };
-            let kept = if job.lane == JobLane::Server
-                && used_ytdlp
-                && matches!(job.platform, Platform::Youtube | Platform::Tiktok)
-            {
-                cookies
-            } else {
-                drop(cookies);
-                None
-            };
-            (res, kept, used_ytdlp)
-        }
-    };
+                };
+                let kept = if job.lane == JobLane::Server
+                    && used_ytdlp
+                    && matches!(
+                        effective_platform,
+                        Platform::Youtube
+                            | Platform::Tiktok
+                            | Platform::Facebook
+                            | Platform::Instagram
+                    ) {
+                    cookies
+                } else {
+                    drop(cookies);
+                    None
+                };
+                (res, kept, used_ytdlp, effective_url, effective_platform)
+            }
+        };
 
     let extracted = match extracted_res {
         Ok(res) => res,
@@ -1115,8 +1363,8 @@ async fn run_job(
             match process_and_commit_item(
                 Arc::clone(&inner),
                 job.id,
-                job.source_url.clone(),
-                job.platform,
+                effective_url.clone(),
+                effective_platform,
                 job.lane,
                 job_title.clone(),
                 short_id.clone(),
@@ -1152,8 +1400,8 @@ async fn run_job(
             {
                 let inner_c = Arc::clone(&inner);
                 let job_id = job.id;
-                let source_url_c = job.source_url.clone();
-                let platform_c = job.platform;
+                let source_url_c = effective_url.clone();
+                let platform_c = effective_platform;
                 let lane_c = job.lane;
                 let title_c = job_title.clone();
                 let short_c = short_id.clone();
@@ -1162,6 +1410,10 @@ async fn run_job(
                 let remux_c = Arc::clone(&remux_notify);
                 let keys_c = Arc::clone(&committed_keys);
                 let cancel_c = cancel.clone();
+                let mode_selection = Some(FormatSelection {
+                    download_mode: selection.download_mode,
+                    ..Default::default()
+                });
 
                 join_set.spawn(async move {
                     let stored = process_and_commit_item(
@@ -1178,7 +1430,7 @@ async fn run_job(
                         item,
                         None,
                         extracted_by_ytdlp,
-                        None,
+                        mode_selection,
                         want_inline_crc,
                         resumable,
                         slot_c,
@@ -1318,7 +1570,7 @@ async fn process_and_commit_item(
         .unwrap_or(DownloadMode::Auto);
     let force_mp4 = matches!(mode, DownloadMode::VideoOnly | DownloadMode::Merged)
         && item.kind == MediaKind::Video;
-    let force_mp3 = mode == DownloadMode::AudioOnly
+    let force_mp3 = (mode == DownloadMode::AudioOnly && item.kind != MediaKind::Image)
         || (mode == DownloadMode::Merged && item.kind == MediaKind::Audio);
 
     let target_ext = if force_mp3 {
@@ -1344,7 +1596,10 @@ async fn process_and_commit_item(
     } else {
         local_path.clone()
     };
-    let supports_ytdlp_native = matches!(platform, Platform::Youtube | Platform::Tiktok);
+    let supports_ytdlp_native = matches!(
+        platform,
+        Platform::Youtube | Platform::Tiktok | Platform::Facebook | Platform::Instagram
+    );
     let can_use_ytdlp_native =
         supports_ytdlp_native && lane == JobLane::Server && extracted_by_ytdlp && total_items == 1;
 
@@ -2481,5 +2736,483 @@ fn apply_selection_to_direct_extraction(res: &mut ExtractionResult, selection: &
             }
         }
         DownloadMode::Auto => {}
+    }
+}
+
+fn apply_download_mode_to_extraction(res: &mut ExtractionResult, mode: DownloadMode) {
+    if mode == DownloadMode::Auto {
+        return;
+    }
+    for item in &mut res.items {
+        apply_download_mode_to_item(item, mode);
+    }
+    if res.items.len() == 1
+        && mode == DownloadMode::AudioOnly
+        && res.items[0].kind == MediaKind::Audio
+    {
+        res.media_kind = MediaKind::Audio;
+    }
+}
+
+fn build_gallery_dl_inspect_result(
+    source_url: String,
+    platform: Platform,
+    gdl_res: ExtractionResult,
+) -> InspectResult {
+    InspectResult {
+        source_url,
+        platform,
+        media_kind: gdl_res.media_kind,
+        title: gdl_res.title,
+        duration_seconds: None,
+        thumbnail_url: None,
+        video_options: Vec::new(),
+        audio_options: Vec::new(),
+        default_video_id: None,
+        default_audio_id: None,
+        item_count: gdl_res.items.len(),
+    }
+}
+
+fn merge_facebook_post_items(
+    gdl: ExtractionResult,
+    ytdlp: ExtractionResult,
+) -> ExtractionResult {
+    if gdl.items.iter().any(|i| i.kind == MediaKind::Video) {
+        return gdl;
+    }
+
+    let title = gdl
+        .title
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| ytdlp.title.filter(|t| !t.trim().is_empty()));
+    let mut items = gdl.items;
+    items.extend(ytdlp.items);
+
+    let total_items = items.len();
+    for (idx, item) in items.iter_mut().enumerate() {
+        let base_title = item
+            .title
+            .as_deref()
+            .or(title.as_deref())
+            .unwrap_or("media");
+        let sanitized = sanitize_filename(base_title, MAX_STEM_LEN);
+        item.filename_stem = if total_items > 1 {
+            format!("{sanitized}_{:02}", idx + 1)
+        } else {
+            sanitized
+        };
+    }
+
+    ExtractionResult {
+        platform: gdl.platform,
+        lane: gdl.lane,
+        media_kind: MediaKind::Album,
+        title,
+        items,
+    }
+}
+
+async fn resolve_facebook_share_url(
+    transport: &TransportPool,
+    url: &str,
+    cookies: Option<&[CookieItem]>,
+    cancel: &CancelToken,
+) -> String {
+    if !is_facebook_share_url(url) {
+        return url.to_owned();
+    }
+    let Some(final_url) = fetch_final_redirect_url(transport, url, cookies, cancel).await else {
+        return url.to_owned();
+    };
+    accept_facebook_resolved_url(&final_url).unwrap_or_else(|| url.to_owned())
+}
+
+async fn fetch_final_redirect_url(
+    transport: &TransportPool,
+    url: &str,
+    cookies: Option<&[CookieItem]>,
+    cancel: &CancelToken,
+) -> Option<String> {
+    let mut req = transport
+        .retry_client()
+        .get(url)
+        .header(reqwest::header::USER_AGENT, DEFAULT_USER_AGENT)
+        .timeout(FB_SHARE_RESOLVE_TIMEOUT);
+    if let Some(cookie_list) = cookies
+        && !cookie_list.is_empty()
+        && let Some(cookie_header) = build_cookie_header_for_url(cookie_list, url)
+    {
+        req = req.header(reqwest::header::COOKIE, cookie_header);
+    }
+
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => return None,
+        res = req.send() => res.ok()?,
+    };
+    let final_url = resp.url().as_str().to_owned();
+    drop(resp);
+    Some(final_url)
+}
+
+fn accept_facebook_resolved_url(final_url: &str) -> Option<String> {
+    if detect_platform(final_url) != Platform::Facebook {
+        return None;
+    }
+    let (path, query) = url_path_and_query(final_url);
+    let path_lower = path.to_ascii_lowercase();
+    let trimmed_path = path_lower.trim_end_matches('/');
+
+    if matches!(trimmed_path, "/login" | "/login.php") {
+        let next_raw = query?.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            k.eq_ignore_ascii_case("next").then_some(v)
+        })?;
+        let decoded = percent_decode_query_value(next_raw);
+        let decoded_trimmed = decoded.trim();
+        if !(decoded_trimmed.starts_with("http://") || decoded_trimmed.starts_with("https://")) {
+            return None;
+        }
+        if detect_platform(decoded_trimmed) != Platform::Facebook {
+            return None;
+        }
+        let (next_path, _) = url_path_and_query(decoded_trimmed);
+        if is_facebook_blocked_redirect_path(&next_path.to_ascii_lowercase()) {
+            return None;
+        }
+        return Some(decoded_trimmed.to_owned());
+    }
+
+    if is_facebook_blocked_redirect_path(&path_lower) {
+        return None;
+    }
+
+    Some(final_url.to_owned())
+}
+
+fn is_facebook_blocked_redirect_path(path_lower: &str) -> bool {
+    path_lower.starts_with("/login")
+        || path_lower.starts_with("/checkpoint")
+        || path_lower.starts_with("/cookie/consent")
+        || path_lower.starts_with("/recover")
+}
+
+fn url_path_and_query(url: &str) -> (&str, Option<&str>) {
+    let without_scheme = match url.split_once("://") {
+        Some((_, rest)) => rest,
+        None => url,
+    };
+    let after_auth = match without_scheme.find('/') {
+        Some(idx) => &without_scheme[idx..],
+        None => "/",
+    };
+    let without_frag = after_auth.split('#').next().unwrap_or(after_auth);
+    match without_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_frag, None),
+    }
+}
+
+fn percent_decode_query_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::downloaders::transport::TransportConfig;
+    use axum::Router;
+    use axum::http::HeaderMap;
+    use axum::http::StatusCode;
+    use axum::http::header;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn accept_facebook_resolved_url_handles_valid_blocked_and_login_next() {
+        assert_eq!(
+            accept_facebook_resolved_url("https://www.facebook.com/page/posts/12345"),
+            Some("https://www.facebook.com/page/posts/12345".to_owned())
+        );
+        assert_eq!(
+            accept_facebook_resolved_url(
+                "https://www.facebook.com/login?next=https%3A%2F%2Fwww.facebook.com%2Fuser%2Fposts%2F999%3Fref%3Dshare"
+            ),
+            Some("https://www.facebook.com/user/posts/999?ref=share".to_owned())
+        );
+        assert_eq!(
+            accept_facebook_resolved_url(
+                "https://m.facebook.com/login.php/?ref=1&next=https%3A%2F%2Fwww.facebook.com%2Freel%2F42"
+            ),
+            Some("https://www.facebook.com/reel/42".to_owned())
+        );
+        assert_eq!(
+            accept_facebook_resolved_url("https://www.facebook.com/login/"),
+            None
+        );
+        assert_eq!(
+            accept_facebook_resolved_url(
+                "https://www.facebook.com/login?next=https%3A%2F%2Fwww.facebook.com%2Fcheckpoint%2F1"
+            ),
+            None
+        );
+        assert_eq!(
+            accept_facebook_resolved_url(
+                "https://www.facebook.com/login?next=https%3A%2F%2Fevil.example.com%2Fpost"
+            ),
+            None
+        );
+        assert_eq!(
+            accept_facebook_resolved_url("https://www.facebook.com/checkpoint/123"),
+            None
+        );
+        assert_eq!(
+            accept_facebook_resolved_url("https://www.facebook.com/cookie/consent/"),
+            None
+        );
+        assert_eq!(
+            accept_facebook_resolved_url("https://www.facebook.com/recover/initiate"),
+            None
+        );
+        assert_eq!(
+            accept_facebook_resolved_url("https://example.com/page/posts/1"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_final_redirect_url_follows_redirect_and_unwraps_login_next() {
+        let saw_ua = Arc::new(Mutex::new(None::<String>));
+        let saw_ua_c = Arc::clone(&saw_ua);
+        let saw_cookie = Arc::new(Mutex::new(None::<String>));
+        let saw_cookie_c = Arc::clone(&saw_cookie);
+
+        let router = Router::new()
+            .route(
+                "/share/p/abc",
+                get(move |headers: HeaderMap| {
+                    let saw_ua_c = Arc::clone(&saw_ua_c);
+                    let saw_cookie_c = Arc::clone(&saw_cookie_c);
+                    async move {
+                        *saw_ua_c.lock().unwrap_or_else(|e| e.into_inner()) = headers
+                            .get(header::USER_AGENT)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        *saw_cookie_c.lock().unwrap_or_else(|e| e.into_inner()) = headers
+                            .get(header::COOKIE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        (
+                            StatusCode::FOUND,
+                            [(
+                                header::LOCATION,
+                                "/login?next=https%3A%2F%2Fwww.facebook.com%2Fpage%2Fposts%2F777",
+                            )],
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/login",
+                get(|| async { (StatusCode::OK, "login page").into_response() }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let transport = TransportPool::new(TransportConfig::default()).expect("transport");
+        let cookies = vec![CookieItem {
+            domain: "127.0.0.1".to_owned(),
+            name: "c_user".to_owned(),
+            value: "42".to_owned(),
+            path: Some("/".to_owned()),
+            secure: Some(false),
+            expires: None,
+            http_only: Some(true),
+        }];
+        let (_, cancel) = cancel_pair();
+
+        let final_url = fetch_final_redirect_url(
+            &transport,
+            &format!("http://{addr}/share/p/abc"),
+            Some(&cookies),
+            &cancel,
+        )
+        .await
+        .expect("redirect url");
+
+        assert!(final_url.contains("/login?next="), "got {final_url}");
+        let (path, query) = url_path_and_query(&final_url);
+        let fb_equivalent = format!(
+            "https://www.facebook.com{path}{}",
+            query.map(|q| format!("?{q}")).unwrap_or_default()
+        );
+        assert_eq!(
+            accept_facebook_resolved_url(&fb_equivalent),
+            Some("https://www.facebook.com/page/posts/777".to_owned())
+        );
+        assert_eq!(
+            saw_ua.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
+            Some(DEFAULT_USER_AGENT)
+        );
+        assert_eq!(
+            saw_cookie
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref(),
+            Some("c_user=42")
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn merge_facebook_post_items_combines_images_and_video_or_prefers_gdl_with_video() {
+        let make_item = |kind: MediaKind, title: &str, url: &str, ext: &str| ExtractedMedia {
+            kind,
+            title: Some(title.to_owned()),
+            filename_stem: title.to_owned(),
+            primary: ExtractedTrack {
+                url: url.to_owned(),
+                ext: ext.to_owned(),
+                headers: HashMap::new(),
+                delivery: TrackDelivery::DirectHttp,
+                mirrors: Vec::new(),
+            },
+            audio: None,
+            output_ext: ext.to_owned(),
+            available_at_epoch_secs: None,
+            requires_ytdlp_downloader: false,
+            strip_audio: false,
+        };
+
+        let gdl_images = ExtractionResult {
+            platform: Platform::Facebook,
+            lane: JobLane::Server,
+            media_kind: MediaKind::Album,
+            title: Some("Mixed Post".to_owned()),
+            items: vec![
+                make_item(MediaKind::Image, "Img One", "https://fb/1.jpg", "jpg"),
+                make_item(MediaKind::Image, "Img Two", "https://fb/2.jpg", "jpg"),
+            ],
+        };
+        let ytdlp_video = ExtractionResult {
+            platform: Platform::Facebook,
+            lane: JobLane::Server,
+            media_kind: MediaKind::Video,
+            title: Some("YT Video Title".to_owned()),
+            items: vec![make_item(
+                MediaKind::Video,
+                "Vid Three",
+                "https://fb/3.mp4",
+                "mp4",
+            )],
+        };
+
+        let merged = merge_facebook_post_items(gdl_images, ytdlp_video.clone());
+        assert_eq!(merged.media_kind, MediaKind::Album);
+        assert_eq!(merged.title.as_deref(), Some("Mixed Post"));
+        assert_eq!(merged.items.len(), 3);
+        assert_eq!(merged.items[0].kind, MediaKind::Image);
+        assert_eq!(merged.items[0].filename_stem, "Img_One_01");
+        assert_eq!(merged.items[1].kind, MediaKind::Image);
+        assert_eq!(merged.items[1].filename_stem, "Img_Two_02");
+        assert_eq!(merged.items[2].kind, MediaKind::Video);
+        assert_eq!(merged.items[2].filename_stem, "Vid_Three_03");
+
+        let gdl_with_video = ExtractionResult {
+            platform: Platform::Facebook,
+            lane: JobLane::Server,
+            media_kind: MediaKind::Album,
+            title: Some("GDL Complete".to_owned()),
+            items: vec![
+                make_item(MediaKind::Image, "Img", "https://fb/1.jpg", "jpg"),
+                make_item(MediaKind::Video, "Vid", "https://fb/2.mp4", "mp4"),
+            ],
+        };
+        let kept = merge_facebook_post_items(gdl_with_video.clone(), ytdlp_video);
+        assert_eq!(kept, gdl_with_video);
+    }
+
+    #[test]
+    fn apply_download_mode_to_extraction_video_only_strips_audio_and_skips_images() {
+        let make_item = |kind: MediaKind, url: &str, ext: &str| ExtractedMedia {
+            kind,
+            title: Some("item".to_owned()),
+            filename_stem: "item".to_owned(),
+            primary: ExtractedTrack {
+                url: url.to_owned(),
+                ext: ext.to_owned(),
+                headers: HashMap::new(),
+                delivery: TrackDelivery::DirectHttp,
+                mirrors: Vec::new(),
+            },
+            audio: None,
+            output_ext: ext.to_owned(),
+            available_at_epoch_secs: None,
+            requires_ytdlp_downloader: false,
+            strip_audio: false,
+        };
+
+        let mut single_video = ExtractionResult {
+            platform: Platform::Tiktok,
+            lane: JobLane::Server,
+            media_kind: MediaKind::Video,
+            title: Some("Solo".to_owned()),
+            items: vec![make_item(MediaKind::Video, "https://cdn/v.webm", "webm")],
+        };
+        apply_download_mode_to_extraction(&mut single_video, DownloadMode::VideoOnly);
+        assert_eq!(single_video.items[0].kind, MediaKind::Video);
+        assert!(single_video.items[0].strip_audio);
+        assert_eq!(single_video.items[0].output_ext, "mp4");
+
+        let mut mixed_album = ExtractionResult {
+            platform: Platform::Instagram,
+            lane: JobLane::Server,
+            media_kind: MediaKind::Album,
+            title: Some("Mix".to_owned()),
+            items: vec![
+                make_item(MediaKind::Image, "https://cdn/p.jpg", "jpg"),
+                make_item(MediaKind::Video, "https://cdn/v.mp4", "mp4"),
+            ],
+        };
+        apply_download_mode_to_extraction(&mut mixed_album, DownloadMode::VideoOnly);
+        assert_eq!(mixed_album.items[0].kind, MediaKind::Image);
+        assert!(!mixed_album.items[0].strip_audio);
+        assert_eq!(mixed_album.items[0].output_ext, "jpg");
+        assert_eq!(mixed_album.items[1].kind, MediaKind::Video);
+        assert!(mixed_album.items[1].strip_audio);
+        assert_eq!(mixed_album.items[1].output_ext, "mp4");
     }
 }

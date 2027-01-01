@@ -16,6 +16,7 @@ use crate::core::models::MediaKind;
 use crate::core::models::detect_platform;
 use crate::core::user_error::extract_stderr_excerpt;
 use crate::extractors::cookies::EphemeralCookieFile;
+use crate::extractors::cookies::build_cookie_header_for_url;
 use crate::extractors::types::CookieItem;
 use crate::extractors::types::ExtractedMedia;
 use crate::extractors::types::ExtractedTrack;
@@ -27,16 +28,20 @@ use crate::extractors::types::is_http_url;
 use crate::extractors::types::is_image_ext;
 use crate::extractors::types::is_known_media_ext;
 use crate::extractors::types::sanitize_filename;
+use crate::extractors::types::strip_query_and_fragment;
 use crate::extractors::ytdlp::YtdlpConfig;
 
 const MAX_STEM_LEN: usize = 80;
 const GALLERY_DL_TIMEOUT: Duration = Duration::from_secs(60);
 const STDERR_EXCERPT_CHARS: usize = 500;
+const DEFAULT_GALLERY_RANGE: &str = "1-50";
 
 pub fn build_gallery_dl_args(source_url: &str, cookie_file: Option<&Path>) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("--dump-json"),
         OsString::from("--no-download"),
+        OsString::from("--range"),
+        OsString::from(DEFAULT_GALLERY_RANGE),
     ];
 
     if let Some(path) = cookie_file {
@@ -93,18 +98,36 @@ pub fn parse_gallery_dl_json(
                 let item_title = meta
                     .and_then(extract_title)
                     .or_else(|| default_title.clone());
-                let ext = meta
+                let clean_url = strip_query_and_fragment(url).to_ascii_lowercase();
+                let is_manifest = clean_url.ends_with(".m3u8") || clean_url.ends_with(".mpd");
+
+                let raw_ext = meta
                     .and_then(|m| non_empty_value_str(m.get("extension")))
                     .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
                     .filter(|e| is_known_media_ext(e))
                     .unwrap_or_else(|| infer_extension_from_url(url, MediaKind::Unknown));
 
-                let kind = if is_image_ext(&ext) {
-                    MediaKind::Image
-                } else if is_audio_ext(&ext) {
-                    MediaKind::Audio
+                let (kind, ext, delivery) = if is_manifest {
+                    let kind = if is_audio_ext(&raw_ext) {
+                        MediaKind::Audio
+                    } else {
+                        MediaKind::Video
+                    };
+                    let out_ext = if kind == MediaKind::Audio {
+                        "m4a".to_owned()
+                    } else {
+                        "mp4".to_owned()
+                    };
+                    (kind, out_ext, TrackDelivery::ManifestFfmpeg)
                 } else {
-                    MediaKind::Video
+                    let kind = if is_image_ext(&raw_ext) {
+                        MediaKind::Image
+                    } else if is_audio_ext(&raw_ext) {
+                        MediaKind::Audio
+                    } else {
+                        MediaKind::Video
+                    };
+                    (kind, raw_ext, TrackDelivery::DirectHttp)
                 };
 
                 let mut headers = default_headers.clone();
@@ -124,7 +147,7 @@ pub fn parse_gallery_dl_json(
                         url: url.to_owned(),
                         ext: ext.clone(),
                         headers,
-                        delivery: TrackDelivery::DirectHttp,
+                        delivery,
                         mirrors: Vec::new(),
                     },
                     audio: None,
@@ -189,17 +212,12 @@ pub async fn extract_with_gallery_dl(
         ));
     }
 
-    let cookie_file = if let Some(list) = cookies
-        && !list.is_empty()
-    {
-        Some(EphemeralCookieFile::create(list)?)
-    } else if let Some(list) = ytdlp_cfg.cookies.as_deref()
-        && !list.is_empty()
-    {
-        Some(EphemeralCookieFile::create(list)?)
-    } else {
-        None
-    };
+    let effective_cookies = cookies
+        .filter(|list| !list.is_empty())
+        .or_else(|| ytdlp_cfg.cookies.as_deref().filter(|list| !list.is_empty()));
+    let cookie_file = effective_cookies
+        .map(EphemeralCookieFile::create)
+        .transpose()?;
 
     let args = build_gallery_dl_args(
         source_url,
@@ -266,7 +284,24 @@ pub async fn extract_with_gallery_dl(
         AppError::ExternalTool(format!("gallery-dl stdout was not valid UTF-8: {err}"))
     })?;
 
-    parse_gallery_dl_json(source_url, &stdout)
+    let mut result = parse_gallery_dl_json(source_url, &stdout)?;
+    if let Some(list) = effective_cookies {
+        for item in &mut result.items {
+            let has_cookie = item
+                .primary
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("cookie"));
+            if !has_cookie
+                && let Some(cookie_header) = build_cookie_header_for_url(list, &item.primary.url)
+            {
+                item.primary
+                    .headers
+                    .insert("Cookie".to_owned(), cookie_header);
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn extract_title(meta: &Map<String, Value>) -> Option<String> {
