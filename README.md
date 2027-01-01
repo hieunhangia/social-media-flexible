@@ -2,14 +2,14 @@
 
 Công cụ tải video và ảnh tốc độ cao từ YouTube, Facebook, Instagram, TikTok và các luồng HLS/DASH. Mã nguồn được tổ chức thành **Cargo workspace 3 crate dùng chung 100% engine tải lõi**:
 
-- **`crates/core` (`smf-core`)**: Toàn bộ engine dùng chung — HLS 12-luồng pipe trực tiếp vào `ffmpeg` (không `.segments.ts`, không pass 2 `+faststart`), bộ tải đa luồng 8 kết nối, trình trích xuất `yt-dlp` / `gallery-dl` / `deno`, giải mã mã `smf1:...` từ extension, SQLite, và `LocalFileStorage` atomic `rename()`. Không chứa mã xác thực, HTTP server hay GUI.
+- **`crates/core` (`smf-core`)**: Toàn bộ engine dùng chung — HLS 12-luồng pipe trực tiếp vào `ffmpeg` (không `.segments.ts`, không pass 2 `+faststart`), bộ tải đa luồng 8 kết nối, trình trích xuất `yt-dlp` / `gallery-dl` / `deno`, SQLite, và `LocalFileStorage` atomic `rename()`. Không chứa mã xác thực, HTTP server hay GUI.
 - **`crates/server` (`smf-server`, bin `social-media-flexible`)**: Bản triển khai Docker Compose / VPS (1 container duy nhất), có xác thực `API_TOKEN`, CORS, link tải ký số HMAC hết hạn 1 giờ, nhúng sẵn SPA React/TypeScript (`web/dist/`).
 - **`crates/desktop` (`smf-desktop`, bin `social-media-flexible`)**: Ứng dụng cửa sổ native siêu nhẹ cho **Linux (Wayland & X11)** và **Windows**, dựng bằng `iced 0.14` (`tiny-skia` software renderer, không cần GPU driver / WebView nặng). **Không có logic API key hay bảo mật** — mở file là dùng ngay (portable hoàn toàn), lưu toàn bộ dữ liệu vào thư mục `data/` cạnh file chạy và tải trực tiếp từ CDN (0 độ trễ chặng VPS).
 
 ## Ứng dụng Desktop native (`social-media-flexible` — Wayland / X11 / Windows)
 
 - **Portable hoàn toàn, không cần API token:** Toàn bộ dữ liệu của ứng dụng nằm gọn trong một thư mục **`data/` cạnh file chạy**: `data/settings.json` (cấu hình), `data/desktop_jobs.db` (lịch sử tải), `data/downloads/` (thư mục tải mặc định, file được giữ vĩnh viễn và tự đổi tên `video (2).mp4` nếu trùng tên; có thể đổi trong Cài đặt), và `data/tools/` (các công cụ phụ thuộc).
-- **Nhận mọi dạng link & mã từ extension:** Dán URL Facebook / Instagram / TikTok / web (qua `yt-dlp`/`gallery-dl`), link `.m3u8`/`.mpd` (pipe thẳng vào `ffmpeg` đa luồng), link file trực tiếp `.mp4`/`.jpg`/... (8 kết nối), hoặc mã `smf1:...` sao chép từ nút **Copy mã để tải tại app trên máy** trên extension.
+- **Nhận mọi dạng link từ extension:** Dán URL Facebook / Instagram / TikTok / web (qua `yt-dlp`/`gallery-dl`), link `.m3u8`/`.mpd` (pipe thẳng vào `ffmpeg` đa luồng), hoặc link file trực tiếp `.mp4`/`.jpg`/... (8 kết nối) sao chép từ nút **Copy link tải trên máy** trên extension.
 - **Bắt buộc tự kiểm tra & tải phụ thuộc vào thư mục `data/tools/`:** Ứng dụng Desktop chỉ đọc trực tiếp `ffmpeg`, `yt-dlp`, `gallery-dl`, `deno`, `bgutil-pot` (đuôi `.exe` trên Windows) và plugin trong thư mục **`data/tools/` cạnh file chạy**. Khi khởi chạy mà thiếu bất kỳ công cụ bắt buộc nào, app sẽ hiện màn hình thiết lập bắt buộc để tải và giải nén trực tiếp vào `<thư_mục_chứa_binary>/data/tools/` trước khi mở giao diện chính. Trên Windows không hiện cửa sổ console đen (`CREATE_NO_WINDOW`).
 
 ### Build binary Desktop

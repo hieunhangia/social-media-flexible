@@ -5,7 +5,6 @@ import { BrandIcon, KeyIcon } from "./Icons.tsx";
 
 export interface HeaderProps {
   connectionState?: ConnectionState;
-  showBackLink?: boolean;
 }
 
 const CONNECTION_META: Record<ConnectionState, { text: string; className: string }> = {
@@ -15,7 +14,7 @@ const CONNECTION_META: Record<ConnectionState, { text: string; className: string
   auth_required: { text: "Cần mã truy cập", className: "err" },
 };
 
-export function Header({ connectionState, showBackLink = false }: HeaderProps) {
+export function Header({ connectionState }: HeaderProps) {
   const { settingsOpen, toggleSettings } = useAuth();
   const statusMeta = connectionState ? CONNECTION_META[connectionState] : null;
 
@@ -48,11 +47,6 @@ export function Header({ connectionState, showBackLink = false }: HeaderProps) {
           <KeyIcon />
           <span>Cài đặt</span>
         </button>
-        {showBackLink && (
-          <Link href="/" className="btn btn-secondary btn-sm">
-            ← Quay lại
-          </Link>
-        )}
       </div>
     </header>
   );

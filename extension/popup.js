@@ -88,16 +88,10 @@ function badgeForItem(item) {
   ) {
     return { text: "DASH", cls: "badge-dash" };
   }
-  if (item.media_kind === "video" && item.audio_url) {
-    return { text: "HD+AUDIO", cls: "badge-dash" };
-  }
-  if (item.media_kind === "video") {
-    return { text: "VIDEO", cls: "badge-video" };
-  }
   if (item.media_kind === "audio") {
     return { text: "AUDIO", cls: "badge-audio" };
   }
-  return { text: "IMAGE", cls: "badge-image" };
+  return { text: "VIDEO", cls: "badge-video" };
 }
 
 async function openOnWeb({ url, referer = null, origin = null } = {}) {

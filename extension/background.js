@@ -202,7 +202,6 @@ function applyProbeResultToItem(item, result) {
     let mediaKind = item.media_kind;
     let label = item.label;
     if (
-      !item.audio_url &&
       !(Number(item.height) > 0) &&
       (item.delivery === "manifest_ffmpeg" || item.media_kind === "video")
     ) {

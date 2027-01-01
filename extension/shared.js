@@ -464,27 +464,6 @@ export function encodeBase64Url(text) {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-export function decodeBase64Url(encoded) {
-  if (typeof encoded !== "string" || !encoded) {
-    throw new Error("Base64URL payload rỗng.");
-  }
-  if (!/^[A-Za-z0-9\-_]+$/.test(encoded)) {
-    throw new Error("Base64URL payload chứa ký tự không hợp lệ.");
-  }
-  const padded = encoded.replace(/-/g, "+").replace(/_/g, "/");
-  const mod = padded.length % 4;
-  if (mod === 1) {
-    throw new Error("Base64URL payload có độ dài không hợp lệ.");
-  }
-  const base64 = mod === 0 ? padded : padded + "=".repeat(4 - mod);
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-}
-
 function toNonNegInt(value) {
   const num = Number(value);
   return Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;

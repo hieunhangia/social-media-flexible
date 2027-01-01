@@ -126,7 +126,6 @@
           delivery: isManifest ? "manifest_ffmpeg" : "direct_http",
           stream_type: isDash ? "dash" : isHls ? "hls" : "direct",
           url: src,
-          audio_url: null,
           width,
           height,
           duration_sec: duration,

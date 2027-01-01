@@ -13,7 +13,6 @@ import {
   computeAudioBitrateKbps,
   computeRouteKey,
   computeVideoQualityP,
-  decodeBase64Url,
   detectPlatformDomain,
   encodeBase64Url,
   filterCookiesForPlatform,
@@ -103,8 +102,8 @@ test("detectPlatformDomain, isSupportedPlatformDomain, computeRouteKey, and form
     "MP4 Video",
   );
   assert.equal(
-    formatMediaDisplayName({ media_kind: "video", label: "1080p HD+AUDIO" }, "1080p"),
-    "HD+AUDIO",
+    formatMediaDisplayName({ media_kind: "video", label: "1080p HLS Stream" }, "1080p"),
+    "HLS Stream",
   );
   assert.equal(
     formatMediaDisplayName({ media_kind: "audio", label: "128Kbps MP3 Audio" }, "128Kbps"),
@@ -132,7 +131,7 @@ test("Base64URL round-trip handles Vietnamese UTF-8, emoji, and large payloads",
   });
   const encoded = encodeBase64Url(sample);
   assert.ok(/^[A-Za-z0-9\-_]+$/.test(encoded));
-  assert.equal(decodeBase64Url(encoded), sample);
+  assert.equal(Buffer.from(encoded, "base64url").toString("utf8"), sample);
 });
 
 test("matchPlatformMediaUrl strictly validates and cleans URLs across all 4 platforms", () => {
@@ -675,7 +674,9 @@ test("buildAllVideoCookiesCode bundles all major platforms plus active site in o
     { domain: "vimeo.com", count: 1 },
   ]);
 
-  const decoded = JSON.parse(decodeBase64Url(combined.code.slice(COOKIE_CODE_PREFIX.length)));
+  const decoded = JSON.parse(
+    Buffer.from(combined.code.slice(COOKIE_CODE_PREFIX.length), "base64url").toString("utf8"),
+  );
   assert.equal(decoded.v, 1);
   assert.deepEqual(decoded.domains, combined.domains);
   assert.equal(decoded.cookies.length, 6);

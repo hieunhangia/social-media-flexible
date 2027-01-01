@@ -13,8 +13,6 @@ export type JobStatus =
   | "failed"
   | "canceled";
 
-export type TrackDelivery = "direct_http" | "manifest_ffmpeg";
-
 export type DownloadMode = "auto" | "merged" | "video_only" | "audio_only";
 
 export interface StoredFile {

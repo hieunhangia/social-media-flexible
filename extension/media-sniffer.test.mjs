@@ -225,20 +225,21 @@ test("classifyNetworkResponse detects HLS, DASH, direct video/audio, and filters
   }
 });
 
-test("mergeMediaCandidates enriches paired HD+AUDIO with network size_bytes without duplicating", () => {
+test("mergeMediaCandidates deduplicates by normalized URL, enriches size/quality, and sorts cleanly", () => {
   const existing = [
     {
-      id: "v-pair",
+      id: "v-dom",
       media_kind: "video",
       delivery: "direct_http",
-      stream_type: "dash_pair",
-      url: "https://video.fbcdn.net/v1080.mp4?sig=1",
-      audio_url: "https://video.fbcdn.net/a128.m4a?sig=1",
-      width: 1080,
-      height: 1920,
+      stream_type: "direct",
+      url: "https://cdn.example.com/v1080.mp4?sig=1",
+      width: 1920,
+      height: 1080,
+      duration_sec: 120,
       size_bytes: 0,
-      label: "1080p HD+AUDIO",
-      qualityScore: 1_580_000,
+      quality_source: "metadata",
+      label: "1080p Video",
+      qualityScore: 720_000,
       detectedAt: 100,
     },
   ];
@@ -248,11 +249,11 @@ test("mergeMediaCandidates enriches paired HD+AUDIO with network size_bytes with
       media_kind: "video",
       delivery: "direct_http",
       stream_type: "direct",
-      url: "https://video.fbcdn.net/v1080.mp4?sig=1&bytestart=0&byteend=999",
-      audio_url: null,
+      url: "https://cdn.example.com/v1080.mp4?sig=1&bytestart=0&byteend=999",
       mime_type: "video/mp4",
       size_bytes: 18_000_000,
-      referer: "https://www.facebook.com/reel/1",
+      referer: "https://movie.example/ep1",
+      origin: "https://movie.example",
       label: "MP4 Video",
       qualityScore: 700_180,
       detectedAt: 200,
@@ -263,23 +264,38 @@ test("mergeMediaCandidates enriches paired HD+AUDIO with network size_bytes with
       delivery: "manifest_ffmpeg",
       stream_type: "hls",
       url: "https://cdn.example.com/master.m3u8",
-      audio_url: null,
       size_bytes: 0,
       label: "HLS Master (.m3u8)",
       qualityScore: 1_000_000,
       detectedAt: 300,
     },
+    {
+      id: "dash-1",
+      media_kind: "video",
+      delivery: "manifest_ffmpeg",
+      stream_type: "dash",
+      url: "https://cdn.example.com/manifest.mpd",
+      size_bytes: 0,
+      label: "DASH Stream (.mpd)",
+      qualityScore: 880_000,
+      detectedAt: 250,
+    },
   ];
 
   const merged = mergeMediaCandidates(existing, incoming, 10);
-  assert.equal(merged.length, 2);
-  // Sorted by qualityScore desc: paired HD+AUDIO first, HLS second.
-  assert.equal(merged[0].label, "1080p HD+AUDIO");
-  assert.equal(merged[0].audio_url, "https://video.fbcdn.net/a128.m4a?sig=1");
-  assert.equal(merged[0].size_bytes, 18_000_000);
-  assert.equal(merged[0].mime_type, "video/mp4");
-  assert.equal(merged[0].referer, "https://www.facebook.com/reel/1");
-  assert.equal(merged[1].url, "https://cdn.example.com/master.m3u8");
+  assert.equal(merged.length, 3);
+  // Sorted by qualityScore desc: HLS master first, DASH second, direct MP4 third.
+  assert.equal(merged[0].url, "https://cdn.example.com/master.m3u8");
+  assert.equal(merged[1].url, "https://cdn.example.com/manifest.mpd");
+  assert.equal(merged[2].url, "https://cdn.example.com/v1080.mp4?sig=1");
+  assert.equal(merged[2].width, 1920);
+  assert.equal(merged[2].height, 1080);
+  assert.equal(merged[2].quality_source, "metadata");
+  assert.equal(merged[2].duration_sec, 120);
+  assert.equal(merged[2].size_bytes, 18_000_000);
+  assert.equal(merged[2].mime_type, "video/mp4");
+  assert.equal(merged[2].referer, "https://movie.example/ep1");
+  assert.equal(merged[2].origin, "https://movie.example");
 });
 
 test("extractVideoResolutionHint and extractAudioBitrateHint parse reliable hints and avoid false positives", () => {
@@ -295,11 +311,6 @@ test("extractVideoResolutionHint and extractAudioBitrateHint parse reliable hint
     width: 0,
     height: 1080,
   });
-  const efg = btoa(JSON.stringify({ vencode_tag: "dash_vp9-basic-gen2_720p" }));
-  assert.deepEqual(
-    extractVideoResolutionHint(`https://video.fbcdn.net/v/t42/clip.mp4?efg=${encodeURIComponent(efg)}`),
-    { width: 0, height: 720 },
-  );
   // Bare numeric path segment is NOT treated as resolution
   assert.deepEqual(extractVideoResolutionHint("https://cdn.example.com/posts/720/video.mp4"), {
     width: 0,
