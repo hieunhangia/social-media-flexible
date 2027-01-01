@@ -6,20 +6,15 @@ import test from "node:test";
 
 import { buildExtension, buildManifestForTarget } from "../scripts/build-extension.mjs";
 import {
-  CAPTURE_BASE_URL,
   COOKIE_CODE_PREFIX,
-  DESKTOP_CODE_PREFIX,
-  MAX_REDIRECT_ITEMS,
   WEB_APP_ORIGIN,
   buildAllVideoCookiesCode,
-  buildCapturePayload,
-  buildCaptureRedirectUrl,
-  buildDesktopCaptureCode,
+  buildWebInspectUrl,
   computeAudioBitrateKbps,
   computeRouteKey,
   computeVideoQualityP,
   decodeBase64Url,
-  detectPlatform,
+  detectPlatformDomain,
   encodeBase64Url,
   filterCookiesForPlatform,
   formatBytesCompact,
@@ -28,35 +23,44 @@ import {
   getCookieQueryTarget,
   isAllowedRedirectUrl,
   isOwnAppUrl,
-  isYoutubeUrl,
+  isSupportedPlatformDomain,
+  matchPlatformMediaUrl,
 } from "./shared.js";
 
 test("redirect constants and strict origin guards work properly", () => {
   assert.equal(WEB_APP_ORIGIN, "https://social-media-flexible.hieunhangia.dpdns.org");
-  assert.equal(CAPTURE_BASE_URL, "https://social-media-flexible.hieunhangia.dpdns.org/capture");
 
-  assert.equal(isOwnAppUrl("https://social-media-flexible.hieunhangia.dpdns.org/capture#x=1"), true);
+  assert.equal(isOwnAppUrl("https://social-media-flexible.hieunhangia.dpdns.org/?url=https%3A%2F%2Fexample.com"), true);
   assert.equal(isAllowedRedirectUrl("https://social-media-flexible.hieunhangia.dpdns.org/"), true);
 
   assert.equal(
-    isAllowedRedirectUrl("https://social-media-flexible.hieunhangia.dpdns.org.evil.com/capture"),
+    isAllowedRedirectUrl("https://social-media-flexible.hieunhangia.dpdns.org.evil.com/"),
     false,
   );
-  assert.equal(isAllowedRedirectUrl("http://social-media-flexible.hieunhangia.dpdns.org/capture"), false);
+  assert.equal(isAllowedRedirectUrl("http://social-media-flexible.hieunhangia.dpdns.org/"), false);
   assert.equal(isAllowedRedirectUrl("javascript:alert(1)"), false);
   assert.equal(isAllowedRedirectUrl(""), false);
 });
 
-test("detectPlatform, isYoutubeUrl, computeRouteKey, and formatBytesCompact", () => {
-  assert.equal(detectPlatform("https://www.facebook.com/reel/123"), "facebook");
-  assert.equal(detectPlatform("https://fb.watch/abc/"), "facebook");
-  assert.equal(detectPlatform("https://www.instagram.com/p/xyz/"), "instagram");
-  assert.equal(detectPlatform("https://www.tiktok.com/@u/video/1"), "tiktok");
-  assert.equal(detectPlatform("https://evilfacebook.com/reel/123"), "unknown");
+test("detectPlatformDomain, isSupportedPlatformDomain, computeRouteKey, and formatBytesCompact", () => {
+  assert.equal(detectPlatformDomain("https://www.youtube.com/watch?v=abc"), "youtube");
+  assert.equal(detectPlatformDomain("https://youtu.be/abc"), "youtube");
+  assert.equal(detectPlatformDomain("https://www.facebook.com/reel/123"), "facebook");
+  assert.equal(detectPlatformDomain("https://fb.watch/abc/"), "facebook");
+  assert.equal(detectPlatformDomain("https://m.fb.com/watch?v=1"), "facebook");
+  assert.equal(detectPlatformDomain("https://www.instagram.com/p/xyz/"), "instagram");
+  assert.equal(detectPlatformDomain("https://instagr.am/p/xyz/"), "instagram");
+  assert.equal(detectPlatformDomain("https://www.tiktok.com/@u/video/1"), "tiktok");
+  assert.equal(detectPlatformDomain("https://vm.tiktok.com/ZM123/"), "tiktok");
+  assert.equal(detectPlatformDomain("https://www.tiktokv.com/share/video/1"), "tiktok");
 
-  assert.equal(isYoutubeUrl("https://www.youtube.com/watch?v=abc"), true);
-  assert.equal(isYoutubeUrl("https://youtu.be/abc"), true);
-  assert.equal(isYoutubeUrl("https://notyoutube.com/watch?v=abc"), false);
+  assert.equal(detectPlatformDomain("https://evilfacebook.com/reel/123"), "unknown");
+  assert.equal(detectPlatformDomain("https://notyoutube.com/watch?v=abc"), "unknown");
+  assert.equal(detectPlatformDomain("https://movie.example/ep1"), "unknown");
+  assert.equal(detectPlatformDomain("chrome://extensions"), "unknown");
+
+  assert.equal(isSupportedPlatformDomain("https://www.youtube.com/feed/playlists"), true);
+  assert.equal(isSupportedPlatformDomain("https://movie.example/ep1"), false);
 
   assert.equal(
     computeRouteKey("https://www.youtube.com/watch?v=abc&t=10"),
@@ -131,112 +135,253 @@ test("Base64URL round-trip handles Vietnamese UTF-8, emoji, and large payloads",
   assert.equal(decodeBase64Url(encoded), sample);
 });
 
-test("buildCapturePayload validates URLs, sanitizes items, and caps at MAX_REDIRECT_ITEMS", () => {
-  assert.throws(() => buildCapturePayload({ sourceUrl: "javascript:alert(1)" }));
-
-  const manyItems = Array.from({ length: MAX_REDIRECT_ITEMS + 10 }, (_, i) => ({
-    url: `https://cdn.example.com/img_${i}.jpg`,
-    media_kind: "image",
-    width: 1080,
-    height: 1080,
-  }));
-  manyItems.unshift({ url: "blob:https://example.com/skip", media_kind: "video" });
-
-  const payload = buildCapturePayload({
-    sourceUrl: "https://example.com/gallery",
-    title: "  My Gallery  ",
-    items: manyItems,
+test("matchPlatformMediaUrl strictly validates and cleans URLs across all 4 platforms", () => {
+  // YouTube valid single videos
+  assert.deepEqual(
+    matchPlatformMediaUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RD123&index=2&t=42s"),
+    { platform: "youtube", cleanUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" },
+  );
+  assert.deepEqual(matchPlatformMediaUrl("https://youtu.be/dQw4w9WgXcQ?si=xyz"), {
+    platform: "youtube",
+    cleanUrl: "https://youtu.be/dQw4w9WgXcQ",
   });
-  assert.equal(payload.platform, "unknown");
-  assert.equal(payload.title, "My Gallery");
-  assert.equal(payload.items.length, MAX_REDIRECT_ITEMS);
-  assert.equal(payload.items[0].url, "https://cdn.example.com/img_0.jpg");
+  assert.deepEqual(matchPlatformMediaUrl("https://www.youtube.com/shorts/abc123?feature=share"), {
+    platform: "youtube",
+    cleanUrl: "https://www.youtube.com/shorts/abc123",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://m.youtube.com/live/liveId_1?feature=share"), {
+    platform: "youtube",
+    cleanUrl: "https://www.youtube.com/live/liveId_1",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.youtube.com/embed/dQw4w9WgXcQ?autoplay=1"), {
+    platform: "youtube",
+    cleanUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+  });
+
+  // YouTube invalid / non-single-video pages
+  for (const url of [
+    "https://www.youtube.com/",
+    "https://www.youtube.com/feed/playlists",
+    "https://www.youtube.com/feed/subscriptions",
+    "https://www.youtube.com/playlist?list=PL123",
+    "https://www.youtube.com/results?search_query=test",
+    "https://www.youtube.com/@channel",
+    "https://www.youtube.com/channel/UC123",
+    "https://www.youtube.com/shorts/",
+    "https://www.youtube.com/watch",
+    "https://www.youtube.com/watch?v=",
+    "https://youtu.be/",
+    "https://youtu.be/a/b",
+    "https://notyoutube.com/watch?v=dQw4w9WgXcQ",
+  ]) {
+    assert.equal(matchPlatformMediaUrl(url), null, `expected null for ${url}`);
+  }
+
+  // Facebook valid
+  assert.deepEqual(matchPlatformMediaUrl("https://fb.watch/abc_123/?mibextid=x"), {
+    platform: "facebook",
+    cleanUrl: "https://fb.watch/abc_123/",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/watch?v=123456&ref=sharing"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/watch/?v=123456",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/reel/123?mibextid=x"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/reel/123",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/reels/456/?s=tab"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/reel/456",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/share/v/abc123/?mibextid=x"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/share/v/abc123",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/share/r/def456/"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/share/r/def456",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/share/p/ghi789/"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/share/p/ghi789",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/videos/987654321"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/videos/987654321",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/somepage/videos/987654321/"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/somepage/videos/987654321",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/somepage/posts/pfbid0123"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/somepage/posts/pfbid0123",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/groups/111/posts/222/?x=1"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/groups/111/posts/222",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/groups/111/permalink/333/"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/groups/111/permalink/333",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/groups/111/videos/444/"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/groups/111/videos/444",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/photo/?fbid=123&set=a.456&x=9"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/photo/?fbid=123&set=a.456",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/photo.php?fbid=123"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/photo/?fbid=123",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/story.php?story_fbid=99&id=11&x=2"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/story.php?story_fbid=99&id=11",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/permalink.php?story_fbid=88"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/permalink.php?story_fbid=88",
+  });
+
+  // Facebook invalid
+  for (const url of [
+    "https://www.facebook.com/",
+    "https://www.facebook.com/watch",
+    "https://www.facebook.com/reels/",
+    "https://www.facebook.com/reel/create",
+    "https://www.facebook.com/reel/feed",
+    "https://www.facebook.com/friends",
+    "https://www.facebook.com/groups/123",
+    "https://www.facebook.com/someuser",
+    "https://www.facebook.com/somepage/videos/",
+    "https://www.facebook.com/marketplace",
+    "https://evilfacebook.com/reel/123",
+  ]) {
+    assert.equal(matchPlatformMediaUrl(url), null, `expected null for ${url}`);
+  }
+
+  // Instagram valid
+  assert.deepEqual(matchPlatformMediaUrl("https://www.instagram.com/p/Cx123/?igsh=abc"), {
+    platform: "instagram",
+    cleanUrl: "https://www.instagram.com/p/Cx123/",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.instagram.com/reels/Cy456/?igsh=abc"), {
+    platform: "instagram",
+    cleanUrl: "https://www.instagram.com/reel/Cy456/",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.instagram.com/someuser/reel/Cz789/"), {
+    platform: "instagram",
+    cleanUrl: "https://www.instagram.com/reel/Cz789/",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.instagram.com/stories/someuser/123456789/"), {
+    platform: "instagram",
+    cleanUrl: "https://www.instagram.com/stories/someuser/123456789/",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://instagr.am/tv/Ct000/"), {
+    platform: "instagram",
+    cleanUrl: "https://www.instagram.com/tv/Ct000/",
+  });
+
+  // Instagram invalid
+  for (const url of [
+    "https://www.instagram.com/",
+    "https://www.instagram.com/explore/",
+    "https://www.instagram.com/reels/",
+    "https://www.instagram.com/direct/inbox/",
+    "https://www.instagram.com/username/",
+    "https://www.instagram.com/username/reels/",
+    "https://www.instagram.com/explore/p/Cx123/",
+  ]) {
+    assert.equal(matchPlatformMediaUrl(url), null, `expected null for ${url}`);
+  }
+
+  // TikTok valid
+  assert.deepEqual(
+    matchPlatformMediaUrl("https://www.tiktok.com/@user/video/7123456789?is_from_webapp=1"),
+    { platform: "tiktok", cleanUrl: "https://www.tiktok.com/@user/video/7123456789" },
+  );
+  assert.deepEqual(matchPlatformMediaUrl("https://www.tiktok.com/@user/photo/7123456789"), {
+    platform: "tiktok",
+    cleanUrl: "https://www.tiktok.com/@user/photo/7123456789",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://vm.tiktok.com/ZM123abc/?_r=1"), {
+    platform: "tiktok",
+    cleanUrl: "https://vm.tiktok.com/ZM123abc/",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://vt.tiktok.com/ZS999/"), {
+    platform: "tiktok",
+    cleanUrl: "https://vt.tiktok.com/ZS999/",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.tiktok.com/t/ZT888/"), {
+    platform: "tiktok",
+    cleanUrl: "https://www.tiktok.com/t/ZT888/",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.tiktok.com/v/7123456789.html"), {
+    platform: "tiktok",
+    cleanUrl: "https://www.tiktok.com/v/7123456789.html",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.tiktok.com/embed/v2/7123456789"), {
+    platform: "tiktok",
+    cleanUrl: "https://www.tiktok.com/embed/v2/7123456789",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.tiktok.com/embed/7123456789"), {
+    platform: "tiktok",
+    cleanUrl: "https://www.tiktok.com/embed/v2/7123456789",
+  });
+
+  // TikTok invalid
+  for (const url of [
+    "https://www.tiktok.com/",
+    "https://www.tiktok.com/foryou",
+    "https://www.tiktok.com/following",
+    "https://www.tiktok.com/friends",
+    "https://www.tiktok.com/explore",
+    "https://www.tiktok.com/live",
+    "https://www.tiktok.com/@user",
+    "https://www.tiktok.com/tag/music",
+    "https://www.tiktok.com/music/test-123",
+    "https://www.tiktok.com/search?q=hi",
+    "https://evil-tiktok.com/@user/video/7123456789",
+    "javascript:alert(1)",
+  ]) {
+    assert.equal(matchPlatformMediaUrl(url), null, `expected null for ${url}`);
+  }
 });
 
-test("buildCaptureRedirectUrl encodes valid #payload contract for /capture SPA", () => {
-  // 1. Direct MP4 + DASH pair + HLS stream
-  const redirectUrl = buildCaptureRedirectUrl({
-    sourceUrl: "https://www.facebook.com/reel/999",
-    title: "Reel Hay Nhất 2026",
-    items: [
-      {
-        url: "https://video.fbcdn.net/v1080.mp4",
-        audio_url: "https://video.fbcdn.net/a128.m4a",
-        media_kind: "video",
-        delivery: "direct_http",
-        size_bytes: 12_500_000,
-        width: 1080,
-        height: 1920,
-        label: "1080p HD+AUDIO",
-        referer: "https://www.facebook.com/reel/999",
-        origin: "https://www.facebook.com",
-      },
-      {
-        url: "https://cdn.example.com/live/master.m3u8",
-        media_kind: "video",
-        label: "HLS Master (.m3u8)",
-      },
-    ],
+test("buildWebInspectUrl builds clean /?url=... links and validates inputs", () => {
+  assert.equal(
+    buildWebInspectUrl({ url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }),
+    `${WEB_APP_ORIGIN}/?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ`,
+  );
+
+  const withHeaders = buildWebInspectUrl({
+    url: "https://cdn.example/master.m3u8",
+    referer: "https://movie.example/ep1",
+    origin: "https://movie.example",
   });
+  const parsed = new URL(withHeaders);
+  assert.equal(parsed.origin, WEB_APP_ORIGIN);
+  assert.equal(parsed.pathname, "/");
+  assert.equal(parsed.searchParams.get("url"), "https://cdn.example/master.m3u8");
+  assert.equal(parsed.searchParams.get("referer"), "https://movie.example/ep1");
+  assert.equal(parsed.searchParams.get("origin"), "https://movie.example");
 
-  assert.ok(redirectUrl.startsWith(`${CAPTURE_BASE_URL}#payload=`));
-  const hash = new URL(redirectUrl).hash;
-  const encoded = new URLSearchParams(hash.slice(1)).get("payload");
-  assert.ok(encoded && /^[A-Za-z0-9\-_]+$/.test(encoded));
-  const parsed = JSON.parse(decodeBase64Url(encoded));
-  assert.equal(parsed.source_url, "https://www.facebook.com/reel/999");
-  assert.equal(parsed.title, "Reel Hay Nhất 2026");
-  assert.equal(parsed.platform, "facebook");
-  assert.equal(parsed.items.length, 2);
-  assert.equal(parsed.items[0].audio_url, "https://video.fbcdn.net/a128.m4a");
-  assert.equal(parsed.items[0].referer, "https://www.facebook.com/reel/999");
-  assert.equal(parsed.items[0].origin, "https://www.facebook.com");
-  assert.equal(parsed.items[1].delivery, "manifest_ffmpeg");
-
-  // 2. Server-lane (YouTube / URL only)
-  const ytRedirect = buildCaptureRedirectUrl({
-    sourceUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-    title: "YouTube Clip",
-    items: [],
+  const withInvalidOptional = buildWebInspectUrl({
+    url: "https://cdn.example/master.m3u8",
+    referer: "javascript:alert(1)",
+    origin: "not-a-url",
   });
-  assert.ok(ytRedirect.startsWith(`${CAPTURE_BASE_URL}#payload=`));
-  const ytEncoded = new URLSearchParams(new URL(ytRedirect).hash.slice(1)).get("payload");
-  const ytParsed = JSON.parse(decodeBase64Url(ytEncoded));
-  assert.equal(ytParsed.source_url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
-  assert.equal(ytParsed.title, "YouTube Clip");
-  assert.deepEqual(ytParsed.items, []);
-});
+  const parsedInvalid = new URL(withInvalidOptional);
+  assert.equal(parsedInvalid.searchParams.get("url"), "https://cdn.example/master.m3u8");
+  assert.equal(parsedInvalid.searchParams.has("referer"), false);
+  assert.equal(parsedInvalid.searchParams.has("origin"), false);
 
-test("buildDesktopCaptureCode outputs smf1:<base64url> payload for binary app", () => {
-  const code = buildDesktopCaptureCode({
-    sourceUrl: "https://www.facebook.com/reel/999",
-    title: "Video tiếng Việt từ extension",
-    items: [
-      {
-        url: "https://cdn.example.com/live/master.m3u8",
-        media_kind: "video",
-        referer: "https://www.facebook.com/reel/999",
-        origin: "https://www.facebook.com",
-      },
-    ],
-  });
-
-  assert.equal(DESKTOP_CODE_PREFIX, "smf1:");
-  assert.ok(code.startsWith(DESKTOP_CODE_PREFIX));
-  const encoded = code.slice(DESKTOP_CODE_PREFIX.length);
-  assert.ok(/^[A-Za-z0-9\-_]+$/.test(encoded));
-
-  const parsed = JSON.parse(decodeBase64Url(encoded));
-  assert.equal(parsed.source_url, "https://www.facebook.com/reel/999");
-  assert.equal(parsed.title, "Video tiếng Việt từ extension");
-  assert.equal(parsed.platform, "facebook");
-  assert.equal(parsed.items.length, 1);
-  assert.equal(parsed.items[0].url, "https://cdn.example.com/live/master.m3u8");
-  assert.equal(parsed.items[0].delivery, "manifest_ffmpeg");
-  assert.equal(parsed.items[0].referer, "https://www.facebook.com/reel/999");
-  assert.equal(parsed.items[0].origin, "https://www.facebook.com");
-
-  assert.throws(() => buildDesktopCaptureCode({ sourceUrl: "javascript:alert(1)" }));
+  assert.throws(() => buildWebInspectUrl({ url: "javascript:alert(1)" }));
+  assert.throws(() => buildWebInspectUrl({ url: "" }));
 });
 
 test("manifest.json satisfies MV3 toolbar-only sniffer schema with zero page overlays", () => {
@@ -266,16 +411,21 @@ test("manifest.json satisfies MV3 toolbar-only sniffer schema with zero page ove
   assert.equal(raw.includes("localhost"), false);
   assert.equal(raw.includes("content.css"), false);
 
-  const mainScript = manifest.content_scripts.find(
-    (entry) => entry.world === "MAIN" && entry.js?.includes("page-hook.js"),
-  );
-  assert.ok(mainScript);
-  assert.equal(mainScript.run_at, "document_start");
-  assert.deepEqual(mainScript.matches, [
-    "https://*.facebook.com/*",
-    "https://*.instagram.com/*",
-    "https://*.tiktok.com/*",
-  ]);
+  const expectedExcludes = [
+    "https://social-media-flexible.hieunhangia.dpdns.org/*",
+    "*://*.youtube.com/*",
+    "*://youtu.be/*",
+    "*://*.facebook.com/*",
+    "*://*.fb.watch/*",
+    "*://*.fb.com/*",
+    "*://*.instagram.com/*",
+    "*://*.instagr.am/*",
+    "*://*.tiktok.com/*",
+    "*://*.tiktokv.com/*",
+  ];
+
+  assert.equal(raw.includes("page-hook.js"), false);
+  assert.equal(raw.includes("capture-parser.js"), false);
 
   const manifestHookScript = manifest.content_scripts.find(
     (entry) => entry.world === "MAIN" && entry.js?.includes("manifest-hook.js"),
@@ -284,9 +434,7 @@ test("manifest.json satisfies MV3 toolbar-only sniffer schema with zero page ove
   assert.equal(manifestHookScript.run_at, "document_start");
   assert.equal(manifestHookScript.all_frames, true);
   assert.deepEqual(manifestHookScript.matches, ["http://*/*", "https://*/*"]);
-  assert.deepEqual(manifestHookScript.exclude_matches, [
-    "https://social-media-flexible.hieunhangia.dpdns.org/*",
-  ]);
+  assert.deepEqual(manifestHookScript.exclude_matches, expectedExcludes);
 
   const isolatedScript = manifest.content_scripts.find(
     (entry) => entry.world === "ISOLATED" && entry.js?.includes("content.js"),
@@ -296,17 +444,11 @@ test("manifest.json satisfies MV3 toolbar-only sniffer schema with zero page ove
   assert.equal(isolatedScript.run_at, "document_idle");
   assert.equal(isolatedScript.all_frames, true);
   assert.deepEqual(isolatedScript.matches, ["http://*/*", "https://*/*"]);
-  assert.deepEqual(isolatedScript.exclude_matches, [
-    "https://social-media-flexible.hieunhangia.dpdns.org/*",
-  ]);
+  assert.deepEqual(isolatedScript.exclude_matches, expectedExcludes);
 
-  const war = manifest.web_accessible_resources.find((entry) =>
-    ["browser-api.js", "shared.js", "capture-parser.js"].every((r) =>
-      entry.resources?.includes(r),
-    ),
-  );
+  const war = manifest.web_accessible_resources[0];
   assert.ok(war);
-  assert.equal(war.resources.includes("media-sniffer.js"), false);
+  assert.deepEqual(war.resources, ["browser-api.js", "shared.js"]);
   assert.deepEqual(war.matches, ["http://*/*", "https://*/*"]);
 
   const contentSrc = readFileSync(new URL("./content.js", import.meta.url), "utf8");
@@ -339,6 +481,8 @@ test("build-extension.mjs outputs clean Chromium and Firefox MV3 packages withou
     assert.deepEqual(chromiumFiles.sort(), firefoxFiles.sort());
     assert.equal(chromiumFiles.some((name) => name.endsWith(".test.mjs")), false);
     assert.equal(chromiumFiles.includes("content.css"), false);
+    assert.equal(chromiumFiles.includes("page-hook.js"), false);
+    assert.equal(chromiumFiles.includes("capture-parser.js"), false);
     assert.ok(chromiumFiles.includes("manifest.json"));
     assert.ok(chromiumFiles.includes("background.js"));
     assert.ok(chromiumFiles.includes("popup.html"));

@@ -3,17 +3,16 @@ import {
   SUPPORTED_VIDEO_COOKIE_DOMAINS,
   TAB_STORE_PREFIX,
   buildAllVideoCookiesCode,
-  buildCaptureRedirectUrl,
-  buildDesktopCaptureCode,
+  buildWebInspectUrl,
   copyTextToClipboard,
-  detectPlatform,
+  detectPlatformDomain,
   formatBytesCompact,
   formatMediaDisplayName,
   formatMediaQuality,
   getCookieQueryTarget,
   isHttpUrl,
   isOwnAppUrl,
-  isYoutubeUrl,
+  matchPlatformMediaUrl,
 } from "./shared.js";
 
 const els = {
@@ -26,8 +25,6 @@ const els = {
   actionFeedback: document.getElementById("action-feedback"),
   mediaSection: document.getElementById("media-section"),
   mediaHeading: document.getElementById("media-heading"),
-  btnOpenAllImages: document.getElementById("btn-open-all-images"),
-  btnCopyAllImages: document.getElementById("btn-copy-all-images"),
   btnClearMedia: document.getElementById("btn-clear-media"),
   mediaList: document.getElementById("media-list"),
 };
@@ -58,7 +55,6 @@ const MAX_POPUP_MEDIA_ITEMS = 60;
 
 let activeTab = null;
 let tabItems = [];
-let youtubeDetected = false;
 
 function showFeedback(message, variant = "info") {
   if (!message) {
@@ -104,24 +100,17 @@ function badgeForItem(item) {
   return { text: "IMAGE", cls: "badge-image" };
 }
 
-async function openCapture(items = []) {
-  if (!activeTab || !isHttpUrl(activeTab.url)) {
-    return;
-  }
-  let url;
+async function openOnWeb({ url, referer = null, origin = null } = {}) {
+  let targetUrl;
   try {
-    url = buildCaptureRedirectUrl({
-      sourceUrl: activeTab.url,
-      title: activeTab.title || null,
-      items,
-    });
+    targetUrl = buildWebInspectUrl({ url, referer, origin });
   } catch (err) {
     showFeedback(err?.message || "Không thể tạo liên kết chuyển hướng.", "err");
     return;
   }
 
   try {
-    const res = await ext.runtime.sendMessage({ action: "OPEN_CAPTURE_URL", url });
+    const res = await ext.runtime.sendMessage({ action: "OPEN_WEB_URL", url: targetUrl });
     if (res?.ok) {
       window.close();
       return;
@@ -132,26 +121,16 @@ async function openCapture(items = []) {
   }
 }
 
-async function copyCaptureCode(items = [], triggerBtn = null) {
-  if (!activeTab || !isHttpUrl(activeTab.url)) {
-    return;
-  }
-  let code;
-  try {
-    code = buildDesktopCaptureCode({
-      sourceUrl: activeTab.url,
-      title: activeTab.title || null,
-      items,
-    });
-  } catch (err) {
-    showFeedback(err?.message || "Không thể tạo mã cho app binary.", "err");
+async function copyPlainLink(url, triggerBtn = null) {
+  if (!isHttpUrl(url)) {
+    showFeedback("URL media không hợp lệ.", "err");
     return;
   }
 
-  const ok = await copyTextToClipboard(code);
+  const ok = await copyTextToClipboard(url.trim());
   if (ok) {
     flashCopied(triggerBtn);
-    showFeedback("Đã sao chép mã — dán vào app trên máy để tải.", "ok");
+    showFeedback("Đã sao chép link — dán vào app trên máy để tải.", "ok");
   } else {
     showFeedback("Không thể sao chép vào clipboard.", "err");
   }
@@ -221,14 +200,12 @@ function renderActiveTab(tab) {
   const url = typeof tab?.url === "string" ? tab.url : "";
   const isHttp = isHttpUrl(url);
   const isOwn = isOwnAppUrl(url);
-  const platform = detectPlatform(url);
+  const platformDomain = detectPlatformDomain(url);
+  const matched = matchPlatformMediaUrl(url);
 
-  if (platform !== "unknown") {
-    els.tabPlatform.textContent = platform;
-    els.tabPlatform.className = `pill pill-${platform}`;
-  } else if (isYoutubeUrl(url)) {
-    els.tabPlatform.textContent = "youtube";
-    els.tabPlatform.className = "pill pill-youtube";
+  if (platformDomain !== "unknown") {
+    els.tabPlatform.textContent = platformDomain;
+    els.tabPlatform.className = `pill pill-${platformDomain}`;
   } else if (isHttp) {
     els.tabPlatform.textContent = safeHost(url) || "web";
     els.tabPlatform.className = "pill pill-unknown";
@@ -240,16 +217,23 @@ function renderActiveTab(tab) {
   els.tabUrl.textContent = url || "Không đọc được URL tab hiện tại";
   els.tabUrl.title = url;
 
-  const canOpen = isHttp && !isOwn;
-  els.btnOpenPage.disabled = !canOpen;
-  els.btnCopyPage.disabled = !canOpen;
+  const showPageActions = !isOwn && isHttp && matched !== null;
+  els.btnCopyPage.hidden = !showPageActions;
+  els.btnOpenPage.hidden = !showPageActions;
+  els.btnCopyPage.disabled = !showPageActions;
+  els.btnOpenPage.disabled = !showPageActions;
   els.btnCopyCookies.disabled = !ext.cookies?.getAll;
+
   if (isOwn) {
     showFeedback("Bạn đang ở trang social-media-flexible.", "info");
   } else if (!isHttp && url) {
     showFeedback("Chỉ hỗ trợ các trang web http:// hoặc https://.", "info");
-  } else if (youtubeDetected || isYoutubeUrl(url)) {
-    showFeedback("Phát hiện YouTube — copy mã cho app trên máy hoặc tải trên web.", "info");
+  } else if (platformDomain !== "unknown" && !matched) {
+    showFeedback("Trang này không phải đường dẫn video/media hợp lệ.", "info");
+  } else if (matched) {
+    showFeedback("");
+  } else if (tabItems.length === 0) {
+    showFeedback("Chưa phát hiện luồng media trên trang này.", "info");
   } else {
     showFeedback("");
   }
@@ -257,23 +241,14 @@ function renderActiveTab(tab) {
 
 function renderMediaList() {
   els.mediaList.replaceChildren();
-  if (tabItems.length === 0) {
+  const activeUrl = typeof activeTab?.url === "string" ? activeTab.url : "";
+  if (detectPlatformDomain(activeUrl) !== "unknown" || tabItems.length === 0) {
     els.mediaSection.hidden = true;
     return;
   }
 
   els.mediaSection.hidden = false;
   els.mediaHeading.textContent = `Media đã bắt (${tabItems.length})`;
-
-  const images = tabItems.filter((item) => item.media_kind === "image");
-  if (images.length >= 2) {
-    els.btnOpenAllImages.hidden = false;
-    els.btnOpenAllImages.textContent = `Tất cả ảnh (${images.length})`;
-    els.btnCopyAllImages.hidden = false;
-  } else {
-    els.btnOpenAllImages.hidden = true;
-    els.btnCopyAllImages.hidden = true;
-  }
 
   for (const item of tabItems.slice(0, MAX_POPUP_MEDIA_ITEMS)) {
     const li = document.createElement("li");
@@ -318,10 +293,10 @@ function renderMediaList() {
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
     copyBtn.className = "btn btn-ghost btn-block";
-    copyBtn.textContent = "Copy mã để tải tại app trên máy";
-    copyBtn.title = "Sao chép mã đã encode để dán vào app trên máy";
+    copyBtn.textContent = "Copy link tải trên máy";
+    copyBtn.title = "Sao chép đường dẫn media để dán vào app trên máy";
     copyBtn.addEventListener("click", () => {
-      void copyCaptureCode([item], copyBtn);
+      void copyPlainLink(item.url, copyBtn);
     });
 
     const btn = document.createElement("button");
@@ -329,7 +304,7 @@ function renderMediaList() {
     btn.className = "btn btn-primary btn-block";
     btn.textContent = "Tải ngay trên web";
     btn.addEventListener("click", () => {
-      void openCapture([item]);
+      void openOnWeb({ url: item.url, referer: item.referer, origin: item.origin });
     });
 
     li.append(meta, copyBtn, btn);
@@ -344,29 +319,21 @@ async function init() {
   });
 
   els.btnOpenPage.addEventListener("click", () => {
-    void openCapture([]);
+    const matched = matchPlatformMediaUrl(activeTab?.url || "");
+    if (matched) {
+      void openOnWeb({ url: matched.cleanUrl });
+    }
   });
 
   els.btnCopyPage.addEventListener("click", () => {
-    void copyCaptureCode([], els.btnCopyPage);
+    const matched = matchPlatformMediaUrl(activeTab?.url || "");
+    if (matched) {
+      void copyPlainLink(matched.cleanUrl, els.btnCopyPage);
+    }
   });
 
   els.btnCopyCookies.addEventListener("click", () => {
     void copyVideoCookies(els.btnCopyCookies);
-  });
-
-  els.btnOpenAllImages.addEventListener("click", () => {
-    const images = tabItems.filter((item) => item.media_kind === "image");
-    if (images.length > 0) {
-      void openCapture(images);
-    }
-  });
-
-  els.btnCopyAllImages.addEventListener("click", () => {
-    const images = tabItems.filter((item) => item.media_kind === "image");
-    if (images.length > 0) {
-      void copyCaptureCode(images, els.btnCopyAllImages);
-    }
   });
 
   els.btnClearMedia.addEventListener("click", async () => {
@@ -374,7 +341,6 @@ async function init() {
       return;
     }
     tabItems = [];
-    youtubeDetected = false;
     renderMediaList();
     renderActiveTab(activeTab);
     await ext.runtime.sendMessage({ action: "CLEAR_TAB_MEDIA", tabId: activeTab.id });
@@ -386,7 +352,14 @@ async function init() {
     activeTab = null;
   }
 
-  if (activeTab?.id && isHttpUrl(activeTab.url) && !isOwnAppUrl(activeTab.url)) {
+  const activeUrl = typeof activeTab?.url === "string" ? activeTab.url : "";
+  const isExternal =
+    Boolean(activeTab?.id) &&
+    isHttpUrl(activeUrl) &&
+    !isOwnAppUrl(activeUrl) &&
+    detectPlatformDomain(activeUrl) === "unknown";
+
+  if (isExternal) {
     const tabStorageKey = `${TAB_STORE_PREFIX}${activeTab.id}`;
     let hasLiveUpdate = false;
     if (ext.storage?.onChanged?.addListener) {
@@ -396,13 +369,7 @@ async function init() {
         }
         hasLiveUpdate = true;
         const next = changes[tabStorageKey]?.newValue;
-        if (!next || typeof next !== "object") {
-          tabItems = [];
-          youtubeDetected = false;
-        } else {
-          tabItems = Array.isArray(next.items) ? next.items : [];
-          youtubeDetected = Boolean(next.youtubeDetected);
-        }
+        tabItems = next && typeof next === "object" && Array.isArray(next.items) ? next.items : [];
         renderActiveTab(activeTab);
         renderMediaList();
       });
@@ -412,13 +379,23 @@ async function init() {
       const res = await ext.runtime.sendMessage({
         action: "GET_TAB_MEDIA",
         tabId: activeTab.id,
+        tabUrl: activeUrl,
       });
       if (!hasLiveUpdate && res?.ok) {
         tabItems = Array.isArray(res.items) ? res.items : [];
-        youtubeDetected = Boolean(res.youtubeDetected);
       }
     } catch {
       // Ignore background read errors.
+    }
+  } else if (activeTab?.id && isHttpUrl(activeUrl) && detectPlatformDomain(activeUrl) !== "unknown") {
+    try {
+      await ext.runtime.sendMessage({
+        action: "GET_TAB_MEDIA",
+        tabId: activeTab.id,
+        tabUrl: activeUrl,
+      });
+    } catch {
+      // Ignore background sync errors.
     }
   }
 

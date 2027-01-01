@@ -16,9 +16,12 @@ import {
   WEB_APP_ORIGIN,
   computeRouteKey,
   computeVideoQualityP,
+  detectPlatformDomain,
   isAllowedRedirectUrl,
   isHttpUrl,
   isOwnAppUrl,
+  isSupportedPlatformDomain,
+  matchPlatformMediaUrl,
 } from "./shared.js";
 
 const PENDING_HEADER_TTL_MS = 60_000;
@@ -32,12 +35,20 @@ const REQUEST_FILTER = { urls: ["http://*/*", "https://*/*"] };
 const pendingReqHeaders = new Map();
 const tabQueues = new Map();
 const tabRoutes = new Map();
+const tabPlatformDomains = new Map();
 const probeCache = new Map();
 const preParsedHlsByUrl = new Map();
 const tabPlayerVideoDims = new Map();
 const pendingTabsByUrl = new Map();
 const probeQueue = [];
 let activeProbes = 0;
+
+const PLATFORM_BADGES = Object.freeze({
+  youtube: ["YT", "#dc2626"],
+  facebook: ["FB", "#2563eb"],
+  instagram: ["IG", "#db2777"],
+  tiktok: ["TT", "#0891b2"],
+});
 
 function tabKey(tabId) {
   return `${TAB_STORE_PREFIX}${tabId}`;
@@ -69,11 +80,10 @@ function prunePendingHeaders() {
 async function loadTabState(tabId) {
   const stored = await sessionGet(tabKey(tabId));
   if (!stored || typeof stored !== "object") {
-    return { items: [], youtubeDetected: false, routeKey: tabRoutes.get(tabId) || "" };
+    return { items: [], routeKey: tabRoutes.get(tabId) || "" };
   }
   return {
     items: Array.isArray(stored.items) ? stored.items : [],
-    youtubeDetected: Boolean(stored.youtubeDetected),
     routeKey: typeof stored.routeKey === "string" ? stored.routeKey : "",
   };
 }
@@ -82,24 +92,31 @@ async function saveTabState(tabId, state) {
   await sessionSet({
     [tabKey(tabId)]: {
       items: Array.isArray(state.items) ? state.items : [],
-      youtubeDetected: Boolean(state.youtubeDetected),
       routeKey: typeof state.routeKey === "string" ? state.routeKey : "",
     },
   });
 }
 
-function updateBadge(tabId, state) {
+function updateBadge(tabId, state, tabUrl = "") {
   if (!ext.action?.setBadgeText || !Number.isInteger(tabId) || tabId < 0) {
     return;
   }
   try {
-    const count = Array.isArray(state.items) ? state.items.length : 0;
+    if (isHttpUrl(tabUrl) && isSupportedPlatformDomain(tabUrl)) {
+      const matched = matchPlatformMediaUrl(tabUrl);
+      if (matched && PLATFORM_BADGES[matched.platform]) {
+        const [text, color] = PLATFORM_BADGES[matched.platform];
+        ext.action.setBadgeText({ tabId, text });
+        ext.action.setBadgeBackgroundColor({ tabId, color });
+      } else {
+        ext.action.setBadgeText({ tabId, text: "" });
+      }
+      return;
+    }
+    const count = Array.isArray(state?.items) ? state.items.length : 0;
     if (count > 0) {
       ext.action.setBadgeText({ tabId, text: count > 99 ? "99+" : String(count) });
       ext.action.setBadgeBackgroundColor({ tabId, color: "#2563eb" });
-    } else if (state.youtubeDetected) {
-      ext.action.setBadgeText({ tabId, text: "YT" });
-      ext.action.setBadgeBackgroundColor({ tabId, color: "#dc2626" });
     } else {
       ext.action.setBadgeText({ tabId, text: "" });
     }
@@ -445,7 +462,6 @@ function scheduleProbesForTab(tabId, items, routeKey, forceUrls = null) {
 async function mergeIntoTab(
   tabId,
   incomingItems,
-  youtubeDetectedFlag = false,
   pageUrl = "",
   isMainFrame = true,
 ) {
@@ -472,16 +488,13 @@ async function mergeIntoTab(
       withCachedProbes,
       tabPlayerVideoDims.get(tabId),
     );
-    const nextYoutube = current.youtubeDetected || Boolean(youtubeDetectedFlag);
     const changed =
-      nextYoutube !== current.youtubeDetected ||
       nextRouteKey !== current.routeKey ||
       nextItems.length !== current.items.length ||
       JSON.stringify(nextItems) !== JSON.stringify(current.items);
 
     const nextState = {
       items: nextItems,
-      youtubeDetected: nextYoutube,
       routeKey: nextRouteKey,
     };
 
@@ -499,7 +512,7 @@ async function clearTab(tabId) {
     const resolvedRouteKey = tabRoutes.get(tabId) || "";
     tabPlayerVideoDims.delete(tabId);
     await sessionRemove(tabKey(tabId));
-    const emptyState = { items: [], youtubeDetected: false, routeKey: resolvedRouteKey };
+    const emptyState = { items: [], routeKey: resolvedRouteKey };
     updateBadge(tabId, emptyState);
     return emptyState;
   });
@@ -562,7 +575,11 @@ function installWebRequestListeners() {
             : isHttpUrl(details.initiator)
               ? details.initiator
               : "";
-        if (pageUrl && isOwnAppUrl(pageUrl)) {
+        if (
+          tabPlatformDomains.has(details.tabId) ||
+          (pageUrl && (isOwnAppUrl(pageUrl) || isSupportedPlatformDomain(pageUrl))) ||
+          isSupportedPlatformDomain(details.url)
+        ) {
           return;
         }
 
@@ -576,10 +593,8 @@ function installWebRequestListeners() {
         });
 
         const isMainFrame = details.frameId === 0;
-        if (classified.type === "youtube_stream") {
-          void mergeIntoTab(details.tabId, [], true, pageUrl, isMainFrame);
-        } else if (classified.type === "media" && classified.candidate) {
-          void mergeIntoTab(details.tabId, [classified.candidate], false, pageUrl, isMainFrame);
+        if (classified.type === "media" && classified.candidate) {
+          void mergeIntoTab(details.tabId, [classified.candidate], pageUrl, isMainFrame);
         }
       },
       REQUEST_FILTER,
@@ -600,6 +615,7 @@ installWebRequestListeners();
 
 ext.tabs?.onRemoved?.addListener((tabId) => {
   tabRoutes.delete(tabId);
+  tabPlatformDomains.delete(tabId);
   tabQueues.delete(tabId);
   tabPlayerVideoDims.delete(tabId);
   for (const [url, targets] of pendingTabsByUrl.entries()) {
@@ -611,11 +627,31 @@ ext.tabs?.onRemoved?.addListener((tabId) => {
   void sessionRemove(tabKey(tabId));
 });
 
-ext.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
-  if (!changeInfo || typeof changeInfo.url !== "string" || !isHttpUrl(changeInfo.url)) {
+ext.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
+  if (!changeInfo) {
     return;
   }
-  const nextRoute = computeRouteKey(changeInfo.url);
+  const url =
+    typeof changeInfo.url === "string" && isHttpUrl(changeInfo.url)
+      ? changeInfo.url
+      : changeInfo.status === "complete" && typeof tab?.url === "string" && isHttpUrl(tab.url)
+        ? tab.url
+        : "";
+  if (!url) {
+    return;
+  }
+  const nextRoute = computeRouteKey(url);
+  if (isSupportedPlatformDomain(url)) {
+    tabPlatformDomains.set(tabId, detectPlatformDomain(url));
+    void enqueueTabTask(tabId, async () => {
+      tabRoutes.set(tabId, nextRoute);
+      tabPlayerVideoDims.delete(tabId);
+      await sessionRemove(tabKey(tabId));
+      updateBadge(tabId, { items: [] }, url);
+    });
+    return;
+  }
+  tabPlatformDomains.delete(tabId);
   void enqueueTabTask(tabId, async () => {
     const cachedRoute = tabRoutes.get(tabId);
     const current = cachedRoute ? null : await loadTabState(tabId);
@@ -624,10 +660,12 @@ ext.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
       tabRoutes.set(tabId, nextRoute);
       tabPlayerVideoDims.delete(tabId);
       await sessionRemove(tabKey(tabId));
-      const emptyState = { items: [], youtubeDetected: false, routeKey: nextRoute };
-      updateBadge(tabId, emptyState);
+      const emptyState = { items: [], routeKey: nextRoute };
+      updateBadge(tabId, emptyState, url);
     } else {
       tabRoutes.set(tabId, nextRoute);
+      const state = current || (await loadTabState(tabId));
+      updateBadge(tabId, state, url);
     }
   });
 });
@@ -648,19 +686,25 @@ async function handleMessage(msg, sender) {
       if (targetTabId < 0) {
         return { ok: false, error: "missing tab id" };
       }
-      const incoming = Array.isArray(msg.items) ? msg.items : [];
       const pageUrl = sender?.tab?.url || "";
+      if ((pageUrl && isSupportedPlatformDomain(pageUrl)) || tabPlatformDomains.has(targetTabId)) {
+        return { ok: true, count: 0 };
+      }
+      const incoming = Array.isArray(msg.items) ? msg.items : [];
       const isMainFrame = (sender?.frameId ?? 0) === 0;
-      const nextState = await mergeIntoTab(targetTabId, incoming, false, pageUrl, isMainFrame);
+      const nextState = await mergeIntoTab(targetTabId, incoming, pageUrl, isMainFrame);
       return {
         ok: true,
         count: nextState.items.length,
-        youtubeDetected: nextState.youtubeDetected,
       };
     }
     case "REPORT_MANIFEST_TEXT": {
       if (targetTabId < 0 || typeof msg.text !== "string" || msg.text.length <= 6) {
         return { ok: false };
+      }
+      const senderUrl = sender?.tab?.url || "";
+      if ((senderUrl && isSupportedPlatformDomain(senderUrl)) || tabPlatformDomains.has(targetTabId)) {
+        return { ok: true, count: 0 };
       }
       const baseUrl = isHttpUrl(msg.responseUrl) ? msg.responseUrl : msg.requestUrl || "";
       const reqNorm = isHttpUrl(msg.requestUrl) ? normalizeSniffedMediaUrl(msg.requestUrl) : "";
@@ -751,6 +795,10 @@ async function handleMessage(msg, sender) {
       if (targetTabId < 0 || computeVideoQualityP(msg.width, msg.height) === 0) {
         return { ok: false };
       }
+      const senderUrl = sender?.tab?.url || "";
+      if ((senderUrl && isSupportedPlatformDomain(senderUrl)) || tabPlatformDomains.has(targetTabId)) {
+        return { ok: true, count: 0 };
+      }
       const frameId = Number.isInteger(sender?.frameId) ? sender.frameId : -1;
       let frameDimsMap = tabPlayerVideoDims.get(targetTabId);
       if (!frameDimsMap) {
@@ -777,14 +825,19 @@ async function handleMessage(msg, sender) {
     }
     case "GET_TAB_MEDIA": {
       if (targetTabId < 0) {
-        return { ok: true, items: [], youtubeDetected: false };
+        return { ok: true, items: [] };
+      }
+      const tabUrl = typeof msg.tabUrl === "string" ? msg.tabUrl : "";
+      if (isHttpUrl(tabUrl) && isSupportedPlatformDomain(tabUrl)) {
+        tabPlatformDomains.set(targetTabId, detectPlatformDomain(tabUrl));
+        updateBadge(targetTabId, { items: [] }, tabUrl);
+        return { ok: true, items: [] };
       }
       const state = await enqueueTabTask(targetTabId, () => loadTabState(targetTabId));
       scheduleProbesForTab(targetTabId, state.items, state.routeKey);
       return {
         ok: true,
         items: state.items,
-        youtubeDetected: state.youtubeDetected,
       };
     }
     case "CLEAR_TAB_MEDIA": {
@@ -794,7 +847,7 @@ async function handleMessage(msg, sender) {
       await clearTab(targetTabId);
       return { ok: true };
     }
-    case "OPEN_CAPTURE_URL": {
+    case "OPEN_WEB_URL": {
       if (!isAllowedRedirectUrl(msg.url)) {
         return { ok: false, error: "URL redirect không hợp lệ." };
       }

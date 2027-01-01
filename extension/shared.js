@@ -1,10 +1,6 @@
 export const WEB_APP_ORIGIN = "https://social-media-flexible.hieunhangia.dpdns.org";
-export const CAPTURE_ROUTE_PATH = "/capture";
-export const CAPTURE_BASE_URL = `${WEB_APP_ORIGIN}${CAPTURE_ROUTE_PATH}`;
-export const DESKTOP_CODE_PREFIX = "smf1:";
 export const COOKIE_CODE_PREFIX = "smfc1:";
 export const TAB_STORE_PREFIX = "smf_tab_";
-export const MAX_REDIRECT_ITEMS = 50;
 
 export const SUPPORTED_VIDEO_COOKIE_DOMAINS = Object.freeze([
   Object.freeze({ platform: "youtube", domain: "youtube.com" }),
@@ -74,10 +70,6 @@ const VIDEO_COOKIE_ALLOWLISTS = Object.freeze({
 const TRACKING_COOKIE_RE =
   /^(?:_ga(?:_|$)|_gid$|_gat(?:_|$)|_gcl_|__utm|_fbp$|_fbc$|_ttp$|_tt_enable_cookie$|_clck$|_clsk$|_hjid|_hjsession|_hjfirstseen|_hjincludedin|_uetsid$|_uetvid$|_pin_unauth$|_rdt_uuid$|_scid|ajs_|mp_|amp_|optimizely|intercom-)/i;
 
-const MAX_TITLE_CHARS = 300;
-const ALLOWED_MEDIA_KINDS = new Set(["video", "audio", "image"]);
-const ALLOWED_DELIVERIES = new Set(["direct_http", "manifest_ffmpeg"]);
-
 export function isHttpUrl(url) {
   if (typeof url !== "string") {
     return false;
@@ -130,10 +122,13 @@ function matchesDomain(host, domain) {
   return host === domain || host.endsWith(`.${domain}`);
 }
 
-export function detectPlatform(url) {
+export function detectPlatformDomain(url) {
   const normalized = extractNormalizedHost(url);
   if (!normalized) {
     return "unknown";
+  }
+  if (matchesDomain(normalized, "youtube.com") || matchesDomain(normalized, "youtu.be")) {
+    return "youtube";
   }
   if (
     matchesDomain(normalized, "facebook.com") ||
@@ -151,12 +146,215 @@ export function detectPlatform(url) {
   return "unknown";
 }
 
-export function isYoutubeUrl(url) {
-  const normalized = extractNormalizedHost(url);
-  if (!normalized) {
-    return false;
+export function isSupportedPlatformDomain(url) {
+  return detectPlatformDomain(url) !== "unknown";
+}
+
+export function matchPlatformMediaUrl(url) {
+  if (!isHttpUrl(url)) {
+    return null;
   }
-  return matchesDomain(normalized, "youtube.com") || matchesDomain(normalized, "youtu.be");
+  let parsed;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.replace(/\.+$/, "").toLowerCase();
+  const segs = parsed.pathname.split("/").filter(Boolean);
+
+  // YouTube (single videos ONLY)
+  if (host === "youtu.be") {
+    if (segs.length === 1 && /^[A-Za-z0-9_-]+$/.test(segs[0])) {
+      return { platform: "youtube", cleanUrl: `https://youtu.be/${segs[0]}` };
+    }
+    return null;
+  }
+  if (matchesDomain(host, "youtube.com")) {
+    if (segs.length === 1 && segs[0] === "watch") {
+      const v = (parsed.searchParams.get("v") || "").trim();
+      if (v && /^[A-Za-z0-9_-]+$/.test(v)) {
+        return { platform: "youtube", cleanUrl: `https://www.youtube.com/watch?v=${v}` };
+      }
+      return null;
+    }
+    if (segs.length === 2 && segs[0] === "shorts" && /^[A-Za-z0-9_-]+$/.test(segs[1])) {
+      return { platform: "youtube", cleanUrl: `https://www.youtube.com/shorts/${segs[1]}` };
+    }
+    if (segs.length === 2 && segs[0] === "live" && /^[A-Za-z0-9_-]+$/.test(segs[1])) {
+      return { platform: "youtube", cleanUrl: `https://www.youtube.com/live/${segs[1]}` };
+    }
+    if (segs.length === 2 && segs[0] === "embed" && /^[A-Za-z0-9_-]+$/.test(segs[1])) {
+      return { platform: "youtube", cleanUrl: `https://www.youtube.com/watch?v=${segs[1]}` };
+    }
+    return null;
+  }
+
+  // Facebook
+  if (matchesDomain(host, "fb.watch")) {
+    if (segs.length >= 1 && /^[A-Za-z0-9._-]+$/.test(segs[0])) {
+      return { platform: "facebook", cleanUrl: `https://fb.watch/${segs[0]}/` };
+    }
+    return null;
+  }
+  if (matchesDomain(host, "facebook.com") || matchesDomain(host, "fb.com")) {
+    if (segs.length === 1 && segs[0] === "watch") {
+      const v = (parsed.searchParams.get("v") || "").trim();
+      if (v && /^[A-Za-z0-9_-]+$/.test(v)) {
+        return { platform: "facebook", cleanUrl: `https://www.facebook.com/watch/?v=${v}` };
+      }
+      return null;
+    }
+    if (
+      segs.length >= 2 &&
+      (segs[0] === "reel" || segs[0] === "reels") &&
+      /^[A-Za-z0-9._-]+$/.test(segs[1]) &&
+      segs[1] !== "create" &&
+      segs[1] !== "feed"
+    ) {
+      return { platform: "facebook", cleanUrl: `https://www.facebook.com/reel/${segs[1]}` };
+    }
+    if (
+      segs.length >= 3 &&
+      segs[0] === "share" &&
+      (segs[1] === "v" || segs[1] === "r" || segs[1] === "p") &&
+      /^[A-Za-z0-9._-]+$/.test(segs[2])
+    ) {
+      return {
+        platform: "facebook",
+        cleanUrl: `https://www.facebook.com/share/${segs[1]}/${segs[2]}`,
+      };
+    }
+    if (segs.length >= 2 && segs[0] === "videos" && /^\d+$/.test(segs[1])) {
+      return { platform: "facebook", cleanUrl: `https://www.facebook.com/videos/${segs[1]}` };
+    }
+    if (segs.length >= 3 && segs[1] === "videos" && /^\d+$/.test(segs[segs.length - 1])) {
+      return {
+        platform: "facebook",
+        cleanUrl: `https://www.facebook.com/${segs[0]}/videos/${segs[segs.length - 1]}`,
+      };
+    }
+    if (segs.length >= 3 && segs[1] === "posts" && /^[A-Za-z0-9._-]+$/.test(segs[2])) {
+      return {
+        platform: "facebook",
+        cleanUrl: `https://www.facebook.com/${segs[0]}/posts/${segs[2]}`,
+      };
+    }
+    if (
+      segs.length >= 4 &&
+      segs[0] === "groups" &&
+      (segs[2] === "posts" || segs[2] === "permalink" || segs[2] === "videos") &&
+      /^[A-Za-z0-9._-]+$/.test(segs[3])
+    ) {
+      return {
+        platform: "facebook",
+        cleanUrl: `https://www.facebook.com/groups/${segs[1]}/${segs[2]}/${segs[3]}`,
+      };
+    }
+    if (segs.length === 1 && (segs[0] === "photo" || segs[0] === "photo.php")) {
+      const fbid = (parsed.searchParams.get("fbid") || "").trim();
+      if (fbid) {
+        const set = (parsed.searchParams.get("set") || "").trim();
+        const cleanUrl = set
+          ? `https://www.facebook.com/photo/?fbid=${encodeURIComponent(fbid)}&set=${encodeURIComponent(set)}`
+          : `https://www.facebook.com/photo/?fbid=${encodeURIComponent(fbid)}`;
+        return { platform: "facebook", cleanUrl };
+      }
+      return null;
+    }
+    if (segs.length === 1 && (segs[0] === "story.php" || segs[0] === "permalink.php")) {
+      const storyFbid = (parsed.searchParams.get("story_fbid") || "").trim();
+      if (storyFbid) {
+        const id = (parsed.searchParams.get("id") || "").trim();
+        const cleanUrl = id
+          ? `https://www.facebook.com/${segs[0]}?story_fbid=${encodeURIComponent(storyFbid)}&id=${encodeURIComponent(id)}`
+          : `https://www.facebook.com/${segs[0]}?story_fbid=${encodeURIComponent(storyFbid)}`;
+        return { platform: "facebook", cleanUrl };
+      }
+      return null;
+    }
+    return null;
+  }
+
+  // Instagram
+  if (matchesDomain(host, "instagram.com") || matchesDomain(host, "instagr.am")) {
+    if (
+      segs.length >= 2 &&
+      ["p", "reel", "reels", "tv"].includes(segs[0]) &&
+      /^[A-Za-z0-9_-]+$/.test(segs[1])
+    ) {
+      const kind = segs[0] === "reels" ? "reel" : segs[0];
+      return { platform: "instagram", cleanUrl: `https://www.instagram.com/${kind}/${segs[1]}/` };
+    }
+    if (
+      segs.length >= 3 &&
+      !["explore", "accounts", "direct", "stories"].includes(segs[0]) &&
+      ["p", "reel", "reels", "tv"].includes(segs[1]) &&
+      /^[A-Za-z0-9_-]+$/.test(segs[2])
+    ) {
+      const kind = segs[1] === "reels" ? "reel" : segs[1];
+      return { platform: "instagram", cleanUrl: `https://www.instagram.com/${kind}/${segs[2]}/` };
+    }
+    if (segs.length >= 3 && segs[0] === "stories" && segs[1].length > 0 && /^\d+$/.test(segs[2])) {
+      return {
+        platform: "instagram",
+        cleanUrl: `https://www.instagram.com/stories/${segs[1]}/${segs[2]}/`,
+      };
+    }
+    return null;
+  }
+
+  // TikTok
+  if (host === "vm.tiktok.com" || host === "vt.tiktok.com") {
+    if (segs.length >= 1 && /^[A-Za-z0-9_-]+$/.test(segs[0])) {
+      return { platform: "tiktok", cleanUrl: `https://${host}/${segs[0]}/` };
+    }
+    return null;
+  }
+  if (matchesDomain(host, "tiktok.com") || matchesDomain(host, "tiktokv.com")) {
+    if (
+      segs.length >= 3 &&
+      segs[0].startsWith("@") &&
+      segs[0].length > 1 &&
+      (segs[1] === "video" || segs[1] === "photo") &&
+      /^\d+$/.test(segs[2])
+    ) {
+      return {
+        platform: "tiktok",
+        cleanUrl: `https://www.tiktok.com/${segs[0]}/${segs[1]}/${segs[2]}`,
+      };
+    }
+    if (segs.length >= 2 && segs[0] === "t" && /^[A-Za-z0-9_-]+$/.test(segs[1])) {
+      return { platform: "tiktok", cleanUrl: `https://www.tiktok.com/t/${segs[1]}/` };
+    }
+    if (segs.length >= 2 && segs[0] === "v" && /^\d+(?:\.html)?$/.test(segs[1])) {
+      return { platform: "tiktok", cleanUrl: `https://www.tiktok.com/v/${segs[1]}` };
+    }
+    if (segs.length >= 3 && segs[0] === "embed" && segs[1] === "v2" && /^\d+$/.test(segs[2])) {
+      return { platform: "tiktok", cleanUrl: `https://www.tiktok.com/embed/v2/${segs[2]}` };
+    }
+    if (segs.length >= 2 && segs[0] === "embed" && /^\d+$/.test(segs[1])) {
+      return { platform: "tiktok", cleanUrl: `https://www.tiktok.com/embed/v2/${segs[1]}` };
+    }
+    return null;
+  }
+
+  return null;
+}
+
+export function buildWebInspectUrl({ url, referer = null, origin = null } = {}) {
+  if (!isHttpUrl(url)) {
+    throw new Error("URL media không hợp lệ.");
+  }
+  const target = new URL("/", WEB_APP_ORIGIN);
+  target.searchParams.set("url", url.trim());
+  if (isHttpUrl(referer)) {
+    target.searchParams.set("referer", referer.trim());
+  }
+  if (isHttpUrl(origin)) {
+    target.searchParams.set("origin", origin.trim());
+  }
+  return target.toString();
 }
 
 export function computeRouteKey(url) {
@@ -292,115 +490,15 @@ function toNonNegInt(value) {
   return Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;
 }
 
-function normalizeOptionalString(value, maxLen = 200) {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const trimmed = value.trim();
-  if (!trimmed) {
-    return null;
-  }
-  return trimmed.slice(0, maxLen);
-}
-
-function inferDeliveryFromItem(item) {
-  if (typeof item.delivery === "string" && ALLOWED_DELIVERIES.has(item.delivery)) {
-    return item.delivery;
-  }
-  const clean = item.url.split(/[?#]/, 1)[0].toLowerCase();
-  if (clean.endsWith(".m3u8") || clean.endsWith(".mpd")) {
-    return "manifest_ffmpeg";
-  }
-  return "direct_http";
-}
-
-export function buildCapturePayload({ sourceUrl, title = null, items = [] } = {}) {
-  if (!isHttpUrl(sourceUrl)) {
-    throw new Error("sourceUrl phải là URL http:// hoặc https:// hợp lệ.");
-  }
-  const normalizedSource = sourceUrl.trim();
-  const normalizedTitle = normalizeOptionalString(title, MAX_TITLE_CHARS);
-  const platform = detectPlatform(normalizedSource);
-
-  const normalizedItems = [];
-  if (Array.isArray(items)) {
-    for (const raw of items) {
-      if (normalizedItems.length >= MAX_REDIRECT_ITEMS) {
-        break;
-      }
-      if (!raw || typeof raw !== "object" || !isHttpUrl(raw.url)) {
-        continue;
-      }
-      const mediaKind =
-        typeof raw.media_kind === "string" && ALLOWED_MEDIA_KINDS.has(raw.media_kind)
-          ? raw.media_kind
-          : "video";
-      const audioUrl = raw.audio_url && isHttpUrl(raw.audio_url) ? raw.audio_url.trim() : null;
-      const delivery = inferDeliveryFromItem({ ...raw, url: raw.url.trim() });
-      const mimeType = normalizeOptionalString(raw.mime_type, 100);
-      const sizeBytes = toNonNegInt(raw.size_bytes);
-      const width = toNonNegInt(raw.width);
-      const height = toNonNegInt(raw.height);
-      const filenameHint = normalizeOptionalString(raw.filename_hint, 180);
-      const referer = raw.referer && isHttpUrl(raw.referer) ? raw.referer.trim() : null;
-      const origin = raw.origin && isHttpUrl(raw.origin) ? raw.origin.trim() : null;
-      const qualityP = computeVideoQualityP(width, height);
-      const label =
-        normalizeOptionalString(raw.label, 100) ||
-        (mediaKind === "video"
-          ? `${qualityP > 0 ? `${qualityP}p` : delivery === "manifest_ffmpeg" ? "Stream" : "Video"}${audioUrl ? " HD+AUDIO" : ""}`
-          : mediaKind === "audio"
-            ? "Audio"
-            : width > 0 && height > 0
-              ? `${width}×${height}`
-              : "Image");
-
-      normalizedItems.push({
-        url: raw.url.trim(),
-        audio_url: audioUrl,
-        media_kind: mediaKind,
-        delivery,
-        mime_type: mimeType,
-        size_bytes: sizeBytes,
-        width,
-        height,
-        label,
-        filename_hint: filenameHint,
-        referer,
-        origin,
-      });
-    }
-  }
-
-  return {
-    source_url: normalizedSource,
-    title: normalizedTitle,
-    platform,
-    items: normalizedItems,
-  };
-}
-
-export function buildCaptureRedirectUrl({ sourceUrl, title = null, items = [] } = {}) {
-  const payload = buildCapturePayload({ sourceUrl, title, items });
-  const encoded = encodeBase64Url(JSON.stringify(payload));
-  return `${CAPTURE_BASE_URL}#payload=${encoded}`;
-}
-
-export function buildDesktopCaptureCode({ sourceUrl, title = null, items = [] } = {}) {
-  const payload = buildCapturePayload({ sourceUrl, title, items });
-  const encoded = encodeBase64Url(JSON.stringify(payload));
-  return `${DESKTOP_CODE_PREFIX}${encoded}`;
-}
-
 export function getCookieQueryTarget(sourceUrl) {
   if (!isHttpUrl(sourceUrl)) {
     throw new Error("URL trang hiện tại không hợp lệ.");
   }
   const trimmed = sourceUrl.trim();
-  if (isYoutubeUrl(trimmed)) {
-    return { platform: "youtube", domain: "youtube.com", url: trimmed };
+  const platform = detectPlatformDomain(trimmed);
+  if (platform === "youtube") {
+    return { platform, domain: "youtube.com", url: trimmed };
   }
-  const platform = detectPlatform(trimmed);
   if (platform === "facebook") {
     return { platform, domain: "facebook.com", url: trimmed };
   }

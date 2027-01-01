@@ -9,24 +9,25 @@
     return;
   }
 
-  const MSG_SOURCE = "smf-page-hook";
-  const READY_SOURCE = "smf-content-ready";
   const MANIFEST_MSG_SOURCE = "smf-manifest-hook";
   const MANIFEST_READY_SOURCE = "smf-manifest-ready";
 
   (async () => {
-    const [{ ext }, shared, parser] = await Promise.all([
+    const [{ ext }, shared] = await Promise.all([
       import(bootstrapExt.runtime.getURL("browser-api.js")),
       import(bootstrapExt.runtime.getURL("shared.js")),
-      import(bootstrapExt.runtime.getURL("capture-parser.js")),
     ]);
 
-    const { computeRouteKey, computeVideoQualityP, detectPlatform, isHttpUrl, isOwnAppUrl } = shared;
-    if (isOwnAppUrl(location.href)) {
+    const {
+      computeRouteKey,
+      computeVideoQualityP,
+      isHttpUrl,
+      isOwnAppUrl,
+      isSupportedPlatformDomain,
+    } = shared;
+    if (isOwnAppUrl(location.href) || isSupportedPlatformDomain(location.href)) {
       return;
     }
-
-    const { extractMediaFromJsonText } = parser;
 
     let lastRouteKey = computeRouteKey(location.href);
     const reportedDomMeta = new Map();
@@ -214,30 +215,6 @@
         });
     });
     window.postMessage({ source: MANIFEST_READY_SOURCE }, getPostOrigin());
-
-    if (detectPlatform(location.href) !== "unknown") {
-      window.addEventListener("message", (event) => {
-        if (event.source !== window || event.data?.source !== MSG_SOURCE) {
-          return;
-        }
-        if (typeof event.data.text !== "string") {
-          return;
-        }
-        const currentPlatform = detectPlatform(location.href);
-        if (currentPlatform === "unknown") {
-          return;
-        }
-        const extracted = extractMediaFromJsonText(currentPlatform, event.data.text);
-        if (extracted.length > 0) {
-          const withReferer = extracted.map((item) => ({
-            ...item,
-            referer: item.referer || location.href,
-          }));
-          reportPageMedia(withReferer);
-        }
-      });
-      window.postMessage({ source: READY_SOURCE }, window.location.origin);
-    }
   })().catch(() => {
     // Gracefully fail without disrupting host page.
   });

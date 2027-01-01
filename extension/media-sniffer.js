@@ -3,6 +3,7 @@ import {
   computeVideoQualityP,
   isHttpUrl,
   isOwnAppUrl,
+  isSupportedPlatformDomain,
 } from "./shared.js";
 
 export const MIN_VIDEO_BYTES = 100 * 1024;
@@ -409,11 +410,11 @@ export function classifyNetworkResponse({
   if (!isHttpUrl(url) || isOwnAppUrl(url)) {
     return { type: "ignore" };
   }
-  if (statusCode !== 200 && statusCode !== 206) {
+  if (isSupportedPlatformDomain(url) || isSupportedPlatformDomain(pageUrl) || isGooglevideoUrl(url)) {
     return { type: "ignore" };
   }
-  if (isGooglevideoUrl(url)) {
-    return { type: "youtube_stream" };
+  if (statusCode !== 200 && statusCode !== 206) {
+    return { type: "ignore" };
   }
 
   const normalizedUrl = normalizeSniffedMediaUrl(url);

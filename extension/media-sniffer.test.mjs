@@ -183,17 +183,46 @@ test("classifyNetworkResponse detects HLS, DASH, direct video/audio, and filters
     "ignore",
   );
 
-  // YouTube googlevideo returns youtube_stream instead of direct IP-locked URL
+  // YouTube googlevideo and 4-platform URLs/pageUrls are ignored
   assert.equal(isGooglevideoUrl("https://rr4---sn-abc.googlevideo.com/videoplayback?id=1"), true);
   assert.equal(isGooglevideoUrl("https://evilgooglevideo.com/videoplayback"), false);
-  assert.equal(
-    classifyNetworkResponse({
+  for (const ignoredCase of [
+    {
       url: "https://rr4---sn-abc.googlevideo.com/videoplayback?expire=999",
-      statusCode: 206,
-      responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
-    }).type,
-    "youtube_stream",
-  );
+      pageUrl: "https://movie.example/ep1",
+    },
+    {
+      url: "https://cdn.example.com/stream.m3u8",
+      pageUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    },
+    {
+      url: "https://cdn.example.com/stream.m3u8",
+      pageUrl: "https://www.facebook.com/reel/123",
+    },
+    {
+      url: "https://cdn.example.com/stream.mp4",
+      pageUrl: "https://www.instagram.com/p/Cx123/",
+    },
+    {
+      url: "https://cdn.example.com/stream.mp4",
+      pageUrl: "https://www.tiktok.com/@u/video/7123456789",
+    },
+    {
+      url: "https://www.facebook.com/video.mp4",
+      pageUrl: "https://movie.example/ep1",
+    },
+  ]) {
+    assert.equal(
+      classifyNetworkResponse({
+        url: ignoredCase.url,
+        statusCode: 206,
+        responseHeaders: [{ name: "Content-Type", value: "video/mp4" }],
+        pageUrl: ignoredCase.pageUrl,
+      }).type,
+      "ignore",
+      `expected ${ignoredCase.url} on ${ignoredCase.pageUrl} to be ignored`,
+    );
+  }
 });
 
 test("mergeMediaCandidates enriches paired HD+AUDIO with network size_bytes without duplicating", () => {
