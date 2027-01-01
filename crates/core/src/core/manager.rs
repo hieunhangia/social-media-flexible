@@ -31,6 +31,7 @@ use crate::core::models::Platform;
 use crate::core::models::StoredFile;
 use crate::core::models::TrackDelivery;
 use crate::core::models::detect_platform;
+use crate::core::models::instagram_avatar_url;
 use crate::core::models::is_facebook_photo_url;
 use crate::core::models::is_facebook_post_url;
 use crate::core::models::is_facebook_share_url;
@@ -367,6 +368,22 @@ impl JobManager {
         )
         .await;
         let platform = detect_platform(&effective_url);
+
+        if let Some(avatar_url) = instagram_avatar_url(&effective_url) {
+            let gdl_res = extract_with_gallery_dl(
+                &self.inner.config.gallery_dl_path,
+                &avatar_url,
+                effective_cookies,
+                &self.inner.config.ytdlp,
+                cancel,
+            )
+            .await?;
+            return Ok(build_gallery_dl_inspect_result(
+                effective_url,
+                platform,
+                gdl_res,
+            ));
+        }
 
         if is_tiktok_photo_url(&effective_url)
             || is_instagram_gallery_preferred_url(&effective_url)
@@ -1001,7 +1018,16 @@ async fn run_job(
                         || is_facebook_photo_url(&effective_url));
 
                 let mut used_ytdlp = false;
-                let res = if prefer_gallery_dl {
+                let res = if let Some(avatar_url) = instagram_avatar_url(&effective_url) {
+                    extract_with_gallery_dl(
+                        &inner.config.gallery_dl_path,
+                        &avatar_url,
+                        cookies.as_deref(),
+                        &inner.config.ytdlp,
+                        cancel.clone(),
+                    )
+                    .await
+                } else if prefer_gallery_dl {
                     match extract_with_gallery_dl(
                         &inner.config.gallery_dl_path,
                         &effective_url,

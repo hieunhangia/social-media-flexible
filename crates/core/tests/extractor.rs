@@ -2617,3 +2617,18 @@ fn parse_ytdlp_audio_dubbing_preserves_languages_labels_and_prefers_original() {
         Some("mp4a.40.2")
     );
 }
+
+#[test]
+fn parse_gallery_dl_json_instagram_avatar_uses_username_avatar_stem() {
+    let raw = r#"[
+        [2, {"category": "instagram", "subcategory": "avatar", "username": "nasa"}],
+        [3, "https://scontent.cdninstagram.com/v/t51.2885-19/12345678_987654321_n.jpg", {"category": "instagram", "subcategory": "avatar", "username": "nasa", "filename": "12345678_987654321_n", "extension": "jpg"}]
+    ]"#;
+    let res =
+        parse_gallery_dl_json("https://www.instagram.com/nasa/avatar/", raw).expect("avatar parse");
+    assert_eq!(res.platform, Platform::Instagram);
+    assert_eq!(res.media_kind, MediaKind::Image);
+    assert_eq!(res.items.len(), 1);
+    assert_eq!(res.items[0].kind, MediaKind::Image);
+    assert_eq!(res.items[0].filename_stem, "nasa_avatar");
+}

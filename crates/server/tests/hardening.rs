@@ -1673,3 +1673,236 @@ async fn inspect_cache_hit_with_audio_only_mode_without_format_id_succeeds() {
 
     server.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn instagram_avatar_uses_gallery_dl_only_on_success_and_429_failure() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use smf_core::core::manager::InspectInput;
+    use smf_core::core::user_error::ClientSurface;
+    use smf_core::core::user_error::UserErrorKind;
+    use smf_core::core::user_error::format_app_error;
+    use smf_core::core::user_error::format_job_error;
+
+    async fn wait_terminal(manager: &smf_core::JobManager, id: Uuid) -> smf_core::core::models::Job {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let job = manager.get_job(id).await.expect("get job");
+            if matches!(
+                job.status,
+                JobStatus::Completed | JobStatus::Failed | JobStatus::Canceled
+            ) {
+                return job;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for job {id} (status={:?})",
+                job.status
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    let chmod = |path: &Path| {
+        let mut perms = std::fs::metadata(path).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).expect("chmod");
+    };
+
+    let dir = TempDir::new("smf-ig-avatar");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = Router::new().route(
+        "/avatar.jpg",
+        get(|| async {
+            (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], b"AVATARJPG".to_vec())
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    // 1. Success path: inspect_url and submit_job both invoke gallery-dl with normalized /avatar/ URL
+    let yt_marker = dir.path().join("yt_called");
+    let gdl_args_log = dir.path().join("gdl_args.log");
+    let yt_script = dir.path().join("yt.sh");
+    let gdl_script = dir.path().join("gdl.sh");
+    std::fs::write(
+        &yt_script,
+        format!("#!/usr/bin/env bash\ntouch '{}'\nexit 1\n", yt_marker.display()),
+    )
+    .expect("write yt.sh");
+    std::fs::write(
+        &gdl_script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             echo \"$*\" >> '{}'\n\
+             printf '%s' '[[2,{{\"category\":\"instagram\",\"subcategory\":\"avatar\",\"username\":\"nasa\"}}],[3,\"http://{addr}/avatar.jpg\",{{\"category\":\"instagram\",\"subcategory\":\"avatar\",\"username\":\"nasa\",\"filename\":\"12345_n\",\"extension\":\"jpg\"}}]]'\n",
+            gdl_args_log.display()
+        ),
+    )
+    .expect("write gdl.sh");
+    chmod(&yt_script);
+    chmod(&gdl_script);
+
+    let storage1 = Arc::new(FaultInjectStorage::new(dir.path().join("files1")));
+    std::fs::create_dir_all(dir.path().join("files1")).expect("files1");
+    let state1 = AppState::new(
+        AppConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            api_token: "hardening-test-token".to_owned(),
+            temp_dir: dir.path().join("work1"),
+            storage_dir: dir.path().join("files1"),
+            ytdlp_path: yt_script.to_string_lossy().into_owned(),
+            gallery_dl_path: gdl_script.to_string_lossy().into_owned(),
+            ffmpeg_path: "missing-ffmpeg".to_owned(),
+            deno_path: "missing-deno".to_owned(),
+            ytdlp: Default::default(),
+            allowed_origins: Vec::new(),
+            public_base_url: None,
+            file_ttl_seconds: 3600,
+            cleanup_interval_seconds: 60,
+            max_storage_mb: 20480,
+        },
+        storage1.clone(),
+    )
+    .expect("state1");
+
+    let profile_url = "https://www.instagram.com/nasa/?igsh=1";
+    let inspected = state1
+        .manager
+        .inspect_url(InspectInput {
+            source_url: profile_url.to_owned(),
+            cookies: None,
+        })
+        .await
+        .expect("inspect avatar");
+    assert_eq!(inspected.media_kind, MediaKind::Image);
+    assert_eq!(inspected.item_count, 1);
+
+    let job = state1
+        .manager
+        .submit_job(CreateJobInput {
+            source_url: profile_url.to_owned(),
+            title: None,
+            referer: None,
+            origin: None,
+            cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
+        })
+        .await
+        .expect("submit avatar");
+    let done = wait_terminal(&state1.manager, job.id).await;
+    assert_eq!(done.status, JobStatus::Completed, "err={:?}", done.error_message);
+    assert_eq!(done.media_kind, MediaKind::Image);
+    assert_eq!(done.output_files.len(), 1);
+    assert_eq!(done.output_files[0].filename, "nasa_avatar.jpg");
+    assert!(storage1.contains_key(&done.output_files[0].storage_key));
+    assert!(!yt_marker.exists(), "yt-dlp must never be called for IG avatar");
+
+    let gdl_log = std::fs::read_to_string(&gdl_args_log).expect("read gdl log");
+    let gdl_lines: Vec<&str> = gdl_log.lines().collect();
+    assert_eq!(gdl_lines.len(), 2, "expected inspect + submit calls: {gdl_lines:?}");
+    for line in gdl_lines {
+        assert!(
+            line.ends_with(" -- https://www.instagram.com/nasa/avatar/"),
+            "expected normalized avatar url in args, got: {line}"
+        );
+    }
+
+    // 2. Failure path: gallery-dl HTTP 429 / login error must NOT fall back to yt-dlp
+    let yt_fail_marker = dir.path().join("yt_fail_called");
+    let gdl_fail_log = dir.path().join("gdl_fail.log");
+    let yt_fail = dir.path().join("yt-fail.sh");
+    let gdl_fail = dir.path().join("gdl-fail.sh");
+    std::fs::write(
+        &yt_fail,
+        format!("#!/usr/bin/env bash\ntouch '{}'\nexit 1\n", yt_fail_marker.display()),
+    )
+    .expect("write yt-fail.sh");
+    std::fs::write(
+        &gdl_fail,
+        format!(
+            "#!/usr/bin/env bash\n\
+             echo \"$*\" >> '{}'\n\
+             echo 'ERROR: HTTP 429 Too Many Requests: login required' >&2\n\
+             exit 1\n",
+            gdl_fail_log.display()
+        ),
+    )
+    .expect("write gdl-fail.sh");
+    chmod(&yt_fail);
+    chmod(&gdl_fail);
+
+    let storage2 = Arc::new(FaultInjectStorage::new(dir.path().join("files2")));
+    std::fs::create_dir_all(dir.path().join("files2")).expect("files2");
+    let state2 = AppState::new(
+        AppConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            api_token: "hardening-test-token".to_owned(),
+            temp_dir: dir.path().join("work2"),
+            storage_dir: dir.path().join("files2"),
+            ytdlp_path: yt_fail.to_string_lossy().into_owned(),
+            gallery_dl_path: gdl_fail.to_string_lossy().into_owned(),
+            ffmpeg_path: "missing-ffmpeg".to_owned(),
+            deno_path: "missing-deno".to_owned(),
+            ytdlp: Default::default(),
+            allowed_origins: Vec::new(),
+            public_base_url: None,
+            file_ttl_seconds: 3600,
+            cleanup_interval_seconds: 60,
+            max_storage_mb: 20480,
+        },
+        storage2,
+    )
+    .expect("state2");
+
+    let inspect_err = state2
+        .manager
+        .inspect_url(InspectInput {
+            source_url: profile_url.to_owned(),
+            cookies: None,
+        })
+        .await
+        .expect_err("inspect should return gallery-dl error");
+    let inspect_user_err = format_app_error(&inspect_err, Some(Platform::Instagram), ClientSurface::Web);
+    assert_eq!(inspect_user_err.kind, UserErrorKind::InstagramLoginOrRateLimit);
+
+    let fail_job = state2
+        .manager
+        .submit_job(CreateJobInput {
+            source_url: profile_url.to_owned(),
+            title: None,
+            referer: None,
+            origin: None,
+            cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
+        })
+        .await
+        .expect("submit failing avatar job");
+    let failed = wait_terminal(&state2.manager, fail_job.id).await;
+    assert_eq!(failed.status, JobStatus::Failed);
+    let job_user_err = format_job_error(
+        Platform::Instagram,
+        failed.error_message.as_deref(),
+        ClientSurface::Web,
+    );
+    assert_eq!(job_user_err.kind, UserErrorKind::InstagramLoginOrRateLimit);
+    assert!(!yt_fail_marker.exists(), "yt-dlp must never be called when gallery-dl fails on IG avatar");
+
+    let gdl_fail_lines = std::fs::read_to_string(&gdl_fail_log).expect("read fail log");
+    for line in gdl_fail_lines.lines() {
+        assert!(
+            line.ends_with(" -- https://www.instagram.com/nasa/avatar/"),
+            "expected normalized avatar url in fail args, got: {line}"
+        );
+    }
+
+    server.abort();
+}

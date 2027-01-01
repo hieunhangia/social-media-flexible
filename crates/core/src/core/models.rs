@@ -368,6 +368,70 @@ pub fn is_instagram_gallery_preferred_url(url: &str) -> bool {
     }
 }
 
+pub fn instagram_avatar_url(url: &str) -> Option<String> {
+    if detect_platform(url) != Platform::Instagram {
+        return None;
+    }
+    let (_, segs) = extract_host_and_path_segments(url)?;
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let username = match refs.as_slice() {
+        [username] | [username, "avatar"] => *username,
+        _ => return None,
+    };
+    if username.is_empty()
+        || username.len() > 30
+        || username.starts_with('.')
+        || username.ends_with('.')
+        || username.contains("..")
+        || !username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+        || matches!(
+            username,
+            "p" | "reel"
+                | "reels"
+                | "tv"
+                | "stories"
+                | "explore"
+                | "accounts"
+                | "direct"
+                | "about"
+                | "legal"
+                | "privacy"
+                | "terms"
+                | "developer"
+                | "developers"
+                | "directory"
+                | "lite"
+                | "web"
+                | "api"
+                | "static"
+                | "challenge"
+                | "consent"
+                | "session"
+                | "emails"
+                | "download"
+                | "settings"
+                | "your_activity"
+                | "create"
+                | "graphql"
+                | "oauth"
+                | "audio"
+                | "nametag"
+                | "ar"
+                | "call"
+                | "channel"
+                | "tags"
+                | "locations"
+                | "popular"
+                | "public"
+        )
+    {
+        return None;
+    }
+    Some(format!("https://www.instagram.com/{username}/avatar/"))
+}
+
 pub fn is_facebook_photo_url(url: &str) -> bool {
     if detect_platform(url) != Platform::Facebook {
         return false;
@@ -525,5 +589,110 @@ mod tests {
             "https://www.facebook.com/page/posts/12345"
         ));
         assert!(!is_facebook_share_url("https://example.com/share/p/12345"));
+    }
+
+    #[test]
+    fn instagram_avatar_url_normalizes_and_validates() {
+        assert_eq!(
+            instagram_avatar_url("https://www.instagram.com/nasa/?igsh=xyz"),
+            Some("https://www.instagram.com/nasa/avatar/".to_owned())
+        );
+        assert_eq!(
+            instagram_avatar_url("https://instagram.com/NASA/avatar/"),
+            Some("https://www.instagram.com/nasa/avatar/".to_owned())
+        );
+        assert_eq!(
+            instagram_avatar_url("https://instagr.am/user_name.1/"),
+            Some("https://www.instagram.com/user_name.1/avatar/".to_owned())
+        );
+        assert_eq!(
+            instagram_avatar_url("https://www.instagram.com/nasa/AVATAR?a=1#b"),
+            Some("https://www.instagram.com/nasa/avatar/".to_owned())
+        );
+        assert_eq!(
+            instagram_avatar_url(&format!("https://www.instagram.com/{}/", "a".repeat(30))),
+            Some(format!(
+                "https://www.instagram.com/{}/avatar/",
+                "a".repeat(30)
+            ))
+        );
+
+        // Reserved top-level routes
+        for route in [
+            "p",
+            "reel",
+            "reels",
+            "tv",
+            "stories",
+            "explore",
+            "accounts",
+            "direct",
+            "about",
+            "legal",
+            "privacy",
+            "terms",
+            "developer",
+            "developers",
+            "directory",
+            "lite",
+            "web",
+            "api",
+            "static",
+            "challenge",
+            "consent",
+            "session",
+            "emails",
+            "download",
+            "settings",
+            "your_activity",
+            "create",
+            "graphql",
+            "oauth",
+            "audio",
+            "nametag",
+            "ar",
+            "call",
+            "channel",
+            "tags",
+            "locations",
+            "popular",
+            "public",
+        ] {
+            assert_eq!(
+                instagram_avatar_url(&format!("https://www.instagram.com/{route}/")),
+                None,
+                "reserved route {route} should return None"
+            );
+        }
+
+        // Subpaths other than /avatar
+        for url in [
+            "https://www.instagram.com/",
+            "https://www.instagram.com/p/abc/",
+            "https://www.instagram.com/nasa/reels/",
+            "https://www.instagram.com/nasa/p/1/",
+            "https://www.instagram.com/nasa/avatar/extra/",
+            "https://www.instagram.com/nasa/following/",
+        ] {
+            assert_eq!(instagram_avatar_url(url), None, "url={url}");
+        }
+
+        // Invalid dots, chars, length
+        let too_long = format!("https://www.instagram.com/{}/", "a".repeat(31));
+        for url in [
+            "https://www.instagram.com/..bad/",
+            "https://www.instagram.com/.lead/",
+            "https://www.instagram.com/trail./",
+            "https://www.instagram.com/a..b/",
+            "https://www.instagram.com/bad-char/",
+            "https://www.instagram.com/bad%20char/",
+            too_long.as_str(),
+        ] {
+            assert_eq!(instagram_avatar_url(url), None, "invalid url={url}");
+        }
+
+        // Non-Instagram domains
+        assert_eq!(instagram_avatar_url("https://www.facebook.com/nasa/"), None);
+        assert_eq!(instagram_avatar_url("https://example.com/nasa/avatar/"), None);
     }
 }

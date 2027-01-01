@@ -311,6 +311,17 @@ fn extract_title(meta: &Map<String, Value>) -> Option<String> {
     non_empty_value_str(meta.get("title"))
         .or_else(|| non_empty_value_str(meta.get("description")))
         .or_else(|| non_empty_value_str(meta.get("post_id")))
+        .or_else(|| {
+            let is_avatar = non_empty_value_str(meta.get("subcategory"))
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("avatar"));
+            if is_avatar {
+                non_empty_value_str(meta.get("username"))
+                    .map(|username| format!("{username}_avatar"))
+            } else {
+                None
+            }
+        })
         .or_else(|| non_empty_value_str(meta.get("filename")))
 }
 
