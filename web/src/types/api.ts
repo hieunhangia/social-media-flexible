@@ -120,43 +120,13 @@ export type WsClientMessage =
   | { type: "subscribe"; ids: string[] }
   | { type: "unsubscribe"; ids: string[] };
 
-export interface DirectMediaItem {
-  url: string;
-  audio_url: string | null;
-  filename_hint: string | null;
-  media_kind: "video" | "audio" | "image";
-  delivery: TrackDelivery;
-  headers: Record<string, string>;
-}
-
 export interface CreateJobPayload {
   source_url: string;
   title?: string;
-  direct_items?: DirectMediaItem[];
+  referer?: string;
+  origin?: string;
   cookie_code?: string;
   video_format_id?: string;
   audio_format_id?: string;
   download_mode?: DownloadMode;
-}
-
-export interface CaptureItem {
-  url: string;
-  audio_url: string | null;
-  media_kind: "video" | "audio" | "image";
-  delivery: TrackDelivery;
-  mime_type: string | null;
-  size_bytes: number;
-  width: number;
-  height: number;
-  label: string;
-  filename_hint: string | null;
-  referer: string | null;
-  origin: string | null;
-}
-
-export interface CapturePayload {
-  source_url: string;
-  title: string | null;
-  platform: Platform;
-  items: CaptureItem[];
 }

@@ -1,5 +1,6 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
+import { useSearch } from "wouter";
 import { Badge } from "../components/Badge.tsx";
 import { Header } from "../components/Header.tsx";
 import { LinkIcon, RefreshIcon } from "../components/Icons.tsx";
@@ -63,6 +64,19 @@ export function HomePage() {
   const { token, authError, handleAuthFailure, clearAuthFailure, setSettingsOpen } = useAuth();
   const { showToast } = useToast();
   const { cookieCode, modalConfig, openCookieModal } = useCookieModal();
+  const search = useSearch();
+
+  const { queryUrl, queryReferer, queryOrigin } = useMemo(() => {
+    const params = new URLSearchParams(search);
+    const url = (params.get("url") ?? "").trim();
+    const rawReferer = (params.get("referer") ?? "").trim();
+    const rawOrigin = (params.get("origin") ?? "").trim();
+    return {
+      queryUrl: url,
+      queryReferer: isSafeHttpUrl(rawReferer) ? rawReferer : undefined,
+      queryOrigin: isSafeHttpUrl(rawOrigin) ? rawOrigin : undefined,
+    };
+  }, [search]);
 
   const [urlInput, setUrlInput] = useState("");
   const [formError, setFormError] = useState("");
@@ -74,6 +88,11 @@ export function HomePage() {
 
   const tokenInputRef = useRef<HTMLInputElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const activeHeadersRef = useRef<{ sourceUrl: string; referer?: string; origin?: string } | null>(
+    null,
+  );
+  const lastSyncedQueryUrlRef = useRef<string | null>(null);
+  const lastAutoInspectKeyRef = useRef<string | null>(null);
   const promptedJobIdsRef = useRef<Set<string>>(new Set());
   const modalOpenRef = useRef(false);
   modalOpenRef.current = modalConfig !== null;
@@ -185,59 +204,116 @@ export function HomePage() {
     if (formError) setFormError("");
   };
 
-  const handleInspectSubmit = async (event: FormEvent) => {
-    event.preventDefault();
-    setFormError("");
+  const runInspect = useCallback(
+    async (rawUrl: string, headers?: { referer?: string; origin?: string }) => {
+      const sourceUrl = rawUrl.trim();
+      if (!isSafeHttpUrl(sourceUrl)) {
+        setFormError("Vui lòng dán một đường dẫn hợp lệ (bắt đầu bằng http:// hoặc https://).");
+        urlInputRef.current?.focus();
+        return;
+      }
 
-    const sourceUrl = urlInput.trim();
-    if (!isSafeHttpUrl(sourceUrl)) {
-      setFormError("Vui lòng dán một đường dẫn hợp lệ (bắt đầu bằng http:// hoặc https://).");
-      urlInputRef.current?.focus();
+      if (!token) {
+        handleAuthFailure("Vui lòng nhập mã truy cập trước khi kiểm tra link.");
+        window.setTimeout(() => tokenInputRef.current?.focus(), 0);
+        return;
+      }
+
+      activeHeadersRef.current =
+        headers && (headers.referer || headers.origin)
+          ? { sourceUrl, referer: headers.referer, origin: headers.origin }
+          : null;
+
+      setFormError("");
+      setInspecting(true);
+      setInspectResult(null);
+
+      try {
+        const result = await inspectMedia(token, {
+          source_url: sourceUrl,
+          cookie_code: resolveSavedCookie(),
+        });
+        setInspectResult(result);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          handleAuthFailure(formatClientError(err));
+          return;
+        }
+        const message = formatClientError(
+          err,
+          "Không thể kiểm tra các tùy chọn chất lượng cho đường dẫn này.",
+        );
+        setFormError(message);
+        if (err instanceof ApiError && err.requiresCookie) {
+          openCookieModal({
+            message,
+            onSubmit: async (submittedCookie) => {
+              const result = await inspectMedia(token, {
+                source_url: sourceUrl,
+                cookie_code: submittedCookie,
+              });
+              setInspectResult(result);
+              setFormError("");
+              showToast("Đã lưu cookie trên trình duyệt.", "ok");
+            },
+          });
+        }
+      } finally {
+        setInspecting(false);
+      }
+    },
+    [handleAuthFailure, openCookieModal, resolveSavedCookie, showToast, token],
+  );
+
+  useEffect(() => {
+    if (!queryUrl) {
+      return;
+    }
+
+    if (lastSyncedQueryUrlRef.current !== queryUrl) {
+      lastSyncedQueryUrlRef.current = queryUrl;
+      setUrlInput(queryUrl);
+      setFormError("");
+    }
+
+    if (!isSafeHttpUrl(queryUrl)) {
+      const invalidKey = `invalid\0${queryUrl}`;
+      if (lastAutoInspectKeyRef.current !== invalidKey) {
+        lastAutoInspectKeyRef.current = invalidKey;
+        setFormError("Vui lòng dán một đường dẫn hợp lệ (bắt đầu bằng http:// hoặc https://).");
+      }
       return;
     }
 
     if (!token) {
-      handleAuthFailure("Vui lòng nhập mã truy cập trước khi kiểm tra link.");
-      window.setTimeout(() => tokenInputRef.current?.focus(), 0);
+      const noTokenKey = `no-token\0${queryUrl}`;
+      if (lastAutoInspectKeyRef.current !== noTokenKey) {
+        lastAutoInspectKeyRef.current = noTokenKey;
+        handleAuthFailure("Vui lòng nhập mã truy cập trước khi kiểm tra link.");
+      }
       return;
     }
 
-    setInspecting(true);
-    setInspectResult(null);
-
-    try {
-      const result = await inspectMedia(token, {
-        source_url: sourceUrl,
-        cookie_code: resolveSavedCookie(),
-      });
-      setInspectResult(result);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        handleAuthFailure(formatClientError(err));
-        return;
-      }
-      const message = formatClientError(
-        err,
-        "Không thể kiểm tra các tùy chọn chất lượng cho đường dẫn này.",
+    const autoKey = `${token}\0${queryUrl}\0${queryReferer ?? ""}\0${queryOrigin ?? ""}`;
+    if (lastAutoInspectKeyRef.current !== autoKey) {
+      lastAutoInspectKeyRef.current = autoKey;
+      void runInspect(
+        queryUrl,
+        queryReferer || queryOrigin
+          ? { referer: queryReferer, origin: queryOrigin }
+          : undefined,
       );
-      setFormError(message);
-      if (err instanceof ApiError && err.requiresCookie) {
-        openCookieModal({
-          message,
-          onSubmit: async (submittedCookie) => {
-            const result = await inspectMedia(token, {
-              source_url: sourceUrl,
-              cookie_code: submittedCookie,
-            });
-            setInspectResult(result);
-            setFormError("");
-            showToast("Đã lưu cookie trên trình duyệt.", "ok");
-          },
-        });
-      }
-    } finally {
-      setInspecting(false);
     }
+  }, [handleAuthFailure, queryOrigin, queryReferer, queryUrl, runInspect, token]);
+
+  const handleInspectSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = urlInput.trim();
+    const headers =
+      trimmed === queryUrl && (queryReferer || queryOrigin)
+        ? { referer: queryReferer, origin: queryOrigin }
+        : undefined;
+    await runInspect(trimmed, headers);
   };
 
   const handleSelectedDownload = async (selection: InspectSelection) => {
@@ -255,6 +331,16 @@ export function HomePage() {
       title: inspectResult.title || undefined,
       download_mode: selection.mode,
     };
+
+    const activeHeaders = activeHeadersRef.current;
+    if (activeHeaders && activeHeaders.sourceUrl === inspectResult.source_url.trim()) {
+      if (activeHeaders.referer) {
+        payload.referer = activeHeaders.referer;
+      }
+      if (activeHeaders.origin) {
+        payload.origin = activeHeaders.origin;
+      }
+    }
 
     const savedCookie = resolveSavedCookie();
     if (savedCookie) {

@@ -1,6 +1,25 @@
-import { decodeBase64Url } from "./capture-payload.ts";
-
 export const COOKIE_STORAGE_KEY = "smf_cookie_code";
+
+function decodeBase64Url(encoded: string): string {
+  if (!encoded) {
+    throw new Error("Thiếu thông tin nội dung cần tải.");
+  }
+  if (!/^[A-Za-z0-9\-_]+$/.test(encoded)) {
+    throw new Error("Liên kết không hợp lệ. Vui lòng mở lại từ trình duyệt.");
+  }
+  const padded = encoded.replace(/-/g, "+").replace(/_/g, "/");
+  const mod = padded.length % 4;
+  if (mod === 1) {
+    throw new Error("Liên kết không hợp lệ. Vui lòng mở lại từ trình duyệt.");
+  }
+  const base64 = mod === 0 ? padded : padded + "=".repeat(4 - mod);
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+}
 
 export interface CookieCodeSummary {
   domains: string[];

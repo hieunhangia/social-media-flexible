@@ -39,7 +39,7 @@ describe("cookie-storage", () => {
   it("validates smfc1 prefix format", () => {
     expect(isValidCookieCodeFormat("smfc1:abc")).toBe(true);
     expect(isValidCookieCodeFormat("  smfc1:abc  ")).toBe(true);
-    expect(isValidCookieCodeFormat("smf1:abc")).toBe(false);
+    expect(isValidCookieCodeFormat("other1:abc")).toBe(false);
     expect(isValidCookieCodeFormat("abc")).toBe(false);
     expect(isValidCookieCodeFormat("")).toBe(false);
   });

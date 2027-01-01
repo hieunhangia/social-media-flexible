@@ -137,8 +137,11 @@ export function createJob(token: string, payload: CreateJobPayload): Promise<Api
   if (payload.title && payload.title.trim() !== "") {
     body.title = payload.title.trim();
   }
-  if (Array.isArray(payload.direct_items) && payload.direct_items.length > 0) {
-    body.direct_items = payload.direct_items;
+  if (typeof payload.referer === "string" && payload.referer.trim() !== "") {
+    body.referer = payload.referer.trim();
+  }
+  if (typeof payload.origin === "string" && payload.origin.trim() !== "") {
+    body.origin = payload.origin.trim();
   }
   if (typeof payload.video_format_id === "string" && payload.video_format_id.trim() !== "") {
     body.video_format_id = payload.video_format_id.trim();

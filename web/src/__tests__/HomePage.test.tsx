@@ -401,4 +401,376 @@ describe("HomePage", () => {
       ).toBeInTheDocument();
     });
   });
+
+  it("pre-fills input, auto-inspects once, and keeps ?url= in window.location.search", async () => {
+    const targetUrl = "https://www.youtube.com/watch?v=abc";
+    const expectedSearch = `?url=${encodeURIComponent(targetUrl)}`;
+    window.history.replaceState({}, "", `/${expectedSearch}`);
+
+    const inspectBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/auth/verify") {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/inspect" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        inspectBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            source_url: body.source_url,
+            platform: "youtube",
+            media_kind: "video",
+            title: "Auto Inspected Video",
+            duration_seconds: 90,
+            thumbnail_url: null,
+            video_options: [
+              {
+                id: "137",
+                label: "1080p",
+                ext: "mp4",
+                height: 1080,
+                width: 1920,
+                fps: 30,
+                vcodec: "avc1",
+                acodec: null,
+                tbr_kbps: 2000,
+                abr_kbps: null,
+                filesize_bytes: 10_000_000,
+                has_video: true,
+                has_audio: false,
+                protocol: "https",
+                note: null,
+                language: null,
+                is_direct_fallback: false,
+              },
+            ],
+            audio_options: [],
+            default_video_id: "137",
+            default_audio_id: null,
+            item_count: 1,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<App />);
+
+    expect(screen.getByLabelText("Đường dẫn video hoặc bài viết")).toHaveValue(targetUrl);
+    expect(await screen.findByText("Auto Inspected Video")).toBeInTheDocument();
+    expect(inspectBodies).toEqual([{ source_url: targetUrl }]);
+    expect(window.location.search).toBe(expectedSearch);
+  });
+
+  it("forwards referer and origin for query URL and does not leak them to a manually entered URL", async () => {
+    const user = userEvent.setup();
+    const hlsUrl = "https://cdn.example.com/stream.m3u8";
+    const otherUrl = "https://www.youtube.com/watch?v=manual";
+    const referer = "https://site.example/watch";
+    const origin = "https://site.example";
+    window.history.replaceState(
+      {},
+      "",
+      `/?url=${encodeURIComponent(hlsUrl)}&referer=${encodeURIComponent(referer)}&origin=${encodeURIComponent(origin)}`,
+    );
+
+    const jobBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/auth/verify") {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/inspect" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            source_url: body.source_url,
+            platform: "unknown",
+            media_kind: "video",
+            title: body.source_url === hlsUrl ? "HLS Stream" : "Manual Video",
+            duration_seconds: 60,
+            thumbnail_url: null,
+            video_options: [
+              {
+                id: "best",
+                label: "720p",
+                ext: "mp4",
+                height: 720,
+                width: 1280,
+                fps: 30,
+                vcodec: "h264",
+                acodec: "aac",
+                tbr_kbps: 1500,
+                abr_kbps: 128,
+                filesize_bytes: 5_000_000,
+                has_video: true,
+                has_audio: true,
+                protocol: "m3u8",
+                note: null,
+                language: null,
+                is_direct_fallback: false,
+              },
+            ],
+            audio_options: [],
+            default_video_id: "best",
+            default_audio_id: null,
+            item_count: 1,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/jobs" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        jobBodies.push(body);
+        return new Response(
+          JSON.stringify(makeJob({ id: `job-${jobBodies.length}`, source_url: String(body.source_url) })),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText("HLS Stream")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Tải xuống/ }));
+    await waitFor(() => {
+      expect(jobBodies).toHaveLength(1);
+    });
+    expect(jobBodies[0]).toEqual({
+      source_url: hlsUrl,
+      title: "HLS Stream",
+      referer,
+      origin,
+      download_mode: "merged",
+      video_format_id: "best",
+    });
+
+    // Edit URL input manually and submit; input must not be overwritten and headers must not leak
+    const urlInput = screen.getByLabelText("Đường dẫn video hoặc bài viết");
+    await user.clear(urlInput);
+    await user.type(urlInput, otherUrl);
+    expect(urlInput).toHaveValue(otherUrl);
+
+    await user.click(screen.getByRole("button", { name: "Kiểm tra link" }));
+    expect(await screen.findByText("Manual Video")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Tải xuống/ }));
+    await waitFor(() => {
+      expect(jobBodies).toHaveLength(2);
+    });
+    expect(jobBodies[1]).toEqual({
+      source_url: otherUrl,
+      title: "Manual Video",
+      download_mode: "merged",
+      video_format_id: "best",
+    });
+  });
+
+  it("ignores unsafe referer and origin query params", async () => {
+    const user = userEvent.setup();
+    const hlsUrl = "https://cdn.example.com/stream.m3u8";
+    window.history.replaceState(
+      {},
+      "",
+      `/?url=${encodeURIComponent(hlsUrl)}&referer=${encodeURIComponent("javascript:alert(1)")}&origin=${encodeURIComponent("javascript:alert(2)")}`,
+    );
+
+    const jobBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/auth/verify") {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/inspect" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            source_url: body.source_url,
+            platform: "unknown",
+            media_kind: "video",
+            title: "Safe Headers Video",
+            duration_seconds: 30,
+            thumbnail_url: null,
+            video_options: [
+              {
+                id: "best",
+                label: "720p",
+                ext: "mp4",
+                height: 720,
+                width: 1280,
+                fps: 30,
+                vcodec: "h264",
+                acodec: "aac",
+                tbr_kbps: 1500,
+                abr_kbps: 128,
+                filesize_bytes: 5_000_000,
+                has_video: true,
+                has_audio: true,
+                protocol: "m3u8",
+                note: null,
+                language: null,
+                is_direct_fallback: false,
+              },
+            ],
+            audio_options: [],
+            default_video_id: "best",
+            default_audio_id: null,
+            item_count: 1,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/api/jobs" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        jobBodies.push(body);
+        return new Response(
+          JSON.stringify(makeJob({ id: "job-safe", source_url: String(body.source_url) })),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText("Safe Headers Video")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Tải xuống/ }));
+    await waitFor(() => {
+      expect(jobBodies).toHaveLength(1);
+    });
+    expect(jobBodies[0]).toEqual({
+      source_url: hlsUrl,
+      title: "Safe Headers Video",
+      download_mode: "merged",
+      video_format_id: "best",
+    });
+    expect(jobBodies[0]).not.toHaveProperty("referer");
+    expect(jobBodies[0]).not.toHaveProperty("origin");
+  });
+
+  it("pre-fills input and prompts for token when missing, then auto-inspects after saving token", async () => {
+    const user = userEvent.setup();
+    window.localStorage.removeItem("smf_api_token");
+    const targetUrl = "https://www.youtube.com/watch?v=need-token";
+    window.history.replaceState({}, "", `/?url=${encodeURIComponent(targetUrl)}`);
+
+    const inspectBodies: Array<Record<string, unknown>> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/auth/verify") {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/api/inspect" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        inspectBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            source_url: body.source_url,
+            platform: "youtube",
+            media_kind: "video",
+            title: "Unlocked Video",
+            duration_seconds: 45,
+            thumbnail_url: null,
+            video_options: [
+              {
+                id: "137",
+                label: "1080p",
+                ext: "mp4",
+                height: 1080,
+                width: 1920,
+                fps: 30,
+                vcodec: "avc1",
+                acodec: null,
+                tbr_kbps: 2000,
+                abr_kbps: null,
+                filesize_bytes: 10_000_000,
+                has_video: true,
+                has_audio: false,
+                protocol: "https",
+                note: null,
+                language: null,
+                is_direct_fallback: false,
+              },
+            ],
+            audio_options: [],
+            default_video_id: "137",
+            default_audio_id: null,
+            item_count: 1,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<App />);
+
+    expect(screen.getByLabelText("Đường dẫn video hoặc bài viết")).toHaveValue(targetUrl);
+    expect(
+      await screen.findByText("Vui lòng nhập mã truy cập trước khi kiểm tra link."),
+    ).toBeInTheDocument();
+    expect(inspectBodies).toHaveLength(0);
+
+    const tokenInput = screen.getByLabelText("Mã truy cập");
+    await user.type(tokenInput, "new-secret-token");
+    await user.click(screen.getByRole("button", { name: "Lưu" }));
+
+    expect(await screen.findByText("Unlocked Video")).toBeInTheDocument();
+    expect(inspectBodies).toEqual([{ source_url: targetUrl }]);
+  });
+
+  it("shows validation error for invalid ?url= and never calls /api/inspect", async () => {
+    window.history.replaceState({}, "", `/?url=${encodeURIComponent("javascript:alert(1)")}`);
+
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    render(<App />);
+
+    expect(screen.getByLabelText("Đường dẫn video hoặc bài viết")).toHaveValue(
+      "javascript:alert(1)",
+    );
+    expect(
+      await screen.findByText("Vui lòng dán một đường dẫn hợp lệ (bắt đầu bằng http:// hoặc https://)."),
+    ).toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url) === "/api/inspect"),
+    ).toBe(false);
+  });
+
+  it("redirects /capture to /", async () => {
+    window.history.replaceState({}, "", "/capture");
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(window.location.pathname).toBe("/");
+    });
+    expect(screen.getByRole("heading", { name: /Tải video & hình ảnh/ })).toBeInTheDocument();
+  });
 });
