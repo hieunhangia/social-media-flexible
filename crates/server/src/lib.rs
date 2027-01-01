@@ -151,7 +151,6 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/dl/archive/{id}", get(api::jobs::download_signed_archive))
         .route("/", get(spa_index_handler))
-        .route("/capture", get(spa_index_handler))
         .route("/favicon.svg", get(favicon_handler))
         .route("/assets/{*path}", get(hashed_asset_handler))
         .merge(protected_api)

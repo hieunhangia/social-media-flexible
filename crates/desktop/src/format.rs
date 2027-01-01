@@ -2,7 +2,6 @@ use std::io::ErrorKind;
 
 use smf_core::AppError;
 use smf_core::ClientSurface;
-use smf_core::capture::is_capture_code;
 use smf_core::core::models::Job;
 use smf_core::core::models::JobStatus;
 use smf_core::core::models::Platform;
@@ -95,9 +94,6 @@ pub fn detect_input_badge(raw_input: &str) -> &'static str {
     if trimmed.is_empty() {
         return "Sẵn sàng";
     }
-    if is_capture_code(trimmed) {
-        return "Mã từ extension";
-    }
     let clean = strip_query_and_fragment(trimmed).to_ascii_lowercase();
     if let Some(ext) = clean
         .rsplit('/')
@@ -182,14 +178,6 @@ mod tests {
         assert_eq!(
             detect_input_badge("https://cdn.example.com/v/video.mp4"),
             "Direct"
-        );
-        assert_eq!(
-            detect_input_badge("smf1:eyJzb3VyY2VfdXJsIjoiaHR0cHM6Ly9leGFtcGxlLmNvbSJ9"),
-            "Mã từ extension"
-        );
-        assert_eq!(
-            detect_input_badge("https://example.com/capture#payload=abc"),
-            "Web / yt-dlp"
         );
         assert_eq!(
             detect_input_badge("https://www.tiktok.com/@u/video/1"),
@@ -283,11 +271,11 @@ mod tests {
         );
         assert!(invalid_url.contains("http://"));
 
-        let bad_capture = format_app_error(
-            &AppError::BadRequest("bad capture payload".into()),
+        let bad_payload = format_app_error(
+            &AppError::BadRequest("bad payload".into()),
             Some(Platform::Unknown),
         );
-        assert!(bad_capture.contains("Dữ liệu đầu vào"));
+        assert!(bad_payload.contains("Dữ liệu đầu vào"));
 
         let bad_cookies = format_app_error(
             &AppError::BadRequest("invalid cookie code: payload is empty".into()),

@@ -30,7 +30,7 @@ use smf_core::InspectInput;
 use smf_core::InspectResult;
 use smf_core::JobEvent;
 use smf_core::JobManager;
-use smf_core::capture::build_job_input_from_url;
+use smf_core::url_input::build_job_input_from_url;
 use smf_core::core::manager::cleanup_temp_dir;
 use smf_core::core::models::Job;
 use smf_core::core::models::JobLane;
@@ -363,7 +363,7 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             if raw_input.is_empty() {
                 state.notice = Some(Notice {
                     kind: NoticeKind::Error,
-                    text: "Vui lòng nhập URL video, luồng .m3u8/.mpd hoặc mã từ extension (smf1:...)"
+                    text: "Vui lòng nhập URL video hoặc luồng .m3u8/.mpd"
                         .to_owned(),
                 });
                 return Task::none();
@@ -458,7 +458,7 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                 .unwrap_or(&result.source_url);
             let title = result.title.clone();
             let platform = detect_platform(&result.source_url);
-            let mut input = match build_job_input_from_url(raw_input, title) {
+            let mut input = match build_job_input_from_url(raw_input, title, None, None) {
                 Ok(input) => input,
                 Err(err) => {
                     state.notice = Some(Notice {
@@ -1513,7 +1513,7 @@ fn view_download_card(state: &DesktopApp) -> Element<'_, Message> {
 
     let url_row = row![
         text_input(
-            "Dán URL video, luồng .m3u8/.mpd, hoặc mã từ extension (smf1:...)...",
+            "Dán URL video hoặc luồng .m3u8/.mpd...",
             &state.url_input
         )
         .on_input(Message::UrlChanged)

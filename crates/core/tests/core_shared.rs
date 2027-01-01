@@ -1,76 +1,134 @@
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use smf_core::capture::build_job_input_from_url;
+use smf_core::AppError;
 use smf_core::core::models::{MediaKind, TrackDelivery};
 use smf_core::storage::{FileStorage, LocalFileStorage};
 use smf_core::tools::{
     APP_DATA_SUBDIR, TOOLS_SUBDIR, bundled_tool_path_in_dir, platform_exe_name,
 };
+use smf_core::url_input::{build_direct_item_from_url, build_job_input_from_url};
 use uuid::Uuid;
 
 #[test]
-fn build_job_input_from_url_detects_hls_direct_extraction_and_capture_payload() {
-    let hls = build_job_input_from_url("https://cdn.example.com/live/master.m3u8?tok=1", None)
-        .expect("hls");
+fn build_job_input_from_url_classifies_direct_manifest_and_page_urls() {
+    let hls = build_job_input_from_url(
+        "https://cdn.example.com/live/master.m3u8?tok=1#top",
+        None,
+        Some("https://example.com/watch".to_owned()),
+        Some("https://example.com".to_owned()),
+    )
+    .expect("hls");
+    assert_eq!(hls.referer.as_deref(), Some("https://example.com/watch"));
+    assert_eq!(hls.origin.as_deref(), Some("https://example.com"));
     let hls_items = hls.direct_items.expect("direct hls");
     assert_eq!(hls_items[0].delivery, TrackDelivery::ManifestFfmpeg);
     assert_eq!(hls_items[0].media_kind, MediaKind::Video);
+    assert_eq!(
+        hls_items[0].headers.get("Referer").map(String::as_str),
+        Some("https://example.com/watch")
+    );
+    assert_eq!(
+        hls_items[0].headers.get("Origin").map(String::as_str),
+        Some("https://example.com")
+    );
 
-    let mp4 = build_job_input_from_url("https://cdn.example.com/v/clip.mp4?sig=abc", None)
-        .expect("mp4");
+    let mpd = build_job_input_from_url(
+        "https://cdn.example.com/live/manifest.mpd?sig=2",
+        Some("DASH Stream".to_owned()),
+        None,
+        None,
+    )
+    .expect("mpd");
+    assert_eq!(mpd.title.as_deref(), Some("DASH Stream"));
+    let mpd_items = mpd.direct_items.expect("direct mpd");
+    assert_eq!(mpd_items[0].delivery, TrackDelivery::ManifestFfmpeg);
+    assert_eq!(mpd_items[0].media_kind, MediaKind::Video);
+    assert!(mpd_items[0].headers.is_empty());
+
+    let mp4 = build_job_input_from_url(
+        "https://cdn.example.com/v/clip.mp4?sig=abc",
+        None,
+        Some("javascript:alert(1)".to_owned()),
+        Some("   ".to_owned()),
+    )
+    .expect("mp4");
+    assert!(mp4.referer.is_none());
+    assert!(mp4.origin.is_none());
     let mp4_items = mp4.direct_items.expect("direct mp4");
     assert_eq!(mp4_items[0].delivery, TrackDelivery::DirectHttp);
     assert_eq!(mp4_items[0].media_kind, MediaKind::Video);
+    assert!(mp4_items[0].headers.is_empty());
 
-    let page = build_job_input_from_url("https://www.tiktok.com/@user/video/123", None)
-        .expect("page");
+    let audio = build_job_input_from_url(
+        "https://cdn.example.com/a/track.m4a",
+        None,
+        Some("ftp://invalid".to_owned()),
+        None,
+    )
+    .expect("audio");
+    let audio_items = audio.direct_items.expect("direct audio");
+    assert_eq!(audio_items[0].delivery, TrackDelivery::DirectHttp);
+    assert_eq!(audio_items[0].media_kind, MediaKind::Audio);
+    assert!(audio_items[0].headers.is_empty());
+
+    let image = build_job_input_from_url("https://cdn.example.com/i/photo.webp", None, None, None)
+        .expect("image");
+    let image_items = image.direct_items.expect("direct image");
+    assert_eq!(image_items[0].delivery, TrackDelivery::DirectHttp);
+    assert_eq!(image_items[0].media_kind, MediaKind::Image);
+
+    let page = build_job_input_from_url(
+        "https://www.tiktok.com/@user/video/123",
+        None,
+        Some("https://www.tiktok.com".to_owned()),
+        Some("https://www.tiktok.com".to_owned()),
+    )
+    .expect("page");
     assert!(page.direct_items.is_none());
+    assert_eq!(page.referer.as_deref(), Some("https://www.tiktok.com"));
+    assert_eq!(page.origin.as_deref(), Some("https://www.tiktok.com"));
 
-    let raw_json = serde_json::json!({
-        "source_url": "https://example.com/watch",
-        "title": "Video từ extension",
-        "items": [{
-            "url": "https://cdn.example.com/stream.m3u8",
-            "media_kind": "video",
-            "delivery": "manifest_ffmpeg",
-            "referer": "https://example.com/watch"
-        }]
-    });
-    let encoded = URL_SAFE_NO_PAD.encode(raw_json.to_string().as_bytes());
-    let capture_code = format!("smf1:{encoded}");
-    let decoded = build_job_input_from_url(&capture_code, None).expect("capture code");
-    assert_eq!(decoded.title.as_deref(), Some("Video từ extension"));
-    let items = decoded.direct_items.expect("capture items");
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].delivery, TrackDelivery::ManifestFfmpeg);
+    assert!(matches!(
+        build_job_input_from_url("   ", None, None, None),
+        Err(AppError::BadRequest(msg)) if msg == "URL cannot be empty"
+    ));
+    assert!(matches!(
+        build_job_input_from_url("smf1:eyJzb3VyY2VfdXJsIjoiaHR0cHM6Ly9leGFtcGxlLmNvbSJ9", None, None, None),
+        Err(AppError::BadRequest(_))
+    ));
+    assert!(matches!(
+        build_job_input_from_url("ftp://cdn.example.com/video.mp4", None, None, None),
+        Err(AppError::BadRequest(_))
+    ));
+}
+
+#[test]
+fn build_direct_item_from_url_filters_headers_and_extensions() {
+    assert!(build_direct_item_from_url("smf1:abc", None, None).is_none());
+    assert!(build_direct_item_from_url("https://www.youtube.com/watch?v=123", None, None).is_none());
+
+    let item = build_direct_item_from_url(
+        "https://cdn.example.com/live/index.m3u8?token=abc#top",
+        Some(" https://example.com/player "),
+        Some("https://example.com"),
+    )
+    .expect("manifest item");
+    assert_eq!(item.delivery, TrackDelivery::ManifestFfmpeg);
+    assert_eq!(item.media_kind, MediaKind::Video);
     assert_eq!(
-        items[0].headers.get("Referer").map(String::as_str),
-        Some("https://example.com/watch")
+        item.headers.get("Referer").map(String::as_str),
+        Some("https://example.com/player")
     );
-
-    let legacy_capture_url =
-        format!("https://social-media-flexible.hieunhangia.dpdns.org/capture#payload={encoded}");
-    let legacy = build_job_input_from_url(&legacy_capture_url, None).expect("treated as normal url");
-    assert!(legacy.direct_items.is_none());
-    assert_eq!(legacy.source_url, legacy_capture_url);
-
-    let no_referer_json = serde_json::json!({
-        "source_url": "https://example.com/page",
-        "items": [{
-            "url": "https://cdn.example.com/video.mp4"
-        }]
-    });
-    let no_referer_code = format!(
-        "smf1:{}",
-        URL_SAFE_NO_PAD.encode(no_referer_json.to_string().as_bytes())
-    );
-    let no_referer_decoded =
-        build_job_input_from_url(&no_referer_code, None).expect("capture code without referer");
-    let nr_items = no_referer_decoded.direct_items.expect("items");
     assert_eq!(
-        nr_items[0].headers.get("Referer").map(String::as_str),
-        Some("https://example.com/page")
+        item.headers.get("Origin").map(String::as_str),
+        Some("https://example.com")
     );
+
+    let stripped = build_direct_item_from_url(
+        "https://cdn.example.com/v/file.mp4",
+        Some("javascript:alert(1)"),
+        Some("ftp://example.com"),
+    )
+    .expect("mp4 item");
+    assert!(stripped.headers.is_empty());
 }
 
 #[tokio::test]

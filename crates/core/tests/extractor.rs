@@ -2160,7 +2160,7 @@ fn parse_ytdlp_inspect_json_lists_dedups_and_sorts_video_and_audio_options() {
 fn decode_cookie_code_parses_valid_smfc1_and_rejects_invalid() {
     let valid = "smfc1:eyJ2IjoxLCJkb21haW4iOiJ5b3V0dWJlLmNvbSIsImNvb2tpZXMiOlt7ImRvbWFpbiI6Ii55b3V0dWJlLmNvbSIsIm5hbWUiOiJTSUQiLCJ2YWx1ZSI6ImFiYzEyMyIsInBhdGgiOiIvIiwic2VjdXJlIjp0cnVlLCJleHBpcmVzIjoxOTAwMDAwMDAwLCJodHRwX29ubHkiOnRydWV9XX0";
     assert!(smf_core::extractors::is_cookie_code(valid));
-    assert!(!smf_core::extractors::is_cookie_code("smf1:abc"));
+    assert!(!smf_core::extractors::is_cookie_code("other1:abc"));
 
     let cookies = smf_core::extractors::decode_cookie_code(valid).expect("decode valid smfc1");
     assert_eq!(cookies.len(), 1);

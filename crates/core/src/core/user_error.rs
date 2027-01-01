@@ -1024,7 +1024,7 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
                 "Nội dung Facebook này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập. Hãy dùng extension trình duyệt để bắt trực tiếp."
             }
             ClientSurface::Desktop => {
-                "Nội dung Facebook này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập. Hãy sao chép cookie từ extension dán vào Cài đặt hoặc dùng mã từ extension."
+                "Nội dung Facebook này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập. Hãy sao chép cookie từ extension dán vào Cài đặt."
             }
         },
         UserErrorKind::FacebookUnavailable => {
@@ -1035,7 +1035,7 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
                 "Instagram đang yêu cầu đăng nhập hoặc tạm giới hạn truy cập từ máy chủ. Hãy thử lại sau ít phút hoặc dùng extension trình duyệt để bắt trực tiếp."
             }
             ClientSurface::Desktop => {
-                "Instagram đang yêu cầu đăng nhập hoặc tạm giới hạn truy cập. Hãy sao chép cookie từ extension dán vào Cài đặt, dùng mã từ extension hoặc thử lại sau."
+                "Instagram đang yêu cầu đăng nhập hoặc tạm giới hạn truy cập. Hãy sao chép cookie từ extension dán vào Cài đặt hoặc thử lại sau."
             }
         },
         UserErrorKind::InstagramUnavailable => {
@@ -1065,7 +1065,7 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
             "Đường dẫn không hợp lệ. Vui lòng dán liên kết bắt đầu bằng http:// hoặc https://."
         }
         UserErrorKind::InvalidInput => {
-            "Dữ liệu đầu vào không hợp lệ. Vui lòng kiểm tra lại đường dẫn hoặc mã từ extension."
+            "Dữ liệu đầu vào không hợp lệ. Vui lòng kiểm tra lại đường dẫn."
         }
         UserErrorKind::InvalidJobState => {
             "Không thể thực hiện thao tác này với trạng thái hiện tại của tác vụ."
@@ -1104,7 +1104,7 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
                 "Trang nguồn đang từ chối truy cập từ máy chủ. Vui lòng thử lại sau ít phút hoặc tải trực tiếp bằng ứng dụng trên máy."
             }
             ClientSurface::Desktop => {
-                "Trang nguồn tạm thời từ chối yêu cầu truy cập. Vui lòng thử lại sau ít phút hoặc dùng mã từ extension."
+                "Trang nguồn tạm thời từ chối yêu cầu truy cập. Vui lòng thử lại sau ít phút."
             }
         },
         UserErrorKind::UnsupportedUrl => {

@@ -51,6 +51,10 @@ pub struct CreateJobRequest {
     #[serde(default)]
     pub direct_items: Option<Vec<DirectMediaItem>>,
     #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
     pub cookie_code: Option<String>,
     #[serde(default)]
     pub video_format_id: Option<String>,
@@ -159,6 +163,8 @@ pub async fn create_job(
         source_url: req.source_url,
         title: req.title,
         direct_items: req.direct_items,
+        referer: req.referer,
+        origin: req.origin,
         cookies,
         video_format_id: req.video_format_id,
         audio_format_id: req.audio_format_id,

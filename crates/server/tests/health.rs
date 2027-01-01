@@ -96,8 +96,8 @@ async fn health_returns_ok() {
 }
 
 #[tokio::test]
-async fn index_and_capture_serve_spa_html() {
-    for uri in ["/", "/capture"] {
+async fn index_serves_spa_html() {
+    for uri in ["/"] {
         let app = smf_server::build_router(test_state());
         let response = app
             .oneshot(
@@ -246,7 +246,7 @@ async fn built_js_bundle_has_no_default_token_and_only_ws_query_token() {
 
 #[tokio::test]
 async fn spa_html_returns_no_cache_etag_and_304() {
-    for uri in ["/", "/capture"] {
+    for uri in ["/"] {
         let app = smf_server::build_router(test_state());
         let response = app
             .clone()
@@ -353,7 +353,7 @@ async fn spa_html_returns_no_cache_etag_and_304() {
 
 #[tokio::test]
 async fn missing_assets_return_not_found() {
-    for uri in ["/assets/missing.js"] {
+    for uri in ["/assets/missing.js", "/capture"] {
         let app = smf_server::build_router(test_state());
         let response = app
             .oneshot(

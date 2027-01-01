@@ -1,4 +1,4 @@
-pub mod capture;
+pub mod url_input;
 pub mod core;
 pub mod downloaders;
 pub mod extractors;

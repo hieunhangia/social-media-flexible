@@ -100,6 +100,10 @@ pub struct CreateJobInput {
     #[serde(default)]
     pub direct_items: Option<Vec<DirectMediaItem>>,
     #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
     pub cookies: Option<Vec<CookieItem>>,
     #[serde(default)]
     pub video_format_id: Option<String>,
@@ -319,8 +323,8 @@ impl JobManager {
             return Err(AppError::BadRequest("source_url cannot be empty".to_owned()));
         }
 
-        // Fast-path: extension capture codes (`smf1:...`) or direct media / manifest URLs
-        let built = crate::capture::build_job_input_from_url(&raw_input, None)?;
+        // Fast-path: direct media or manifest URLs
+        let built = crate::url_input::build_job_input_from_url(&raw_input, None, None, None)?;
         if let Some(items) = built.direct_items {
             return Ok(build_direct_inspect_result(
                 &built.source_url,
@@ -439,9 +443,16 @@ impl JobManager {
         }
         .normalized();
 
-        let has_direct_items = input.direct_items.as_ref().is_some_and(|v| !v.is_empty());
-        let (lane, pre_extracted) = if has_direct_items {
-            let items = input.direct_items.unwrap_or_default();
+        let resolved_direct_items = match input.direct_items {
+            Some(items) if !items.is_empty() => Some(items),
+            _ => crate::url_input::build_direct_item_from_url(
+                &source_url,
+                input.referer.as_deref(),
+                input.origin.as_deref(),
+            )
+            .map(|item| vec![item]),
+        };
+        let (lane, pre_extracted) = if let Some(items) = resolved_direct_items {
             let mut extracted = extract_direct(&source_url, input.title.clone(), items)?;
             apply_selection_to_direct_extraction(&mut extracted, &selection);
             (JobLane::Direct, Some(extracted))
