@@ -658,28 +658,21 @@ test("buildAllVideoCookiesCode bundles all major platforms plus active site in o
     nowSec,
   });
 
-  assert.equal(combined.count, 6);
-  assert.deepEqual(combined.domains, [
+  const decoded = JSON.parse(
+    Buffer.from(combined.code.slice(COOKIE_CODE_PREFIX.length), "base64url").toString("utf8"),
+  );
+  assert.equal(decoded.v, 1);
+  assert.deepEqual(decoded.domains, [
     "youtube.com",
     "facebook.com",
     "instagram.com",
     "tiktok.com",
     "vimeo.com",
   ]);
-  assert.deepEqual(combined.summary, [
-    { domain: "youtube.com", count: 1 },
-    { domain: "facebook.com", count: 2 },
-    { domain: "instagram.com", count: 1 },
-    { domain: "tiktok.com", count: 1 },
-    { domain: "vimeo.com", count: 1 },
-  ]);
-
-  const decoded = JSON.parse(
-    Buffer.from(combined.code.slice(COOKIE_CODE_PREFIX.length), "base64url").toString("utf8"),
-  );
-  assert.equal(decoded.v, 1);
-  assert.deepEqual(decoded.domains, combined.domains);
   assert.equal(decoded.cookies.length, 6);
+  assert.equal("count" in combined, false);
+  assert.equal("domains" in combined, false);
+  assert.equal("summary" in combined, false);
 
   assert.throws(() =>
     buildAllVideoCookiesCode({

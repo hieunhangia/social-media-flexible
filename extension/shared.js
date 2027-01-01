@@ -568,22 +568,22 @@ export function buildAllVideoCookiesCode({
   nowSec = Math.floor(Date.now() / 1000),
 } = {}) {
   const deduped = new Map();
-  const summary = [];
+  const domains = [];
 
   const appendItems = (label, items) => {
-    let addedForLabel = 0;
+    let hasItem = false;
     for (const item of items) {
       const key = `${item.domain.toLowerCase()}\0${item.path}\0${item.name}`;
       const existing = deduped.get(key);
       if (!existing) {
         deduped.set(key, item);
-        addedForLabel += 1;
+        hasItem = true;
       } else if ((item.expires ?? 0) > (existing.expires ?? 0)) {
         deduped.set(key, item);
       }
     }
-    if (addedForLabel > 0) {
-      summary.push({ domain: label, count: addedForLabel });
+    if (hasItem) {
+      domains.push(label);
     }
   };
 
@@ -608,7 +608,6 @@ export function buildAllVideoCookiesCode({
     );
   }
 
-  const domains = summary.map((s) => s.domain);
   const payload = {
     v: 1,
     domains,
@@ -617,9 +616,6 @@ export function buildAllVideoCookiesCode({
   const encoded = encodeBase64Url(JSON.stringify(payload));
   return {
     code: `${COOKIE_CODE_PREFIX}${encoded}`,
-    count: allCookies.length,
-    domains,
-    summary,
   };
 }
 

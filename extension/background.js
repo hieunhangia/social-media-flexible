@@ -13,7 +13,6 @@ import {
 } from "./media-sniffer.js";
 import {
   TAB_STORE_PREFIX,
-  WEB_APP_ORIGIN,
   computeRouteKey,
   computeVideoQualityP,
   detectPlatformDomain,
@@ -851,10 +850,6 @@ async function handleMessage(msg, sender) {
         return { ok: false, error: "URL redirect không hợp lệ." };
       }
       await ext.tabs.create({ url: msg.url });
-      return { ok: true };
-    }
-    case "OPEN_HOME": {
-      await ext.tabs.create({ url: WEB_APP_ORIGIN });
       return { ok: true };
     }
     default:

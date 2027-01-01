@@ -16,7 +16,6 @@ import {
 } from "./shared.js";
 
 const els = {
-  btnOpenHome: document.getElementById("btn-open-home"),
   tabPlatform: document.getElementById("tab-platform"),
   tabUrl: document.getElementById("tab-url"),
   btnOpenPage: document.getElementById("btn-open-page"),
@@ -183,8 +182,7 @@ async function copyVideoCookies(triggerBtn = null) {
   const ok = await copyTextToClipboard(result.code);
   if (ok) {
     flashCopied(triggerBtn);
-    const detail = result.summary.map((s) => `${s.domain}: ${s.count}`).join(", ");
-    showFeedback(`Đã sao chép ${result.count} cookie (${detail}) — dán vào Cài đặt app.`, "ok");
+    showFeedback("Đã sao chép cookie.", "ok");
   } else {
     showFeedback("Không thể sao chép cookie vào clipboard.", "err");
   }
@@ -223,7 +221,7 @@ function renderActiveTab(tab) {
   } else if (!isHttp && url) {
     showFeedback("Chỉ hỗ trợ các trang web http:// hoặc https://.", "info");
   } else if (platformDomain !== "unknown" && !matched) {
-    showFeedback("Trang này không phải đường dẫn video/media hợp lệ.", "info");
+    showFeedback("Trang này không phải đường dẫn media hợp lệ.", "info");
   } else if (matched) {
     showFeedback("");
   } else if (tabItems.length === 0) {
@@ -307,11 +305,6 @@ function renderMediaList() {
 }
 
 async function init() {
-  els.btnOpenHome.addEventListener("click", async () => {
-    await ext.runtime.sendMessage({ action: "OPEN_HOME" });
-    window.close();
-  });
-
   els.btnOpenPage.addEventListener("click", () => {
     const matched = matchPlatformMediaUrl(activeTab?.url || "");
     if (matched) {
