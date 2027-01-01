@@ -67,6 +67,63 @@ const VIDEO_COOKIE_ALLOWLISTS = Object.freeze({
   ]),
 });
 
+const INSTAGRAM_RESERVED_ROUTES = new Set([
+  "p",
+  "reel",
+  "reels",
+  "tv",
+  "stories",
+  "explore",
+  "accounts",
+  "direct",
+  "about",
+  "legal",
+  "privacy",
+  "terms",
+  "developer",
+  "developers",
+  "directory",
+  "lite",
+  "web",
+  "api",
+  "static",
+  "challenge",
+  "consent",
+  "session",
+  "emails",
+  "download",
+  "settings",
+  "your_activity",
+  "create",
+  "graphql",
+  "oauth",
+  "audio",
+  "nametag",
+  "ar",
+  "call",
+  "channel",
+  "tags",
+  "locations",
+  "popular",
+  "public",
+]);
+
+function isValidInstagramUsername(raw) {
+  if (typeof raw !== "string") {
+    return false;
+  }
+  const username = raw.toLowerCase();
+  return (
+    username.length >= 1 &&
+    username.length <= 30 &&
+    /^[a-z0-9._]+$/.test(username) &&
+    !username.startsWith(".") &&
+    !username.endsWith(".") &&
+    !username.includes("..") &&
+    !INSTAGRAM_RESERVED_ROUTES.has(username)
+  );
+}
+
 const TRACKING_COOKIE_RE =
   /^(?:_ga(?:_|$)|_gid$|_gat(?:_|$)|_gcl_|__utm|_fbp$|_fbc$|_ttp$|_tt_enable_cookie$|_clck$|_clsk$|_hjid|_hjsession|_hjfirstseen|_hjincludedin|_uetsid$|_uetvid$|_pin_unauth$|_rdt_uuid$|_scid|ajs_|mp_|amp_|optimizely|intercom-)/i;
 
@@ -127,13 +184,18 @@ export function detectPlatformDomain(url) {
   if (!normalized) {
     return "unknown";
   }
-  if (matchesDomain(normalized, "youtube.com") || matchesDomain(normalized, "youtu.be")) {
+  if (
+    matchesDomain(normalized, "youtube.com") ||
+    matchesDomain(normalized, "youtu.be") ||
+    matchesDomain(normalized, "youtube-nocookie.com")
+  ) {
     return "youtube";
   }
   if (
     matchesDomain(normalized, "facebook.com") ||
     matchesDomain(normalized, "fb.watch") ||
-    matchesDomain(normalized, "fb.com")
+    matchesDomain(normalized, "fb.com") ||
+    matchesDomain(normalized, "fb.me")
   ) {
     return "facebook";
   }
@@ -170,6 +232,12 @@ export function matchPlatformMediaUrl(url) {
     }
     return null;
   }
+  if (matchesDomain(host, "youtube-nocookie.com")) {
+    if (segs.length === 2 && segs[0] === "embed" && /^[A-Za-z0-9_-]+$/.test(segs[1])) {
+      return { platform: "youtube", cleanUrl: `https://www.youtube.com/watch?v=${segs[1]}` };
+    }
+    return null;
+  }
   if (matchesDomain(host, "youtube.com")) {
     if (segs.length === 1 && segs[0] === "watch") {
       const v = (parsed.searchParams.get("v") || "").trim();
@@ -184,6 +252,9 @@ export function matchPlatformMediaUrl(url) {
     if (segs.length === 2 && segs[0] === "live" && /^[A-Za-z0-9_-]+$/.test(segs[1])) {
       return { platform: "youtube", cleanUrl: `https://www.youtube.com/live/${segs[1]}` };
     }
+    if (segs.length === 2 && segs[0] === "clip" && /^[A-Za-z0-9_-]+$/.test(segs[1])) {
+      return { platform: "youtube", cleanUrl: `https://www.youtube.com/clip/${segs[1]}` };
+    }
     if (segs.length === 2 && segs[0] === "embed" && /^[A-Za-z0-9_-]+$/.test(segs[1])) {
       return { platform: "youtube", cleanUrl: `https://www.youtube.com/watch?v=${segs[1]}` };
     }
@@ -194,6 +265,12 @@ export function matchPlatformMediaUrl(url) {
   if (matchesDomain(host, "fb.watch")) {
     if (segs.length >= 1 && /^[A-Za-z0-9._-]+$/.test(segs[0])) {
       return { platform: "facebook", cleanUrl: `https://fb.watch/${segs[0]}/` };
+    }
+    return null;
+  }
+  if (matchesDomain(host, "fb.me")) {
+    if (segs.length >= 1 && segs.every((s) => /^[A-Za-z0-9._-]+$/.test(s))) {
+      return { platform: "facebook", cleanUrl: `https://fb.me/${segs.join("/")}` };
     }
     return null;
   }
@@ -234,11 +311,23 @@ export function matchPlatformMediaUrl(url) {
         cleanUrl: `https://www.facebook.com/${segs[0]}/videos/${segs[segs.length - 1]}`,
       };
     }
-    if (segs.length >= 3 && segs[1] === "posts" && /^[A-Za-z0-9._-]+$/.test(segs[2])) {
-      return {
-        platform: "facebook",
-        cleanUrl: `https://www.facebook.com/${segs[0]}/posts/${segs[2]}`,
-      };
+    if (segs.length >= 3 && segs[1] === "posts") {
+      if (
+        segs.length >= 4 &&
+        /^[A-Za-z0-9._-]+$/.test(segs[2]) &&
+        /^[A-Za-z0-9._-]+$/.test(segs[3])
+      ) {
+        return {
+          platform: "facebook",
+          cleanUrl: `https://www.facebook.com/${segs[0]}/posts/${segs[2]}/${segs[3]}`,
+        };
+      }
+      if (/^[A-Za-z0-9._-]+$/.test(segs[2])) {
+        return {
+          platform: "facebook",
+          cleanUrl: `https://www.facebook.com/${segs[0]}/posts/${segs[2]}`,
+        };
+      }
     }
     if (
       segs.length >= 4 &&
@@ -250,6 +339,28 @@ export function matchPlatformMediaUrl(url) {
         platform: "facebook",
         cleanUrl: `https://www.facebook.com/groups/${segs[1]}/${segs[2]}/${segs[3]}`,
       };
+    }
+    if (
+      segs.length >= 2 &&
+      segs[0] === "stories" &&
+      /^[A-Za-z0-9._-]+$/.test(segs[1]) &&
+      !["create", "archive"].includes(segs[1].toLowerCase())
+    ) {
+      const cleanUrl =
+        segs.length >= 3 && /^[A-Za-z0-9._-]+$/.test(segs[2])
+          ? `https://www.facebook.com/stories/${segs[1]}/${segs[2]}/`
+          : `https://www.facebook.com/stories/${segs[1]}/`;
+      return { platform: "facebook", cleanUrl };
+    }
+    if (segs.length === 2 && segs[0] === "media" && segs[1] === "set") {
+      const set = (parsed.searchParams.get("set") || "").trim();
+      if (set) {
+        return {
+          platform: "facebook",
+          cleanUrl: `https://www.facebook.com/media/set/?set=${encodeURIComponent(set)}`,
+        };
+      }
+      return null;
     }
     if (segs.length === 1 && (segs[0] === "photo" || segs[0] === "photo.php")) {
       const fbid = (parsed.searchParams.get("fbid") || "").trim();
@@ -299,6 +410,36 @@ export function matchPlatformMediaUrl(url) {
       return {
         platform: "instagram",
         cleanUrl: `https://www.instagram.com/stories/${segs[1]}/${segs[2]}/`,
+      };
+    }
+    if (
+      segs.length === 2 &&
+      segs[0] === "stories" &&
+      segs[1].toLowerCase() !== "highlights" &&
+      isValidInstagramUsername(segs[1])
+    ) {
+      return {
+        platform: "instagram",
+        cleanUrl: `https://www.instagram.com/stories/${segs[1]}/`,
+      };
+    }
+    if (
+      segs.length === 2 &&
+      segs[1].toLowerCase() === "highlights" &&
+      isValidInstagramUsername(segs[0])
+    ) {
+      return {
+        platform: "instagram",
+        cleanUrl: `https://www.instagram.com/${segs[0].toLowerCase()}/highlights/`,
+      };
+    }
+    if (
+      (segs.length === 1 || (segs.length === 2 && segs[1].toLowerCase() === "avatar")) &&
+      isValidInstagramUsername(segs[0])
+    ) {
+      return {
+        platform: "instagram",
+        cleanUrl: `https://www.instagram.com/${segs[0].toLowerCase()}/avatar/`,
       };
     }
     return null;

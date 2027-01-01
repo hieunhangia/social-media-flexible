@@ -48,6 +48,19 @@ pub fn is_mp4_compatible_vcodec(codec: Option<&str>, ext: &str) -> bool {
     matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov")
 }
 
+pub fn is_mp4_compatible_acodec(codec: Option<&str>, ext: &str) -> bool {
+    if let Some(raw) = codec.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        return ["mp4a", "aac", "mp3", "ac-3", "ec-3", "alac"]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix));
+    }
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "m4v" | "mov" | "m4a" | "aac" | "mp3"
+    )
+}
+
 fn is_mp4_family_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -70,7 +83,7 @@ fn push_mp4_output_flags(
     }
 }
 
-pub fn build_ffmpeg_args_with_codec(
+pub fn build_ffmpeg_args(
     video_path: &Path,
     audio_path: &Path,
     temp_output_path: &Path,
@@ -97,14 +110,6 @@ pub fn build_ffmpeg_args_with_codec(
     args
 }
 
-pub fn build_ffmpeg_args(
-    video_path: &Path,
-    audio_path: &Path,
-    temp_output_path: &Path,
-) -> Vec<OsString> {
-    build_ffmpeg_args_with_codec(video_path, audio_path, temp_output_path, None)
-}
-
 pub fn build_strip_audio_ffmpeg_args(
     input_path: &Path,
     temp_output_path: &Path,
@@ -123,6 +128,46 @@ pub fn build_strip_audio_ffmpeg_args(
         OsString::from("-c:v"),
         OsString::from("copy"),
     ];
+    push_mp4_output_flags(&mut args, temp_output_path, video_codec, true);
+    args.push(temp_output_path.as_os_str().to_os_string());
+    args
+}
+
+fn build_mp4_copy_args(
+    input_path: &Path,
+    temp_output_path: &Path,
+    strip_audio: bool,
+    video_codec: Option<&str>,
+    audio_codec: Option<&str>,
+    input_ext: &str,
+) -> Vec<OsString> {
+    if strip_audio {
+        return build_strip_audio_ffmpeg_args(input_path, temp_output_path, video_codec);
+    }
+    let mut args = vec![
+        OsString::from("-y"),
+        OsString::from("-hide_banner"),
+        OsString::from("-loglevel"),
+        OsString::from("error"),
+        OsString::from("-i"),
+        input_path.as_os_str().to_os_string(),
+        OsString::from("-map"),
+        OsString::from("0:v:0"),
+        OsString::from("-map"),
+        OsString::from("0:a?"),
+        OsString::from("-c:v"),
+        OsString::from("copy"),
+        OsString::from("-c:a"),
+    ];
+    if is_mp4_compatible_acodec(audio_codec, input_ext) {
+        args.push(OsString::from("copy"));
+    } else {
+        args.extend([
+            OsString::from("aac"),
+            OsString::from("-b:a"),
+            OsString::from("192k"),
+        ]);
+    }
     push_mp4_output_flags(&mut args, temp_output_path, video_codec, true);
     args.push(temp_output_path.as_os_str().to_os_string());
     args
@@ -161,7 +206,7 @@ pub async fn remux_lossless(
     let temp_output_path = make_temp_output_path(&req.output_path);
     remove_file_if_exists(&temp_output_path).await;
 
-    let args = build_ffmpeg_args_with_codec(
+    let args = build_ffmpeg_args(
         &req.video_path,
         &req.audio_path,
         &temp_output_path,
@@ -175,25 +220,6 @@ pub async fn remux_lossless(
     }
 
     Ok(req.output_path)
-}
-
-pub async fn strip_audio_lossless(
-    ffmpeg_path: &str,
-    input_path: &Path,
-    output_path: &Path,
-    delete_input: bool,
-    cancel: CancelToken,
-) -> Result<PathBuf, AppError> {
-    convert_to_mp4(
-        ffmpeg_path,
-        input_path,
-        output_path,
-        true,
-        None,
-        delete_input,
-        cancel,
-    )
-    .await
 }
 
 pub fn build_mp3_ffmpeg_args(
@@ -269,12 +295,14 @@ pub async fn convert_to_mp3(
     Ok(output_path.to_path_buf())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn convert_to_mp4(
     ffmpeg_path: &str,
     input_path: &Path,
     output_path: &Path,
     strip_audio: bool,
     video_codec: Option<&str>,
+    audio_codec: Option<&str>,
     delete_input: bool,
     cancel: CancelToken,
 ) -> Result<PathBuf, AppError> {
@@ -310,31 +338,14 @@ pub async fn convert_to_mp4(
 
     let mut need_transcode = !can_try_copy;
     if can_try_copy {
-        let copy_args = if strip_audio {
-            build_strip_audio_ffmpeg_args(input_path, &temp_output_path, video_codec)
-        } else {
-            let mut args = vec![
-                OsString::from("-y"),
-                OsString::from("-hide_banner"),
-                OsString::from("-loglevel"),
-                OsString::from("error"),
-                OsString::from("-i"),
-                input_path.as_os_str().to_os_string(),
-                OsString::from("-map"),
-                OsString::from("0:v:0"),
-                OsString::from("-map"),
-                OsString::from("0:a?"),
-                OsString::from("-c:v"),
-                OsString::from("copy"),
-                OsString::from("-c:a"),
-                OsString::from("aac"),
-                OsString::from("-b:a"),
-                OsString::from("192k"),
-            ];
-            push_mp4_output_flags(&mut args, &temp_output_path, video_codec, true);
-            args.push(temp_output_path.as_os_str().to_os_string());
-            args
-        };
+        let copy_args = build_mp4_copy_args(
+            input_path,
+            &temp_output_path,
+            strip_audio,
+            video_codec,
+            audio_codec,
+            &in_ext,
+        );
 
         if let Err(err) = run_ffmpeg_to_temp(
             ffmpeg_path,
@@ -448,7 +459,7 @@ pub async fn remux_to_mp4(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let mp4_native_audio = matches!(a_ext.as_str(), "m4a" | "aac" | "mp4" | "mp3");
+    let mp4_native_audio = is_mp4_compatible_acodec(None, &a_ext);
     let mp4_native_video = is_mp4_compatible_vcodec(req.video_codec.as_deref(), &v_ext);
 
     let temp_output_path = make_temp_output_path(&req.output_path);
@@ -457,7 +468,7 @@ pub async fn remux_to_mp4(
     let mut need_transcode = !mp4_native_video;
     if mp4_native_video {
         let first_args = if mp4_native_audio {
-            build_ffmpeg_args_with_codec(
+            build_ffmpeg_args(
                 &req.video_path,
                 &req.audio_path,
                 &temp_output_path,
@@ -747,15 +758,46 @@ mod tests {
         assert!(is_mp4_compatible_vcodec(None, "mov"));
         assert!(!is_mp4_compatible_vcodec(None, "webm"));
         assert!(!is_mp4_compatible_vcodec(None, "mkv"));
+
+        assert!(is_mp4_compatible_acodec(Some("mp4a.40.2"), "webm"));
+        assert!(is_mp4_compatible_acodec(Some("AAC"), "webm"));
+        assert!(is_mp4_compatible_acodec(Some("mp3"), "webm"));
+        assert!(is_mp4_compatible_acodec(Some("ac-3"), "webm"));
+        assert!(is_mp4_compatible_acodec(Some("ec-3"), "webm"));
+        assert!(is_mp4_compatible_acodec(Some("alac"), "webm"));
+        assert!(!is_mp4_compatible_acodec(Some("opus"), "m4a"));
+        assert!(!is_mp4_compatible_acodec(Some("vorbis"), "m4a"));
+        assert!(!is_mp4_compatible_acodec(Some("flac"), "m4a"));
+        assert!(is_mp4_compatible_acodec(None, "m4a"));
+        assert!(!is_mp4_compatible_acodec(None, "webm"));
     }
 
     #[test]
-    fn build_ffmpeg_args_with_codec_applies_mp4_faststart_and_hvc1_tag() {
+    fn convert_to_mp4_copy_pass_keeps_compatible_hevc_and_aac_streams() {
+        let args: Vec<String> = build_mp4_copy_args(
+            Path::new("in.mp4"),
+            Path::new("out.remuxing.mp4"),
+            false,
+            Some("hev1.1.6.L93"),
+            Some("mp4a.40.2"),
+            "mp4",
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+        assert!(args.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+    }
+
+    #[test]
+    fn build_ffmpeg_args_applies_mp4_faststart_and_hvc1_tag() {
         let v = Path::new("v.mp4");
         let a = Path::new("a.m4a");
 
         let mp4_avc: Vec<String> =
-            build_ffmpeg_args_with_codec(v, a, Path::new("out.remuxing.mp4"), Some("avc1.640028"))
+            build_ffmpeg_args(v, a, Path::new("out.remuxing.mp4"), Some("avc1.640028"))
                 .into_iter()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
@@ -763,7 +805,7 @@ mod tests {
         assert!(!mp4_avc.contains(&"-tag:v".to_owned()));
 
         let mp4_hevc: Vec<String> =
-            build_ffmpeg_args_with_codec(v, a, Path::new("out.remuxing.mp4"), Some("hev1.1.6.L93"))
+            build_ffmpeg_args(v, a, Path::new("out.remuxing.mp4"), Some("hev1.1.6.L93"))
                 .into_iter()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
@@ -771,7 +813,7 @@ mod tests {
         assert!(mp4_hevc.windows(2).any(|w| w == ["-movflags", "+faststart"]));
 
         let mkv_hevc: Vec<String> =
-            build_ffmpeg_args_with_codec(v, a, Path::new("out.remuxing.mkv"), Some("hev1.1.6.L93"))
+            build_ffmpeg_args(v, a, Path::new("out.remuxing.mkv"), Some("hev1.1.6.L93"))
                 .into_iter()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();

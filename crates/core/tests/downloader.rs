@@ -529,7 +529,7 @@ fn build_ffmpeg_args_adds_faststart_only_for_mp4_family() {
     let v = Path::new("v.mp4");
     let a = Path::new("a.m4a");
 
-    let mp4_args = build_ffmpeg_args(v, a, Path::new("out.remuxing.mp4"));
+    let mp4_args = build_ffmpeg_args(v, a, Path::new("out.remuxing.mp4"), None);
     assert!(mp4_args.iter().any(|x| x == OsStr::new("-c")));
     assert!(mp4_args.iter().any(|x| x == OsStr::new("copy")));
     assert!(
@@ -538,7 +538,7 @@ fn build_ffmpeg_args_adds_faststart_only_for_mp4_family() {
             .any(|w| w == [OsStr::new("-movflags"), OsStr::new("+faststart")])
     );
 
-    let mkv_args = build_ffmpeg_args(v, a, Path::new("out.remuxing.mkv"));
+    let mkv_args = build_ffmpeg_args(v, a, Path::new("out.remuxing.mkv"), None);
     assert!(!mkv_args.iter().any(|x| x == OsStr::new("-movflags")));
     assert!(!mkv_args.iter().any(|x| x == OsStr::new("+faststart")));
 }

@@ -472,6 +472,8 @@ impl JobManager {
                         || gdl_res.items.iter().any(|i| i.kind == MediaKind::Image))
                 {
                     res.media_kind = MediaKind::Album;
+                    res.audio_options.clear();
+                    res.default_audio_id = None;
                     res.item_count = gdl_res.items.len();
                     upgraded_to_gallery_dl = true;
                 }
@@ -1747,6 +1749,8 @@ async fn process_and_commit_item(
 
     let mp3_title = item.title.as_deref().or(job_title.as_deref());
     let video_codec = item.primary.vcodec.as_deref();
+    let native_needs_mp4_fix = is_hevc_codec(video_codec)
+        || !is_mp4_compatible_vcodec(video_codec, &current_ext);
     let inline_crc = if used_native_ytdlp {
         if force_mp3 && current_ext != "mp3" {
             remux_notify.notify_one();
@@ -1769,7 +1773,9 @@ async fn process_and_commit_item(
             display_filename = final_name;
             local_path = final_path;
             None
-        } else if force_mp4 && (needs_strip_audio || current_ext != "mp4") {
+        } else if force_mp4
+            && (needs_strip_audio || current_ext != "mp4" || native_needs_mp4_fix)
+        {
             remux_notify.notify_one();
             let final_name = build_display_filename(&filename_stem, "mp4");
             let final_path = work_dir.join(format!("item_{idx:03}_{final_name}"));
@@ -1779,6 +1785,7 @@ async fn process_and_commit_item(
                 &final_path,
                 needs_strip_audio,
                 video_codec,
+                item.primary.acodec.as_deref(),
                 true,
                 cancel.clone(),
             )
@@ -1819,6 +1826,7 @@ async fn process_and_commit_item(
             &local_path,
             needs_strip_audio,
             video_codec,
+            item.primary.acodec.as_deref(),
             true,
             cancel.clone(),
         )

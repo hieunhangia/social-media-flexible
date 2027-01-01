@@ -362,7 +362,10 @@ pub fn is_instagram_gallery_preferred_url(url: &str) -> bool {
     };
     let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
     match refs.as_slice() {
-        ["p", _] | ["stories", _, _] => true,
+        ["p", _] => true,
+        ["stories", user] => *user != "highlights" && !user.is_empty(),
+        [user, "highlights"] => is_valid_instagram_username(user),
+        ["stories", _, _] => true,
         [user, "p", _] => !matches!(*user, "reel" | "reels" | "tv"),
         _ => false,
     }
@@ -378,7 +381,14 @@ pub fn instagram_avatar_url(url: &str) -> Option<String> {
         [username] | [username, "avatar"] => *username,
         _ => return None,
     };
-    if username.is_empty()
+    if !is_valid_instagram_username(username) {
+        return None;
+    }
+    Some(format!("https://www.instagram.com/{username}/avatar/"))
+}
+
+fn is_valid_instagram_username(username: &str) -> bool {
+    !(username.is_empty()
         || username.len() > 30
         || username.starts_with('.')
         || username.ends_with('.')
@@ -425,11 +435,7 @@ pub fn instagram_avatar_url(url: &str) -> Option<String> {
                 | "locations"
                 | "popular"
                 | "public"
-        )
-    {
-        return None;
-    }
-    Some(format!("https://www.instagram.com/{username}/avatar/"))
+        ))
 }
 
 pub fn is_facebook_photo_url(url: &str) -> bool {
@@ -456,7 +462,7 @@ pub fn is_facebook_post_url(url: &str) -> bool {
     let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
     matches!(
         refs.as_slice(),
-        [_, "posts", _]
+        [_, "posts", _, ..]
             | ["permalink.php"]
             | ["story.php"]
             | ["groups", _, "posts", _]
@@ -520,6 +526,15 @@ mod tests {
         assert!(is_instagram_gallery_preferred_url(
             "https://www.instagram.com/stories/highlights/17912345678/"
         ));
+        assert!(is_instagram_gallery_preferred_url(
+            "https://www.instagram.com/stories/nasa/"
+        ));
+        assert!(is_instagram_gallery_preferred_url(
+            "https://www.instagram.com/nasa/highlights/"
+        ));
+        assert!(!is_instagram_gallery_preferred_url(
+            "https://www.instagram.com/stories/highlights/"
+        ));
         assert!(!is_instagram_gallery_preferred_url(
             "https://www.instagram.com/reel/C8abc123/"
         ));
@@ -557,6 +572,9 @@ mod tests {
 
         assert!(is_facebook_post_url(
             "https://www.facebook.com/page/posts/123456"
+        ));
+        assert!(is_facebook_post_url(
+            "https://www.facebook.com/page/posts/slug/123456/"
         ));
         assert!(is_facebook_post_url(
             "https://www.facebook.com/permalink.php?story_fbid=1&id=2"

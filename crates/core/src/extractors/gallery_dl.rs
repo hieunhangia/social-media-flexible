@@ -39,7 +39,6 @@ const DEFAULT_GALLERY_RANGE: &str = "1-50";
 pub fn build_gallery_dl_args(source_url: &str, cookie_file: Option<&Path>) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("--dump-json"),
-        OsString::from("--no-download"),
         OsString::from("--range"),
         OsString::from(DEFAULT_GALLERY_RANGE),
     ];

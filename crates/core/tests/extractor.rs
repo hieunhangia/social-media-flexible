@@ -676,7 +676,6 @@ fn parse_gallery_dl_json_single_and_album_and_args() {
         args,
         vec![
             "--dump-json",
-            "--no-download",
             "--range",
             "1-50",
             "--cookies",
@@ -1701,7 +1700,6 @@ fn build_gallery_dl_args_supports_ephemeral_cookie_file() {
         args,
         vec![
             "--dump-json",
-            "--no-download",
             "--range",
             "1-50",
             "--cookies",
@@ -2143,6 +2141,34 @@ fn parse_ytdlp_inspect_json_lists_dedups_and_sorts_video_and_audio_options() {
         ),
         "140"
     );
+
+    for (mode, native, expected) in [
+        (smf_core::DownloadMode::VideoOnly, true, "bv*/b"),
+        (
+            smf_core::DownloadMode::VideoOnly,
+            false,
+            "bv*[protocol=https]/bv*/b",
+        ),
+        (smf_core::DownloadMode::AudioOnly, true, "ba/b"),
+        (
+            smf_core::DownloadMode::AudioOnly,
+            false,
+            "ba[protocol=https]/ba/b",
+        ),
+    ] {
+        assert_eq!(
+            smf_core::extractors::build_ytdlp_format_selector(
+                Platform::Youtube,
+                Some(&smf_core::extractors::FormatSelection {
+                    video_format_id: None,
+                    audio_format_id: None,
+                    download_mode: mode,
+                }),
+                native,
+            ),
+            expected
+        );
+    }
 }
 
 #[test]

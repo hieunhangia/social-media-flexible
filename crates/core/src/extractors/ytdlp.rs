@@ -136,11 +136,21 @@ pub fn build_ytdlp_format_selector(
                 if let Some(vid) = v {
                     return vid.to_owned();
                 }
+                return if native {
+                    "bv*/b".to_owned()
+                } else {
+                    "bv*[protocol=https]/bv*/b".to_owned()
+                };
             }
             DownloadMode::AudioOnly => {
                 if let Some(aid) = a {
                     return aid.to_owned();
                 }
+                return if native {
+                    "ba/b".to_owned()
+                } else {
+                    "ba[protocol=https]/ba/b".to_owned()
+                };
             }
             DownloadMode::Merged | DownloadMode::Auto => match (v, a) {
                 (Some(vid), Some(aid)) => return format!("{vid}+{aid}"),

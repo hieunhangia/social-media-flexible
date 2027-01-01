@@ -44,9 +44,14 @@ test("redirect constants and strict origin guards work properly", () => {
 test("detectPlatformDomain, isSupportedPlatformDomain, computeRouteKey, and formatBytesCompact", () => {
   assert.equal(detectPlatformDomain("https://www.youtube.com/watch?v=abc"), "youtube");
   assert.equal(detectPlatformDomain("https://youtu.be/abc"), "youtube");
+  assert.equal(
+    detectPlatformDomain("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"),
+    "youtube",
+  );
   assert.equal(detectPlatformDomain("https://www.facebook.com/reel/123"), "facebook");
   assert.equal(detectPlatformDomain("https://fb.watch/abc/"), "facebook");
   assert.equal(detectPlatformDomain("https://m.fb.com/watch?v=1"), "facebook");
+  assert.equal(detectPlatformDomain("https://fb.me/abc"), "facebook");
   assert.equal(detectPlatformDomain("https://www.instagram.com/p/xyz/"), "instagram");
   assert.equal(detectPlatformDomain("https://instagr.am/p/xyz/"), "instagram");
   assert.equal(detectPlatformDomain("https://www.tiktok.com/@u/video/1"), "tiktok");
@@ -54,6 +59,7 @@ test("detectPlatformDomain, isSupportedPlatformDomain, computeRouteKey, and form
   assert.equal(detectPlatformDomain("https://www.tiktokv.com/share/video/1"), "tiktok");
 
   assert.equal(detectPlatformDomain("https://evilfacebook.com/reel/123"), "unknown");
+  assert.equal(detectPlatformDomain("https://notfb.me/abc"), "unknown");
   assert.equal(detectPlatformDomain("https://notyoutube.com/watch?v=abc"), "unknown");
   assert.equal(detectPlatformDomain("https://movie.example/ep1"), "unknown");
   assert.equal(detectPlatformDomain("chrome://extensions"), "unknown");
@@ -156,6 +162,14 @@ test("matchPlatformMediaUrl strictly validates and cleans URLs across all 4 plat
     platform: "youtube",
     cleanUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
   });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.youtube.com/clip/UgkxExample?si=1"), {
+    platform: "youtube",
+    cleanUrl: "https://www.youtube.com/clip/UgkxExample",
+  });
+  assert.deepEqual(
+    matchPlatformMediaUrl("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?rel=0"),
+    { platform: "youtube", cleanUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" },
+  );
 
   // YouTube invalid / non-single-video pages
   for (const url of [
@@ -167,6 +181,7 @@ test("matchPlatformMediaUrl strictly validates and cleans URLs across all 4 plat
     "https://www.youtube.com/@channel",
     "https://www.youtube.com/channel/UC123",
     "https://www.youtube.com/shorts/",
+    "https://www.youtube.com/clip/",
     "https://www.youtube.com/watch",
     "https://www.youtube.com/watch?v=",
     "https://youtu.be/",
@@ -180,6 +195,26 @@ test("matchPlatformMediaUrl strictly validates and cleans URLs across all 4 plat
   assert.deepEqual(matchPlatformMediaUrl("https://fb.watch/abc_123/?mibextid=x"), {
     platform: "facebook",
     cleanUrl: "https://fb.watch/abc_123/",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://fb.me/abc123"), {
+    platform: "facebook",
+    cleanUrl: "https://fb.me/abc123",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://fb.me/e/xyz999"), {
+    platform: "facebook",
+    cleanUrl: "https://fb.me/e/xyz999",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/stories/123456/UzpfST123/"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/stories/123456/UzpfST123/",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/stories/somepage/"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/stories/somepage/",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/media/set/?set=a.12345&type=3"), {
+    platform: "facebook",
+    cleanUrl: "https://www.facebook.com/media/set/?set=a.12345",
   });
   assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/watch?v=123456&ref=sharing"), {
     platform: "facebook",
@@ -217,6 +252,13 @@ test("matchPlatformMediaUrl strictly validates and cleans URLs across all 4 plat
     platform: "facebook",
     cleanUrl: "https://www.facebook.com/somepage/posts/pfbid0123",
   });
+  assert.deepEqual(
+    matchPlatformMediaUrl("https://www.facebook.com/MyPage/posts/some-slug/123456789/"),
+    {
+      platform: "facebook",
+      cleanUrl: "https://www.facebook.com/MyPage/posts/some-slug/123456789",
+    },
+  );
   assert.deepEqual(matchPlatformMediaUrl("https://www.facebook.com/groups/111/posts/222/?x=1"), {
     platform: "facebook",
     cleanUrl: "https://www.facebook.com/groups/111/posts/222",
@@ -257,8 +299,11 @@ test("matchPlatformMediaUrl strictly validates and cleans URLs across all 4 plat
     "https://www.facebook.com/groups/123",
     "https://www.facebook.com/someuser",
     "https://www.facebook.com/somepage/videos/",
+    "https://www.facebook.com/stories/create",
+    "https://www.facebook.com/media/set/",
     "https://www.facebook.com/marketplace",
     "https://evilfacebook.com/reel/123",
+    "https://notfb.me/abc",
   ]) {
     assert.equal(matchPlatformMediaUrl(url), null, `expected null for ${url}`);
   }
@@ -280,6 +325,30 @@ test("matchPlatformMediaUrl strictly validates and cleans URLs across all 4 plat
     platform: "instagram",
     cleanUrl: "https://www.instagram.com/stories/someuser/123456789/",
   });
+  assert.deepEqual(
+    matchPlatformMediaUrl("https://www.instagram.com/stories/highlights/17912345678/"),
+    {
+      platform: "instagram",
+      cleanUrl: "https://www.instagram.com/stories/highlights/17912345678/",
+    },
+  );
+  assert.deepEqual(matchPlatformMediaUrl("https://www.instagram.com/stories/nasa/"), {
+    platform: "instagram",
+    cleanUrl: "https://www.instagram.com/stories/nasa/",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.instagram.com/NASA/highlights/"), {
+    platform: "instagram",
+    cleanUrl: "https://www.instagram.com/nasa/highlights/",
+  });
+  assert.equal(matchPlatformMediaUrl("https://www.instagram.com/stories/highlights/"), null);
+  assert.deepEqual(matchPlatformMediaUrl("https://www.instagram.com/nasa/?igsh=xyz"), {
+    platform: "instagram",
+    cleanUrl: "https://www.instagram.com/nasa/avatar/",
+  });
+  assert.deepEqual(matchPlatformMediaUrl("https://www.instagram.com/NASA/avatar/"), {
+    platform: "instagram",
+    cleanUrl: "https://www.instagram.com/nasa/avatar/",
+  });
   assert.deepEqual(matchPlatformMediaUrl("https://instagr.am/tv/Ct000/"), {
     platform: "instagram",
     cleanUrl: "https://www.instagram.com/tv/Ct000/",
@@ -290,8 +359,11 @@ test("matchPlatformMediaUrl strictly validates and cleans URLs across all 4 plat
     "https://www.instagram.com/",
     "https://www.instagram.com/explore/",
     "https://www.instagram.com/reels/",
+    "https://www.instagram.com/accounts/",
+    "https://www.instagram.com/settings/",
+    "https://www.instagram.com/..bad/",
+    "https://www.instagram.com/nasa/avatar/extra/",
     "https://www.instagram.com/direct/inbox/",
-    "https://www.instagram.com/username/",
     "https://www.instagram.com/username/reels/",
     "https://www.instagram.com/explore/p/Cx123/",
   ]) {
@@ -414,9 +486,11 @@ test("manifest.json satisfies MV3 toolbar-only sniffer schema with zero page ove
     "https://social-media-flexible.hieunhangia.dpdns.org/*",
     "*://*.youtube.com/*",
     "*://youtu.be/*",
+    "*://*.youtube-nocookie.com/*",
     "*://*.facebook.com/*",
     "*://*.fb.watch/*",
     "*://*.fb.com/*",
+    "*://*.fb.me/*",
     "*://*.instagram.com/*",
     "*://*.instagr.am/*",
     "*://*.tiktok.com/*",

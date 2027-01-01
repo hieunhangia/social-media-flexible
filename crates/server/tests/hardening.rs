@@ -1389,6 +1389,8 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
         .expect("inspect tt");
     assert_eq!(inspected_tt.media_kind, MediaKind::Album);
     assert_eq!(inspected_tt.item_count, 2);
+    assert!(inspected_tt.audio_options.is_empty());
+    assert!(inspected_tt.default_audio_id.is_none());
 
     let tt_job = state1
         .manager
