@@ -266,26 +266,6 @@ pub(crate) fn is_audio_ext(ext: &str) -> bool {
     AUDIO_EXTS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
-pub(crate) fn extract_known_ext_from_filename(name: &str) -> Option<String> {
-    let last_segment = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let (_, ext) = last_segment.rsplit_once('.')?;
-    let lower = ext.to_ascii_lowercase();
-    if is_known_media_ext(&lower) {
-        Some(lower)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn strip_known_ext(name: &str) -> &str {
-    if let Some((stem, ext)) = name.rsplit_once('.')
-        && is_known_media_ext(ext)
-    {
-        return stem;
-    }
-    name
-}
-
 fn is_windows_reserved_name(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),

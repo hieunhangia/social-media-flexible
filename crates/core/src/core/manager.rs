@@ -47,7 +47,6 @@ use crate::downloaders::download_manifest;
 use crate::downloaders::download_split_manifests;
 use crate::downloaders::remux_lossless;
 use crate::downloaders::remux_to_mp4;
-use crate::downloaders::safe_url_host;
 use crate::extractors::CookieItem;
 use crate::extractors::ExtractedMedia;
 use crate::extractors::ExtractedTrack;
@@ -97,8 +96,6 @@ pub struct CreateJobInput {
     pub source_url: String,
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
-    pub direct_items: Option<Vec<DirectMediaItem>>,
     #[serde(default)]
     pub referer: Option<String>,
     #[serde(default)]
@@ -325,11 +322,13 @@ impl JobManager {
 
         // Fast-path: direct media or manifest URLs
         let built = crate::url_input::build_job_input_from_url(&raw_input, None, None, None)?;
-        if let Some(items) = built.direct_items {
+        if let Some(item) =
+            crate::url_input::build_direct_item_from_url(&built.source_url, None, None)
+        {
             return Ok(build_direct_inspect_result(
                 &built.source_url,
                 built.title,
-                &items,
+                &item,
             ));
         }
 
@@ -443,17 +442,12 @@ impl JobManager {
         }
         .normalized();
 
-        let resolved_direct_items = match input.direct_items {
-            Some(items) if !items.is_empty() => Some(items),
-            _ => crate::url_input::build_direct_item_from_url(
-                &source_url,
-                input.referer.as_deref(),
-                input.origin.as_deref(),
-            )
-            .map(|item| vec![item]),
-        };
-        let (lane, pre_extracted) = if let Some(items) = resolved_direct_items {
-            let mut extracted = extract_direct(&source_url, input.title.clone(), items)?;
+        let (lane, pre_extracted) = if let Some(item) = crate::url_input::build_direct_item_from_url(
+            &source_url,
+            input.referer.as_deref(),
+            input.origin.as_deref(),
+        ) {
+            let mut extracted = extract_direct(&source_url, input.title.clone(), item)?;
             apply_selection_to_direct_extraction(&mut extracted, &selection);
             (JobLane::Direct, Some(extracted))
         } else {
@@ -1446,141 +1440,6 @@ async fn process_and_commit_item(
                 local_path = new_path;
                 None
             }
-            Err(err)
-                if lane == JobLane::Direct
-                    && platform == Platform::Tiktok
-                    && total_items == 1
-                    && !cancel.is_canceled()
-                    && is_http_403_error(&err)
-                    && !is_tiktok_media_cdn_url(&source_url) =>
-            {
-                tracing::warn!(
-                    job_id = %job_id,
-                    %err,
-                    "Direct-lane TikTok URL returned HTTP 403 (missing session cookie); re-extracting via yt-dlp"
-                );
-                cleanup_item_partials(&work_dir, &short_id, idx, &download_path, &item).await;
-                atomics.downloaded.store(0, Ordering::Relaxed);
-                atomics.total.store(0, Ordering::Relaxed);
-                atomics.speed.store(0, Ordering::Relaxed);
-
-                let re_extracted = extract_with_ytdlp(
-                    &inner.config.ytdlp_path,
-                    &inner.config.deno_path,
-                    &source_url,
-                    None,
-                    &inner.config.ytdlp,
-                    Some(inner.downloader.transport()),
-                    cancel.clone(),
-                )
-                .await;
-
-                let mut fresh = match re_extracted {
-                    Ok(res) => res,
-                    Err(re_err) => {
-                        if matches!(re_err, AppError::Canceled(_)) {
-                            return Err((re_err, false));
-                        }
-                        if re_err.to_string().contains("failed to spawn") {
-                            return Err((err, false));
-                        }
-                        return Err((re_err, false));
-                    }
-                };
-
-                let Some(fresh_item) = fresh.items.drain(..).next() else {
-                    return Err((err, false));
-                };
-
-                display_filename = build_display_filename(&filename_stem, &fresh_item.output_ext);
-                local_path = work_dir.join(format!("item_{idx:03}_{display_filename}"));
-
-                if fresh_item.requires_ytdlp_downloader {
-                    used_native_ytdlp = true;
-                    let (new_name, new_path) = run_ytdlp_native_for_item(
-                        &inner,
-                        &source_url,
-                        &work_dir,
-                        idx,
-                        &filename_stem,
-                        &fresh_item.output_ext,
-                        None,
-                        selection.as_ref(),
-                        Arc::clone(&atomics),
-                        Arc::clone(&remux_notify),
-                        &cancel,
-                    )
-                    .await
-                    .map_err(|e| (e, false))?;
-                    display_filename = new_name;
-                    local_path = new_path;
-                    None
-                } else {
-                    let retry_res = if fresh_item.audio.is_some() {
-                        download_and_remux_item(
-                            &inner,
-                            &work_dir,
-                            &short_id,
-                            idx,
-                            fresh_item.clone(),
-                            &local_path,
-                            force_mp4,
-                            resumable,
-                            Arc::clone(&atomics),
-                            Arc::clone(&remux_notify),
-                            &cancel,
-                        )
-                        .await
-                        .map(|()| None)
-                    } else {
-                        download_single_item(
-                            &inner,
-                            fresh_item.clone(),
-                            &local_path,
-                            want_inline_crc,
-                            resumable,
-                            Arc::clone(&atomics),
-                            Arc::clone(&remux_notify),
-                            &cancel,
-                        )
-                        .await
-                    };
-
-                    match retry_res {
-                        Ok(crc) => crc,
-                        Err(retry_err)
-                            if !cancel.is_canceled() && is_http_403_error(&retry_err) =>
-                        {
-                            cleanup_item_partials(&work_dir, &short_id, idx, &local_path, &fresh_item)
-                                .await;
-                            atomics.downloaded.store(0, Ordering::Relaxed);
-                            atomics.total.store(0, Ordering::Relaxed);
-                            atomics.speed.store(0, Ordering::Relaxed);
-
-                            used_native_ytdlp = true;
-                            let (new_name, new_path) = run_ytdlp_native_for_item(
-                                &inner,
-                                &source_url,
-                                &work_dir,
-                                idx,
-                                &filename_stem,
-                                &fresh_item.output_ext,
-                                None,
-                                selection.as_ref(),
-                                Arc::clone(&atomics),
-                                Arc::clone(&remux_notify),
-                                &cancel,
-                            )
-                            .await
-                            .map_err(|e| (e, false))?;
-                            display_filename = new_name;
-                            local_path = new_path;
-                            None
-                        }
-                        Err(retry_err) => return Err((retry_err, false)),
-                    }
-                }
-            }
             Err(err) => return Err((err, false)),
         }
     };
@@ -2056,14 +1915,6 @@ fn is_http_403_error(err: &AppError) -> bool {
     lower.contains("403") || lower.contains("forbidden")
 }
 
-fn is_tiktok_media_cdn_url(url: &str) -> bool {
-    let host = safe_url_host(url).to_ascii_lowercase();
-    host.contains("webapp-prime")
-        || host.contains("tiktokcdn")
-        || host.contains("muscdn")
-        || host.contains("byteoversea")
-}
-
 async fn cleanup_item_partials(
     work_dir: &Path,
     short_id: &str,
@@ -2517,104 +2368,70 @@ fn load_inspect_cache(
 fn build_direct_inspect_result(
     source_url: &str,
     title: Option<String>,
-    items: &[DirectMediaItem],
+    item: &DirectMediaItem,
 ) -> InspectResult {
     let platform = detect_platform(source_url);
-    let item_count = items.len();
     let mut video_options = Vec::new();
     let mut audio_options = Vec::new();
 
-    if item_count == 1 {
-        let item = &items[0];
-        let is_manifest = item.delivery == TrackDelivery::ManifestFfmpeg;
-        let inferred_ext = crate::extractors::types::infer_extension_from_url(
-            &item.url,
-            item.media_kind,
-        );
-        match item.media_kind {
-            MediaKind::Audio => {
-                audio_options.push(FormatOption {
-                    id: "direct_audio_0".to_owned(),
-                    label: "Audio".to_owned(),
-                    ext: if is_manifest {
-                        "m4a".to_owned()
-                    } else {
-                        inferred_ext
-                    },
-                    height: None,
-                    width: None,
-                    fps: None,
-                    vcodec: None,
-                    acodec: None,
-                    tbr_kbps: None,
-                    abr_kbps: None,
-                    filesize_bytes: None,
-                    has_video: false,
-                    has_audio: true,
-                    protocol: Some(if is_manifest { "manifest" } else { "https" }.to_owned()),
-                    note: None,
-                    language: None,
-                    is_direct_fallback: true,
-                });
-            }
-            MediaKind::Image => {}
-            _ => {
-                let has_sep_audio = item.audio_url.is_some();
-                video_options.push(FormatOption {
-                    id: "direct_video_0".to_owned(),
-                    label: "Video".to_owned(),
-                    ext: if is_manifest {
-                        "mp4".to_owned()
-                    } else {
-                        inferred_ext
-                    },
-                    height: None,
-                    width: None,
-                    fps: None,
-                    vcodec: None,
-                    acodec: None,
-                    tbr_kbps: None,
-                    abr_kbps: None,
-                    filesize_bytes: None,
-                    has_video: true,
-                    has_audio: !has_sep_audio,
-                    protocol: Some(if is_manifest { "manifest" } else { "https" }.to_owned()),
-                    note: None,
-                    language: None,
-                    is_direct_fallback: true,
-                });
-                if let Some(ref audio_url) = item.audio_url {
-                    let a_ext = crate::extractors::types::infer_extension_from_url(
-                        audio_url,
-                        MediaKind::Audio,
-                    );
-                    audio_options.push(FormatOption {
-                        id: "direct_audio_0".to_owned(),
-                        label: "Audio".to_owned(),
-                        ext: a_ext,
-                        height: None,
-                        width: None,
-                        fps: None,
-                        vcodec: None,
-                        acodec: None,
-                        tbr_kbps: None,
-                        abr_kbps: None,
-                        filesize_bytes: None,
-                        has_video: false,
-                        has_audio: true,
-                        protocol: Some(if is_manifest { "manifest" } else { "https" }.to_owned()),
-                        note: None,
-                        language: None,
-                        is_direct_fallback: true,
-                    });
-                }
-            }
+    let is_manifest = item.delivery == TrackDelivery::ManifestFfmpeg;
+    let inferred_ext =
+        crate::extractors::types::infer_extension_from_url(&item.url, item.media_kind);
+    match item.media_kind {
+        MediaKind::Audio => {
+            audio_options.push(FormatOption {
+                id: "direct_audio_0".to_owned(),
+                label: "Audio".to_owned(),
+                ext: if is_manifest {
+                    "m4a".to_owned()
+                } else {
+                    inferred_ext
+                },
+                height: None,
+                width: None,
+                fps: None,
+                vcodec: None,
+                acodec: None,
+                tbr_kbps: None,
+                abr_kbps: None,
+                filesize_bytes: None,
+                has_video: false,
+                has_audio: true,
+                protocol: Some(if is_manifest { "manifest" } else { "https" }.to_owned()),
+                note: None,
+                language: None,
+                is_direct_fallback: true,
+            });
+        }
+        MediaKind::Image => {}
+        _ => {
+            video_options.push(FormatOption {
+                id: "direct_video_0".to_owned(),
+                label: "Video".to_owned(),
+                ext: if is_manifest {
+                    "mp4".to_owned()
+                } else {
+                    inferred_ext
+                },
+                height: None,
+                width: None,
+                fps: None,
+                vcodec: None,
+                acodec: None,
+                tbr_kbps: None,
+                abr_kbps: None,
+                filesize_bytes: None,
+                has_video: true,
+                has_audio: true,
+                protocol: Some(if is_manifest { "manifest" } else { "https" }.to_owned()),
+                note: None,
+                language: None,
+                is_direct_fallback: true,
+            });
         }
     }
 
-    let media_kind = if item_count > 1 {
-        MediaKind::Album
-    } else if !video_options.is_empty() {
+    let media_kind = if !video_options.is_empty() {
         MediaKind::Video
     } else if !audio_options.is_empty() {
         MediaKind::Audio
@@ -2636,7 +2453,7 @@ fn build_direct_inspect_result(
         audio_options,
         default_video_id,
         default_audio_id,
-        item_count,
+        item_count: 1,
     }
 }
 
@@ -2647,19 +2464,13 @@ fn apply_selection_to_direct_extraction(res: &mut ExtractionResult, selection: &
     let item = &mut res.items[0];
     match selection.download_mode {
         DownloadMode::VideoOnly => {
-            if item.audio.take().is_none() && item.kind == MediaKind::Video {
-                item.strip_audio = true;
-            }
             if item.kind == MediaKind::Video {
+                item.strip_audio = true;
                 item.output_ext = "mp4".to_owned();
             }
         }
         DownloadMode::AudioOnly => {
-            if let Some(audio) = item.audio.take() {
-                item.primary = audio;
-                item.kind = MediaKind::Audio;
-                res.media_kind = MediaKind::Audio;
-            }
+            res.media_kind = MediaKind::Audio;
             item.output_ext = "mp3".to_owned();
         }
         DownloadMode::Merged => {

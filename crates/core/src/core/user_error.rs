@@ -1005,10 +1005,10 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
         },
         UserErrorKind::TiktokPrivateOrLogin => match surface {
             ClientSurface::Web => {
-                "Nội dung TikTok này ở chế độ riêng tư hoặc yêu cầu đăng nhập/xác minh. Hãy dùng extension bắt trực tiếp hoặc thử lại bằng ứng dụng trên máy."
+                "Nội dung TikTok này ở chế độ riêng tư hoặc yêu cầu đăng nhập/xác minh. Hãy sao chép cookie từ extension và dán vào hộp thoại hoặc thử lại bằng ứng dụng trên máy."
             }
             ClientSurface::Desktop => {
-                "Nội dung TikTok này ở chế độ riêng tư hoặc yêu cầu đăng nhập/xác minh. Hãy sao chép cookie từ extension dán vào Cài đặt hoặc dùng extension để bắt trực tiếp."
+                "Nội dung TikTok này ở chế độ riêng tư hoặc yêu cầu đăng nhập/xác minh. Hãy sao chép cookie từ extension dán vào Cài đặt rồi thử lại."
             }
         },
         UserErrorKind::TiktokUnavailable => match surface {
@@ -1021,7 +1021,7 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
         },
         UserErrorKind::FacebookPrivateOrLogin => match surface {
             ClientSurface::Web => {
-                "Nội dung Facebook này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập. Hãy dùng extension trình duyệt để bắt trực tiếp."
+                "Nội dung Facebook này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập. Hãy sao chép cookie từ extension và dán vào hộp thoại để tiếp tục tải."
             }
             ClientSurface::Desktop => {
                 "Nội dung Facebook này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập. Hãy sao chép cookie từ extension dán vào Cài đặt."
@@ -1032,7 +1032,7 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
         }
         UserErrorKind::InstagramLoginOrRateLimit => match surface {
             ClientSurface::Web => {
-                "Instagram đang yêu cầu đăng nhập hoặc tạm giới hạn truy cập từ máy chủ. Hãy thử lại sau ít phút hoặc dùng extension trình duyệt để bắt trực tiếp."
+                "Instagram đang yêu cầu đăng nhập hoặc tạm giới hạn truy cập từ máy chủ. Hãy sao chép cookie từ extension dán vào hộp thoại hoặc thử lại sau ít phút."
             }
             ClientSurface::Desktop => {
                 "Instagram đang yêu cầu đăng nhập hoặc tạm giới hạn truy cập. Hãy sao chép cookie từ extension dán vào Cài đặt hoặc thử lại sau."

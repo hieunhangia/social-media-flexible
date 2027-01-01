@@ -170,13 +170,10 @@ pub enum DownloadMode {
     AudioOnly,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectMediaItem {
     pub url: String,
-    pub audio_url: Option<String>,
-    pub filename_hint: Option<String>,
     pub media_kind: MediaKind,
-    #[serde(default)]
     pub delivery: TrackDelivery,
     pub headers: HashMap<String, String>,
 }

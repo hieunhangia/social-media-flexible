@@ -8,83 +8,42 @@ use smf_core::url_input::{build_direct_item_from_url, build_job_input_from_url};
 use uuid::Uuid;
 
 #[test]
-fn build_job_input_from_url_classifies_direct_manifest_and_page_urls() {
+fn build_job_input_from_url_validates_and_cleans_optional_headers() {
     let hls = build_job_input_from_url(
         "https://cdn.example.com/live/master.m3u8?tok=1#top",
-        None,
+        Some("  Stream Title  ".to_owned()),
         Some("https://example.com/watch".to_owned()),
         Some("https://example.com".to_owned()),
     )
     .expect("hls");
+    assert_eq!(
+        hls.source_url,
+        "https://cdn.example.com/live/master.m3u8?tok=1#top"
+    );
+    assert_eq!(hls.title.as_deref(), Some("Stream Title"));
     assert_eq!(hls.referer.as_deref(), Some("https://example.com/watch"));
     assert_eq!(hls.origin.as_deref(), Some("https://example.com"));
-    let hls_items = hls.direct_items.expect("direct hls");
-    assert_eq!(hls_items[0].delivery, TrackDelivery::ManifestFfmpeg);
-    assert_eq!(hls_items[0].media_kind, MediaKind::Video);
-    assert_eq!(
-        hls_items[0].headers.get("Referer").map(String::as_str),
-        Some("https://example.com/watch")
-    );
-    assert_eq!(
-        hls_items[0].headers.get("Origin").map(String::as_str),
-        Some("https://example.com")
-    );
 
-    let mpd = build_job_input_from_url(
+    let blank_title = build_job_input_from_url(
         "https://cdn.example.com/live/manifest.mpd?sig=2",
-        Some("DASH Stream".to_owned()),
+        Some("   ".to_owned()),
         None,
         None,
     )
     .expect("mpd");
-    assert_eq!(mpd.title.as_deref(), Some("DASH Stream"));
-    let mpd_items = mpd.direct_items.expect("direct mpd");
-    assert_eq!(mpd_items[0].delivery, TrackDelivery::ManifestFfmpeg);
-    assert_eq!(mpd_items[0].media_kind, MediaKind::Video);
-    assert!(mpd_items[0].headers.is_empty());
+    assert!(blank_title.title.is_none());
+    assert!(blank_title.referer.is_none());
+    assert!(blank_title.origin.is_none());
 
-    let mp4 = build_job_input_from_url(
+    let unsafe_headers = build_job_input_from_url(
         "https://cdn.example.com/v/clip.mp4?sig=abc",
         None,
         Some("javascript:alert(1)".to_owned()),
-        Some("   ".to_owned()),
+        Some("ftp://invalid".to_owned()),
     )
     .expect("mp4");
-    assert!(mp4.referer.is_none());
-    assert!(mp4.origin.is_none());
-    let mp4_items = mp4.direct_items.expect("direct mp4");
-    assert_eq!(mp4_items[0].delivery, TrackDelivery::DirectHttp);
-    assert_eq!(mp4_items[0].media_kind, MediaKind::Video);
-    assert!(mp4_items[0].headers.is_empty());
-
-    let audio = build_job_input_from_url(
-        "https://cdn.example.com/a/track.m4a",
-        None,
-        Some("ftp://invalid".to_owned()),
-        None,
-    )
-    .expect("audio");
-    let audio_items = audio.direct_items.expect("direct audio");
-    assert_eq!(audio_items[0].delivery, TrackDelivery::DirectHttp);
-    assert_eq!(audio_items[0].media_kind, MediaKind::Audio);
-    assert!(audio_items[0].headers.is_empty());
-
-    let image = build_job_input_from_url("https://cdn.example.com/i/photo.webp", None, None, None)
-        .expect("image");
-    let image_items = image.direct_items.expect("direct image");
-    assert_eq!(image_items[0].delivery, TrackDelivery::DirectHttp);
-    assert_eq!(image_items[0].media_kind, MediaKind::Image);
-
-    let page = build_job_input_from_url(
-        "https://www.tiktok.com/@user/video/123",
-        None,
-        Some("https://www.tiktok.com".to_owned()),
-        Some("https://www.tiktok.com".to_owned()),
-    )
-    .expect("page");
-    assert!(page.direct_items.is_none());
-    assert_eq!(page.referer.as_deref(), Some("https://www.tiktok.com"));
-    assert_eq!(page.origin.as_deref(), Some("https://www.tiktok.com"));
+    assert!(unsafe_headers.referer.is_none());
+    assert!(unsafe_headers.origin.is_none());
 
     assert!(matches!(
         build_job_input_from_url("   ", None, None, None),
@@ -122,12 +81,34 @@ fn build_direct_item_from_url_filters_headers_and_extensions() {
         Some("https://example.com")
     );
 
+    let mpd = build_direct_item_from_url(
+        "https://cdn.example.com/live/manifest.mpd?sig=2",
+        None,
+        None,
+    )
+    .expect("mpd item");
+    assert_eq!(mpd.delivery, TrackDelivery::ManifestFfmpeg);
+    assert_eq!(mpd.media_kind, MediaKind::Video);
+    assert!(mpd.headers.is_empty());
+
+    let audio = build_direct_item_from_url("https://cdn.example.com/a/track.m4a", None, None)
+        .expect("audio item");
+    assert_eq!(audio.delivery, TrackDelivery::DirectHttp);
+    assert_eq!(audio.media_kind, MediaKind::Audio);
+
+    let image = build_direct_item_from_url("https://cdn.example.com/i/photo.webp", None, None)
+        .expect("image item");
+    assert_eq!(image.delivery, TrackDelivery::DirectHttp);
+    assert_eq!(image.media_kind, MediaKind::Image);
+
     let stripped = build_direct_item_from_url(
         "https://cdn.example.com/v/file.mp4",
         Some("javascript:alert(1)"),
         Some("ftp://example.com"),
     )
     .expect("mp4 item");
+    assert_eq!(stripped.delivery, TrackDelivery::DirectHttp);
+    assert_eq!(stripped.media_kind, MediaKind::Video);
     assert!(stripped.headers.is_empty());
 }
 

@@ -14,7 +14,6 @@ use smf_core::core::error::AppError;
 use smf_core::core::manager::CreateJobInput;
 use smf_core::core::manager::JobEvent;
 use smf_core::core::manager::cleanup_temp_dir;
-use smf_core::core::models::DirectMediaItem;
 use smf_core::core::models::JobLane;
 use smf_core::core::models::JobPatch;
 use smf_core::core::models::JobStatus;
@@ -22,7 +21,6 @@ use smf_core::core::models::MediaKind;
 use smf_core::core::models::NewJobRecord;
 use smf_core::core::models::Platform;
 use smf_core::core::models::StoredFile;
-use smf_core::core::models::TrackDelivery;
 use smf_core::core::models::now_epoch_ms;
 use smf_core::core::retention::calculate_storage_usage;
 use smf_core::core::retention::prune_storage;
@@ -337,16 +335,8 @@ async fn shutdown_cancels_inflight_download_and_cleans_temp_dir() {
     let job = state
         .manager
         .submit_job(CreateJobInput {
-            source_url: "https://www.facebook.com/watch/?v=123".to_string(),
+            source_url: format!("{base_url}/slow.mp4"),
             title: Some("slow_shutdown".to_string()),
-            direct_items: Some(vec![DirectMediaItem {
-                url: format!("{base_url}/slow.mp4"),
-                audio_url: None,
-                headers: std::collections::HashMap::new(),
-                filename_hint: Some("slow.mp4".to_string()),
-                media_kind: MediaKind::Video,
-                delivery: TrackDelivery::DirectHttp,
-            }]),
             referer: None,
             origin: None,
             cookies: None,
@@ -429,7 +419,6 @@ async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
         .submit_job(CreateJobInput {
             source_url: "https://www.tiktok.com/@user/video/42".to_string(),
             title: None,
-            direct_items: None,
             referer: None,
             origin: None,
             cookies: None,
@@ -911,7 +900,6 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
         .submit_job(CreateJobInput {
             source_url: "https://www.youtube.com/watch?v=wait1".to_owned(),
             title: None,
-            direct_items: None,
             referer: None,
             origin: None,
             cookies: None,
@@ -968,7 +956,6 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
         .submit_job(CreateJobInput {
             source_url: "https://youtu.be/fb403".to_owned(),
             title: None,
-            direct_items: None,
             referer: None,
             origin: None,
             cookies: None,
@@ -1029,7 +1016,6 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
         .submit_job(CreateJobInput {
             source_url: "https://www.youtube.com/watch?v=bot".to_owned(),
             title: None,
-            direct_items: None,
             referer: None,
             origin: None,
             cookies: None,
@@ -1154,7 +1140,6 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
         .submit_job(CreateJobInput {
             source_url: "https://www.tiktok.com/@u/video/111".to_owned(),
             title: None,
-            direct_items: None,
             referer: None,
             origin: None,
             cookies: None,
@@ -1207,7 +1192,6 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
         .submit_job(CreateJobInput {
             source_url: "https://www.tiktok.com/@u/video/222".to_owned(),
             title: None,
-            direct_items: None,
             referer: None,
             origin: None,
             cookies: None,
@@ -1223,35 +1207,7 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
     assert_eq!(done2.output_files[0].filename, "TT_Fallback.mp4");
     assert!(storage2.contains_key(&done2.output_files[0].storage_key));
 
-    // 3. Direct-lane TikTok 403 -> automatic re-extract via yt-dlp + decoded Cookie succeeds
-    let job3 = state1
-        .manager
-        .submit_job(CreateJobInput {
-            source_url: "https://www.tiktok.com/@u/video/333".to_owned(),
-            title: Some("TT Direct Recovered".to_owned()),
-            direct_items: Some(vec![DirectMediaItem {
-                url: format!("http://{addr}/forbid.mp4"),
-                audio_url: None,
-                filename_hint: Some("tt_direct.mp4".to_owned()),
-                media_kind: MediaKind::Video,
-                delivery: TrackDelivery::DirectHttp,
-                headers: std::collections::HashMap::new(),
-            }]),
-            referer: None,
-            origin: None,
-            cookies: None,
-            video_format_id: None,
-            audio_format_id: None,
-            download_mode: None,
-        })
-        .await
-        .expect("submit tt direct job");
-    let done3 = wait_terminal(&state1.manager, job3.id).await;
-    assert_eq!(done3.status, JobStatus::Completed, "err={:?}", done3.error_message);
-    assert_eq!(done3.output_files.len(), 1);
-    assert!(storage1.contains_key(&done3.output_files[0].storage_key));
-
-    // 4. TikTok /video/ slideshow audio-only -> opportunistic gallery-dl upgrade to image album
+    // 3. TikTok /video/ slideshow audio-only -> opportunistic gallery-dl upgrade to image album
     let yt_audio = dir.path().join("tt-audio.sh");
     let gdl_slides = dir.path().join("gdl-slides.sh");
     std::fs::write(
@@ -1301,7 +1257,6 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
         .submit_job(CreateJobInput {
             source_url: "https://www.tiktok.com/@u/video/444".to_owned(),
             title: None,
-            direct_items: None,
             referer: None,
             origin: None,
             cookies: None,

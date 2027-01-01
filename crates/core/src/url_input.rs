@@ -53,8 +53,6 @@ pub fn build_direct_item_from_url(
 
     Some(DirectMediaItem {
         url: trimmed.to_owned(),
-        audio_url: None,
-        filename_hint: None,
         media_kind,
         delivery,
         headers,
@@ -84,17 +82,9 @@ pub fn build_job_input_from_url(
     let cleaned_referer = clean_http_header_value(referer.as_deref());
     let cleaned_origin = clean_http_header_value(origin.as_deref());
 
-    let direct_items = build_direct_item_from_url(
-        trimmed,
-        cleaned_referer.as_deref(),
-        cleaned_origin.as_deref(),
-    )
-    .map(|item| vec![item]);
-
     Ok(CreateJobInput {
         source_url: trimmed.to_owned(),
         title: cleaned_title,
-        direct_items,
         referer: cleaned_referer,
         origin: cleaned_origin,
         cookies: None,

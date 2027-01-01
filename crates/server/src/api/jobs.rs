@@ -24,7 +24,6 @@ use crate::zip_stream::stream_zip_archive_from_storage;
 use smf_core::core::error::AppError;
 use smf_core::core::manager::CreateJobInput;
 use smf_core::core::manager::InspectInput;
-use smf_core::core::models::DirectMediaItem;
 use smf_core::core::models::DownloadMode;
 use smf_core::core::models::Job;
 use smf_core::core::models::JobStatus;
@@ -48,8 +47,6 @@ pub struct CreateJobRequest {
     pub source_url: String,
     #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
-    pub direct_items: Option<Vec<DirectMediaItem>>,
     #[serde(default)]
     pub referer: Option<String>,
     #[serde(default)]
@@ -162,7 +159,6 @@ pub async fn create_job(
     let input = CreateJobInput {
         source_url: req.source_url,
         title: req.title,
-        direct_items: req.direct_items,
         referer: req.referer,
         origin: req.origin,
         cookies,

@@ -185,149 +185,128 @@ fn ephemeral_cookie_file_is_removed_on_drop() {
 }
 
 #[test]
-fn extract_direct_handles_single_split_album_and_validation() {
-    // Empty items -> BadRequest
-    let err = extract_direct("https://www.facebook.com/p/1", None, vec![]).unwrap_err();
-    assert!(matches!(err, AppError::BadRequest(_)));
-
+fn extract_direct_handles_single_media_and_validation() {
     // Invalid URL -> BadRequest
     let bad_item = DirectMediaItem {
         url: "javascript:alert(1)".to_owned(),
-        audio_url: None,
-        filename_hint: None,
         media_kind: MediaKind::Image,
         delivery: TrackDelivery::DirectHttp,
         headers: HashMap::new(),
     };
-    let err = extract_direct("https://www.instagram.com/p/1", None, vec![bad_item]).unwrap_err();
+    let err = extract_direct("https://www.instagram.com/p/1", None, bad_item).unwrap_err();
     assert!(matches!(err, AppError::BadRequest(_)));
 
-    // Single image with filename_hint extension override
+    // Single image with explicit title
     let img_item = DirectMediaItem {
-        url: "https://cdn.fbcdn.net/photo?id=1".to_owned(),
-        audio_url: None,
-        filename_hint: Some("cover_photo.png".to_owned()),
+        url: "https://cdn.fbcdn.net/photo.png?id=1".to_owned(),
         media_kind: MediaKind::Image,
         delivery: TrackDelivery::DirectHttp,
         headers: HashMap::from([("Referer".to_owned(), "https://www.facebook.com/".to_owned())]),
     };
     let res = extract_direct(
         "https://www.facebook.com/p/1",
-        Some("Post".to_owned()),
-        vec![img_item],
+        Some("Cover Photo".to_owned()),
+        img_item,
     )
     .expect("single image");
     assert_eq!(res.platform, Platform::Facebook);
     assert_eq!(res.lane, JobLane::Direct);
     assert_eq!(res.media_kind, MediaKind::Image);
     assert_eq!(res.items.len(), 1);
-    assert_eq!(res.items[0].filename_stem, "cover_photo");
+    assert_eq!(res.items[0].filename_stem, "Cover_Photo");
     assert_eq!(res.items[0].output_ext, "png");
     assert_eq!(res.items[0].audio, None);
+    assert_eq!(
+        res.items[0]
+            .primary
+            .headers
+            .get("Referer")
+            .map(String::as_str),
+        Some("https://www.facebook.com/")
+    );
 
-    // Split video+audio mp4+m4a -> mp4
-    let split_mp4 = DirectMediaItem {
+    // Single video without title defaults to "media"
+    let video_item = DirectMediaItem {
         url: "https://cdn.example.com/v.mp4".to_owned(),
-        audio_url: Some("https://cdn.example.com/a.m4a".to_owned()),
-        filename_hint: None,
         media_kind: MediaKind::Video,
         delivery: TrackDelivery::DirectHttp,
         headers: HashMap::new(),
     };
-    let res_mp4 = extract_direct(
+    let res_video = extract_direct(
         "https://www.tiktok.com/@u/video/1",
-        Some("Clip".to_owned()),
-        vec![split_mp4],
+        Some("   ".to_owned()),
+        video_item,
     )
-    .expect("split mp4");
-    assert_eq!(res_mp4.platform, Platform::Tiktok);
-    assert_eq!(res_mp4.items[0].output_ext, "mp4");
-    assert!(res_mp4.items[0].audio.is_some());
+    .expect("single video");
+    assert_eq!(res_video.platform, Platform::Tiktok);
+    assert_eq!(res_video.media_kind, MediaKind::Video);
+    assert_eq!(res_video.items[0].filename_stem, "media");
+    assert_eq!(res_video.items[0].output_ext, "mp4");
+    assert_eq!(res_video.items[0].audio, None);
 
-    // Split video+audio webm+opus -> mkv
-    let split_mkv = DirectMediaItem {
-        url: "https://cdn.example.com/v.webm".to_owned(),
-        audio_url: Some("https://cdn.example.com/a.opus".to_owned()),
-        filename_hint: None,
-        media_kind: MediaKind::Video,
+    // Single audio item
+    let audio_item = DirectMediaItem {
+        url: "https://cdn.example.com/track.m4a".to_owned(),
+        media_kind: MediaKind::Audio,
         delivery: TrackDelivery::DirectHttp,
         headers: HashMap::new(),
     };
-    let res_mkv = extract_direct("https://www.facebook.com/reel/1", None, vec![split_mkv])
-        .expect("split mkv");
-    assert_eq!(res_mkv.items[0].output_ext, "mkv");
-
-    // Multi-item album numbering when no per-item filename_hint
-    let album_items = vec![
-        DirectMediaItem {
-            url: "https://cdn.example.com/1.jpg".to_owned(),
-            audio_url: None,
-            filename_hint: None,
-            media_kind: MediaKind::Image,
-            delivery: TrackDelivery::DirectHttp,
-            headers: HashMap::new(),
-        },
-        DirectMediaItem {
-            url: "https://cdn.example.com/2.jpg".to_owned(),
-            audio_url: None,
-            filename_hint: None,
-            media_kind: MediaKind::Image,
-            delivery: TrackDelivery::DirectHttp,
-            headers: HashMap::new(),
-        },
-    ];
-    let album = extract_direct(
-        "https://www.instagram.com/p/abc/",
-        Some("My Album".to_owned()),
-        album_items,
-    )
-    .expect("album");
-    assert_eq!(album.media_kind, MediaKind::Album);
-    assert_eq!(album.items[0].filename_stem, "My_Album_01");
-    assert_eq!(album.items[1].filename_stem, "My_Album_02");
+    let res_audio = extract_direct("https://cdn.example.com/track.m4a", None, audio_item)
+        .expect("single audio");
+    assert_eq!(res_audio.media_kind, MediaKind::Audio);
+    assert_eq!(res_audio.items[0].filename_stem, "media");
+    assert_eq!(res_audio.items[0].output_ext, "m4a");
+    assert_eq!(res_audio.items[0].primary.delivery, TrackDelivery::DirectHttp);
 }
 
 #[test]
 fn extract_direct_routes_hls_and_dash_manifests_to_ffmpeg() {
     let hls_by_ext = DirectMediaItem {
         url: "https://cdn.example.com/live/master.m3u8?token=abc".to_owned(),
-        audio_url: None,
-        filename_hint: None,
         media_kind: MediaKind::Video,
         delivery: TrackDelivery::DirectHttp,
         headers: HashMap::from([("Referer".to_owned(), "https://example.com/".to_owned())]),
     };
-    let res_hls = extract_direct("https://example.com/watch", Some("Stream".to_owned()), vec![hls_by_ext])
-        .expect("hls direct");
-    assert_eq!(res_hls.items[0].primary.delivery, TrackDelivery::ManifestFfmpeg);
+    let res_hls = extract_direct(
+        "https://example.com/watch",
+        Some("Stream".to_owned()),
+        hls_by_ext,
+    )
+    .expect("hls direct");
+    assert_eq!(
+        res_hls.items[0].primary.delivery,
+        TrackDelivery::ManifestFfmpeg
+    );
     assert_eq!(res_hls.items[0].output_ext, "mp4");
     assert_eq!(res_hls.items[0].audio, None);
 
     let dash_by_flag = DirectMediaItem {
         url: "https://cdn.example.com/stream/playlist?id=1".to_owned(),
-        audio_url: None,
-        filename_hint: None,
         media_kind: MediaKind::Video,
         delivery: TrackDelivery::ManifestFfmpeg,
         headers: HashMap::new(),
     };
-    let res_dash = extract_direct("https://example.com/watch", None, vec![dash_by_flag])
+    let res_dash = extract_direct("https://example.com/watch", None, dash_by_flag)
         .expect("dash flag");
-    assert_eq!(res_dash.items[0].primary.delivery, TrackDelivery::ManifestFfmpeg);
+    assert_eq!(
+        res_dash.items[0].primary.delivery,
+        TrackDelivery::ManifestFfmpeg
+    );
     assert_eq!(res_dash.items[0].output_ext, "mp4");
 
     let audio_hls = DirectMediaItem {
         url: "https://cdn.example.com/audio/stream.m3u8".to_owned(),
-        audio_url: None,
-        filename_hint: None,
         media_kind: MediaKind::Audio,
         delivery: TrackDelivery::ManifestFfmpeg,
         headers: HashMap::new(),
     };
-    let res_audio = extract_direct("https://example.com/listen", None, vec![audio_hls])
+    let res_audio = extract_direct("https://example.com/listen", None, audio_hls)
         .expect("audio hls");
     assert_eq!(res_audio.items[0].kind, MediaKind::Audio);
-    assert_eq!(res_audio.items[0].primary.delivery, TrackDelivery::ManifestFfmpeg);
+    assert_eq!(
+        res_audio.items[0].primary.delivery,
+        TrackDelivery::ManifestFfmpeg
+    );
     assert_eq!(res_audio.items[0].output_ext, "m4a");
 }
 

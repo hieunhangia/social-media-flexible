@@ -343,29 +343,22 @@ async fn direct_single_skips_crc32_and_album_commits_atomically_with_lazy_zip() 
     let mut rx = env.state.manager.subscribe();
 
     let payload = json!({
-        "source_url": "https://www.instagram.com/p/abc/",
-        "title": "Single Photo",
-        "direct_items": [{
-            "url": format!("{base_url}/photo.jpg"),
-            "audio_url": null,
-            "filename_hint": "photo.jpg",
-            "media_kind": "image",
-            "headers": {}
-        }]
+        "source_url": format!("{base_url}/photo.jpg"),
+        "title": "Single Photo"
     });
 
     let (status, json) = send_json(&env.app, Method::POST, "/api/jobs", Some(payload)).await;
     assert_eq!(status, StatusCode::CREATED);
     let created: Job = serde_json::from_value(json).expect("created job");
     assert_eq!(created.lane, JobLane::Direct);
-    assert_eq!(created.platform, Platform::Instagram);
+    assert_eq!(created.media_kind, MediaKind::Image);
 
     let completed = poll_until_terminal(&env.app, created.id).await;
     assert_eq!(completed.status, JobStatus::Completed);
     assert_eq!(completed.progress_percent, 100.0);
     assert_eq!(completed.output_files.len(), 1);
     let file = &completed.output_files[0];
-    assert_eq!(file.filename, "photo.jpg");
+    assert_eq!(file.filename, "Single_Photo.jpg");
     assert_eq!(file.size_bytes, img1.len() as u64);
     assert_eq!(file.crc32, None, "single-file jobs must skip eager CRC32");
     assert_eq!(env.storage.get_bytes(&file.storage_key), Some(img1.clone()));
@@ -409,44 +402,80 @@ async fn direct_single_skips_crc32_and_album_commits_atomically_with_lazy_zip() 
     let crc_in_zip = u32::from_le_bytes([zip_bytes[14], zip_bytes[15], zip_bytes[16], zip_bytes[17]]);
     assert_eq!(crc_in_zip, crc32_ieee(&img1, 0));
 
-    // Album job (2 items) eagerly computes SIMD CRC32
-    let album_payload = json!({
-        "source_url": "https://www.facebook.com/media/set/123",
-        "title": "My Album",
-        "direct_items": [
-            {
-                "url": format!("{base_url}/photo.jpg"),
-                "audio_url": null,
-                "filename_hint": null,
-                "media_kind": "image",
-                "headers": {}
-            },
-            {
-                "url": format!("{base_url}/photo2.jpg"),
-                "audio_url": null,
-                "filename_hint": null,
-                "media_kind": "image",
-                "headers": {}
-            }
-        ]
-    });
-    let (status, json) = send_json(&env.app, Method::POST, "/api/jobs", Some(album_payload)).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let album_created: Job = serde_json::from_value(json).expect("album created");
-    assert_eq!(album_created.media_kind, MediaKind::Album);
-    let album_done = poll_until_terminal(&env.app, album_created.id).await;
-    assert_eq!(album_done.status, JobStatus::Completed);
-    assert_eq!(album_done.output_files.len(), 2);
-    assert_eq!(album_done.output_files[0].crc32, Some(crc32_ieee(&img1, 0)));
-    assert_eq!(album_done.output_files[1].crc32, Some(crc32_ieee(&img2, 0)));
-    assert_eq!(
-        env.storage.get_bytes(&album_done.output_files[0].storage_key),
-        Some(img1)
-    );
-    assert_eq!(
-        env.storage.get_bytes(&album_done.output_files[1].storage_key),
-        Some(img2)
-    );
+    // Server-lane album job (2 items via mock gallery-dl) eagerly computes SIMD CRC32
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("smf-album-crc-{}", Uuid::new_v4()));
+        let temp_dir = dir.join("work");
+        let storage_dir = dir.join("files");
+        std::fs::create_dir_all(&temp_dir).expect("temp_dir");
+        std::fs::create_dir_all(&storage_dir).expect("storage_dir");
+
+        let ytdlp_script = dir.join("mock-yt-dlp.sh");
+        let gdl_script = dir.join("mock-gallery-dl.sh");
+        std::fs::write(&ytdlp_script, "#!/usr/bin/env bash\necho fail >&2\nexit 1\n")
+            .expect("ytdlp");
+        std::fs::write(
+            &gdl_script,
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s' '[[2,{{\"title\":\"My Album\"}}],[3,\"{base_url}/photo.jpg\",{{\"extension\":\"jpg\"}}],[3,\"{base_url}/photo2.jpg\",{{\"extension\":\"jpg\"}}]]'\n"
+            ),
+        )
+        .expect("gdl");
+        for p in [&ytdlp_script, &gdl_script] {
+            let mut perms = std::fs::metadata(p).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(p, perms).expect("chmod");
+        }
+
+        let album_storage = Arc::new(TestStorage::new(storage_dir.clone()));
+        let album_config = AppConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            api_token: TEST_TOKEN.to_string(),
+            temp_dir,
+            storage_dir,
+            ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
+            gallery_dl_path: gdl_script.to_string_lossy().into_owned(),
+            ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
+            deno_path: "definitely-missing-deno".to_string(),
+            ytdlp: Default::default(),
+            allowed_origins: Vec::new(),
+            public_base_url: None,
+            file_ttl_seconds: 3600,
+            cleanup_interval_seconds: 60,
+            max_storage_mb: 20480,
+        };
+        let album_state = AppState::new(album_config, album_storage.clone()).expect("album state");
+        let album_app = smf_server::build_router(album_state);
+
+        let album_payload = json!({
+            "source_url": "https://www.facebook.com/media/set/123",
+            "title": "My Album"
+        });
+        let (status, json) =
+            send_json(&album_app, Method::POST, "/api/jobs", Some(album_payload)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let album_created: Job = serde_json::from_value(json).expect("album created");
+        assert_eq!(album_created.lane, JobLane::Server);
+        let album_done = poll_until_terminal(&album_app, album_created.id).await;
+        assert_eq!(album_done.status, JobStatus::Completed);
+        assert_eq!(album_done.media_kind, MediaKind::Album);
+        assert_eq!(album_done.output_files.len(), 2);
+        assert_eq!(album_done.output_files[0].crc32, Some(crc32_ieee(&img1, 0)));
+        assert_eq!(album_done.output_files[1].crc32, Some(crc32_ieee(&img2, 0)));
+        assert_eq!(
+            album_storage.get_bytes(&album_done.output_files[0].storage_key),
+            Some(img1)
+        );
+        assert_eq!(
+            album_storage.get_bytes(&album_done.output_files[1].storage_key),
+            Some(img2)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // Broadcast events contain Created & Completed (no Uploading state)
     let mut saw_created = false;
@@ -467,6 +496,96 @@ async fn direct_single_skips_crc32_and_album_commits_atomically_with_lazy_zip() 
 }
 
 #[tokio::test]
+async fn direct_job_forwards_referer_and_origin_headers_and_ignores_unsafe_referer() {
+    use std::sync::Mutex;
+
+    type SeenHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+    let seen_headers: SeenHeaders = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_headers);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = Router::new().route(
+        "/photo.jpg",
+        get(move |headers: axum::http::HeaderMap| {
+            let seen = Arc::clone(&seen_srv);
+            async move {
+                let referer = headers
+                    .get(header::REFERER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let origin = headers
+                    .get(header::ORIGIN)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                seen.lock().expect("lock").push((referer, origin));
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "image/jpeg")],
+                    b"HEADER_CHECK_BYTES".to_vec(),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let env = TestEnv::new();
+
+    // Safe referer + origin are forwarded
+    let (status, json) = send_json(
+        &env.app,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({
+            "source_url": format!("http://{addr}/photo.jpg"),
+            "title": "Single Photo",
+            "referer": "https://site.example/post",
+            "origin": "https://site.example"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Job = serde_json::from_value(json).expect("created");
+    assert_eq!(created.lane, JobLane::Direct);
+    let done = poll_until_terminal(&env.app, created.id).await;
+    assert_eq!(done.status, JobStatus::Completed);
+    assert_eq!(done.output_files[0].crc32, None);
+
+    // Unsafe referer is ignored, job still completes without Referer header
+    let (status, json) = send_json(
+        &env.app,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({
+            "source_url": format!("http://{addr}/photo.jpg"),
+            "referer": "javascript:alert(1)"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created2: Job = serde_json::from_value(json).expect("created2");
+    assert_eq!(created2.lane, JobLane::Direct);
+    let done2 = poll_until_terminal(&env.app, created2.id).await;
+    assert_eq!(done2.status, JobStatus::Completed);
+
+    server.abort();
+
+    let recorded = seen_headers.lock().expect("lock").clone();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0],
+        (
+            Some("https://site.example/post".to_owned()),
+            Some("https://site.example".to_owned())
+        )
+    );
+    assert_eq!(recorded[1], (None, None));
+}
+
+#[tokio::test]
 async fn commit_failure_cleans_up_storage_and_temp_dir() {
     let img1 = b"COMMIT_ROLLBACK_TEST".to_vec();
     let (base_url, _server) = start_mock_media_server(img1.clone(), img1).await;
@@ -474,15 +593,8 @@ async fn commit_failure_cleans_up_storage_and_temp_dir() {
     env.storage.set_fail_commits(true);
 
     let payload = json!({
-        "source_url": "https://www.instagram.com/p/fail/",
-        "title": "Rollback",
-        "direct_items": [{
-            "url": format!("{base_url}/photo.jpg"),
-            "audio_url": null,
-            "filename_hint": "photo.jpg",
-            "media_kind": "image",
-            "headers": {}
-        }]
+        "source_url": format!("{base_url}/photo.jpg"),
+        "title": "Rollback"
     });
 
     let (status, json) = send_json(&env.app, Method::POST, "/api/jobs", Some(payload)).await;
@@ -770,16 +882,7 @@ async fn create_job_validation_errors_do_not_insert_rows() {
     for payload in [
         json!({ "source_url": "" }),
         json!({ "source_url": "ftp://example.com/file.mp4" }),
-        json!({
-            "source_url": "https://www.instagram.com/p/bad/",
-            "direct_items": [{
-                "url": "javascript:alert(1)",
-                "audio_url": null,
-                "filename_hint": "bad.jpg",
-                "media_kind": "image",
-                "headers": {}
-            }]
-        }),
+        json!({ "source_url": "javascript:alert(1)" }),
     ] {
         let (status, json) = send_json(&env.app, Method::POST, "/api/jobs", Some(payload)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -807,15 +910,8 @@ async fn cancel_slow_download_and_idempotent_cancel_completed() {
     let env = TestEnv::new();
 
     let slow_payload = json!({
-        "source_url": "https://www.tiktok.com/@u/video/999",
-        "title": "Slow File",
-        "direct_items": [{
-            "url": format!("{base_url}/slow.bin"),
-            "audio_url": null,
-            "filename_hint": "slow.mp4",
-            "media_kind": "video",
-            "headers": {}
-        }]
+        "source_url": format!("{base_url}/slow.mp4"),
+        "title": "Slow File"
     });
     let (status, json) = send_json(&env.app, Method::POST, "/api/jobs", Some(slow_payload)).await;
     assert_eq!(status, StatusCode::CREATED);
@@ -1564,8 +1660,11 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_commits() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn parallel_album_downloads_concurrently_and_preserves_order() {
+    use std::os::unix::fs::PermissionsExt;
+
     let payloads: Vec<Vec<u8>> = (0..4)
         .map(|i| vec![(i + 1) as u8 * 17; 1024])
         .collect();
@@ -1592,49 +1691,87 @@ async fn parallel_album_downloads_concurrently_and_preserves_order() {
         let _ = axum::serve(listener, router).await;
     });
 
-    let env = TestEnv::new();
-    let items: Vec<Value> = (0..4)
+    let dir = std::env::temp_dir().join(format!("smf-parallel-album-{}", Uuid::new_v4()));
+    let temp_dir = dir.join("work");
+    let storage_dir = dir.join("files");
+    std::fs::create_dir_all(&temp_dir).expect("temp_dir");
+    std::fs::create_dir_all(&storage_dir).expect("storage_dir");
+
+    let ytdlp_script = dir.join("mock-yt-dlp.sh");
+    let gdl_script = dir.join("mock-gallery-dl.sh");
+    std::fs::write(&ytdlp_script, "#!/usr/bin/env bash\necho fail >&2\nexit 1\n").expect("ytdlp");
+    let gdl_entries = (0..4)
         .map(|i| {
-            json!({
-                "url": format!("http://{addr}/img/{i}"),
-                "audio_url": null,
-                "filename_hint": format!("pic_{i}.jpg"),
-                "media_kind": "image",
-                "headers": {}
-            })
+            format!(
+                ",[3,\"http://{addr}/img/{i}\",{{\"filename\":\"pic_{i}\",\"extension\":\"jpg\"}}]"
+            )
         })
-        .collect();
+        .collect::<String>();
+    std::fs::write(
+        &gdl_script,
+        format!(
+            "#!/usr/bin/env bash\nprintf '%s' '[[2,{{\"title\":\"Parallel Album\"}}]{gdl_entries}]'\n"
+        ),
+    )
+    .expect("gdl");
+    for p in [&ytdlp_script, &gdl_script] {
+        let mut perms = std::fs::metadata(p).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(p, perms).expect("chmod");
+    }
+
+    let storage = Arc::new(TestStorage::new(storage_dir.clone()));
+    let config = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        api_token: TEST_TOKEN.to_string(),
+        temp_dir,
+        storage_dir,
+        ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
+        gallery_dl_path: gdl_script.to_string_lossy().into_owned(),
+        ffmpeg_path: "definitely-missing-ffmpeg".to_string(),
+        deno_path: "definitely-missing-deno".to_string(),
+        ytdlp: Default::default(),
+        allowed_origins: Vec::new(),
+        public_base_url: None,
+        file_ttl_seconds: 3600,
+        cleanup_interval_seconds: 60,
+        max_storage_mb: 20480,
+    };
+    let state = AppState::new(config, storage.clone()).expect("app state");
+    let app = smf_server::build_router(state);
 
     let started = tokio::time::Instant::now();
     let (status, json) = send_json(
-        &env.app,
+        &app,
         Method::POST,
         "/api/jobs",
         Some(json!({
             "source_url": "https://www.instagram.com/p/parallel/",
-            "title": "Parallel Album",
-            "direct_items": items
+            "title": "Parallel Album"
         })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let created: Job = serde_json::from_value(json).expect("created");
-    let done = poll_until_terminal(&env.app, created.id).await;
+    let done = poll_until_terminal(&app, created.id).await;
     let elapsed = started.elapsed();
     server.abort();
 
     assert_eq!(done.status, JobStatus::Completed);
+    assert_eq!(done.media_kind, MediaKind::Album);
     assert_eq!(done.output_files.len(), 4);
     for (i, expected) in payloads.iter().enumerate() {
         let file = &done.output_files[i];
-        assert_eq!(file.filename, format!("pic_{i}.jpg"));
+        assert_eq!(file.filename, format!("pic_{i}_{:02}.jpg", i + 1));
         assert_eq!(file.crc32, Some(crc32_ieee(expected, 0)));
-        assert_eq!(env.storage.get_bytes(&file.storage_key), Some(expected.clone()));
+        assert_eq!(storage.get_bytes(&file.storage_key), Some(expected.clone()));
     }
     assert!(
         elapsed < Duration::from_millis(750),
         "expected 4-way parallel album download (<750ms vs >=800ms sequential), took {elapsed:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
