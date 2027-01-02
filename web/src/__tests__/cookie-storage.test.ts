@@ -57,7 +57,6 @@ describe("cookie-storage", () => {
     expect(decodeCookieCodeSummary(`smfc1:${encodeBase64Url(JSON.stringify(multiPayload))}`)).toEqual(
       {
         domains: ["youtube.com", "facebook.com"],
-        count: 3,
       },
     );
 
@@ -69,7 +68,6 @@ describe("cookie-storage", () => {
       decodeCookieCodeSummary(`smfc1:${encodeBase64Url(JSON.stringify(derivedPayload))}`),
     ).toEqual({
       domains: ["tiktok.com"],
-      count: 1,
     });
 
     expect(decodeCookieCodeSummary("smfc1:valid-test-cookie")).toBeNull();

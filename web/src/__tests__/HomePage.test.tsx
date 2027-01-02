@@ -287,9 +287,33 @@ describe("HomePage", () => {
       await screen.findByText("Đã lưu chuỗi cookie trên trình duyệt này."),
     ).toBeInTheDocument();
 
+    await user.clear(cookieInput);
+    const encodedPayload = btoa(
+      JSON.stringify({
+        v: 1,
+        domains: ["youtube.com", "facebook.com"],
+        cookies: [
+          { domain: ".youtube.com", name: "SID", value: "1" },
+          { domain: ".facebook.com", name: "c_user", value: "2" },
+        ],
+      }),
+    )
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+    const encodedCookie = `smfc1:${encodedPayload}`;
+    await user.type(cookieInput, encodedCookie);
+    await user.click(screen.getByRole("button", { name: "Lưu cookie" }));
+    expect(window.localStorage.getItem(COOKIE_STORAGE_KEY)).toBe(encodedCookie);
+    expect(
+      await screen.findByText("Đã lưu cookie trên trình duyệt (youtube.com, facebook.com)."),
+    ).toBeInTheDocument();
+
     await user.click(screen.getByRole("button", { name: "Xóa cookie" }));
     expect(window.localStorage.getItem(COOKIE_STORAGE_KEY)).toBeNull();
-    expect(screen.queryByText("Đã lưu chuỗi cookie trên trình duyệt này.")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Đã lưu cookie trên trình duyệt (youtube.com, facebook.com)."),
+    ).not.toBeInTheDocument();
   });
 
   it("reconciles missing active jobs on ws job_not_found, retries via POST on 404, deletes on 404, and clears history", async () => {

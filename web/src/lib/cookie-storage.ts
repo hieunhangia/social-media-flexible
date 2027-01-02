@@ -23,7 +23,6 @@ function decodeBase64Url(encoded: string): string {
 
 export interface CookieCodeSummary {
   domains: string[];
-  count: number;
 }
 
 export function getStoredCookieCode(): string {
@@ -106,7 +105,6 @@ export function decodeCookieCodeSummary(code: string): CookieCodeSummary | null 
 
     return {
       domains: Array.from(domainSet),
-      count: parsed.cookies.length,
     };
   } catch {
     return null;

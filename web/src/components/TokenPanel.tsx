@@ -96,11 +96,10 @@ export function TokenPanel({
   };
 
   const cookieSummary = cookieCode ? decodeCookieCodeSummary(cookieCode) : null;
-  const savedCookieStatus = cookieSummary
-    ? cookieSummary.domains.length > 0
-      ? `Đã lưu cookie trên trình duyệt (${cookieSummary.domains.join(", ")} — ${cookieSummary.count} cookie).`
-      : `Đã lưu cookie trên trình duyệt (${cookieSummary.count} cookie).`
-    : "Đã lưu chuỗi cookie trên trình duyệt này.";
+  const savedCookieStatus =
+    cookieSummary && cookieSummary.domains.length > 0
+      ? `Đã lưu cookie trên trình duyệt (${cookieSummary.domains.join(", ")}).`
+      : "Đã lưu chuỗi cookie trên trình duyệt này.";
 
   return (
     <section id="settings-panel" className="card settings-panel">
