@@ -19,7 +19,6 @@ import {
   formatBytesCompact,
   formatMediaDisplayName,
   formatMediaQuality,
-  getCookieQueryTarget,
   isAllowedRedirectUrl,
   isOwnAppUrl,
   isSupportedPlatformDomain,
@@ -576,18 +575,8 @@ test("build-extension.mjs outputs a clean Chrome MV3 package without test files 
   }
 });
 
-test("cookie target detection and platform filtering keep only essential cookies", () => {
+test("platform cookie filtering keeps only essential cookies for supported platforms", () => {
   assert.equal(COOKIE_CODE_PREFIX, "smfc1:");
-
-  assert.deepEqual(getCookieQueryTarget("https://youtu.be/dQw4w9WgXcQ"), {
-    platform: "youtube",
-    domain: "youtube.com",
-    url: "https://youtu.be/dQw4w9WgXcQ",
-  });
-  assert.equal(getCookieQueryTarget("https://www.tiktok.com/@u/video/1").domain, "tiktok.com");
-  assert.equal(getCookieQueryTarget("https://www.facebook.com/reel/1").domain, "facebook.com");
-  assert.equal(getCookieQueryTarget("https://www.instagram.com/p/1/").domain, "instagram.com");
-  assert.equal(getCookieQueryTarget("https://example.org/watch/1").domain, "example.org");
 
   const nowSec = 1_700_000_000;
   const ytFiltered = filterCookiesForPlatform(
@@ -662,27 +651,18 @@ test("cookie target detection and platform filtering keep only essential cookies
     ],
   );
 
-  // Generic site drops analytics cookies but retains cf_clearance and session cookies.
-  const genericFiltered = filterCookiesForPlatform(
-    [
-      { domain: "example.org", hostOnly: true, name: "cf_clearance", value: "ok", path: "/" },
-      { domain: ".example.org", hostOnly: false, name: "session", value: "s1", path: "/" },
-      { domain: ".example.org", hostOnly: false, name: "_ga_ABC123", value: "drop", path: "/" },
-      { domain: ".example.org", hostOnly: false, name: "_fbp", value: "drop", path: "/" },
-    ],
-    "unknown",
-    nowSec,
-  );
+  // Unsupported platforms are never exported.
   assert.deepEqual(
-    genericFiltered.map((c) => [c.domain, c.name]),
-    [
-      ["example.org", "cf_clearance"],
-      [".example.org", "session"],
-    ],
+    filterCookiesForPlatform(
+      [{ domain: "example.org", hostOnly: true, name: "cf_clearance", value: "ok", path: "/" }],
+      "unknown",
+      nowSec,
+    ),
+    [],
   );
 });
 
-test("buildAllVideoCookiesCode bundles all major platforms plus active site in one click", () => {
+test("buildAllVideoCookiesCode bundles only the four supported platforms", () => {
   const nowSec = 1_700_000_000;
   const combined = buildAllVideoCookiesCode({
     platformCookies: {
@@ -709,12 +689,10 @@ test("buildAllVideoCookiesCode bundles all major platforms plus active site in o
           expirationDate: nowSec - 10,
         },
       ],
+      vimeo: [
+        { domain: "vimeo.com", hostOnly: true, name: "vuid", value: "drop", path: "/" },
+      ],
     },
-    activeTabUrl: "https://vimeo.com/12345",
-    activeTabCookies: [
-      { domain: "vimeo.com", hostOnly: true, name: "vuid", value: "vm1", path: "/" },
-      { domain: ".vimeo.com", hostOnly: false, name: "_ga", value: "drop", path: "/" },
-    ],
     nowSec,
   });
 
@@ -727,9 +705,8 @@ test("buildAllVideoCookiesCode bundles all major platforms plus active site in o
     "facebook.com",
     "instagram.com",
     "tiktok.com",
-    "vimeo.com",
   ]);
-  assert.equal(decoded.cookies.length, 6);
+  assert.equal(decoded.cookies.length, 5);
   assert.equal("count" in combined, false);
   assert.equal("domains" in combined, false);
   assert.equal("summary" in combined, false);
@@ -737,8 +714,6 @@ test("buildAllVideoCookiesCode bundles all major platforms plus active site in o
   assert.throws(() =>
     buildAllVideoCookiesCode({
       platformCookies: {},
-      activeTabUrl: "chrome://extensions",
-      activeTabCookies: [],
       nowSec,
     }),
   );

@@ -9,7 +9,6 @@ import {
   formatBytesCompact,
   formatMediaDisplayName,
   formatMediaQuality,
-  getCookieQueryTarget,
   isHttpUrl,
   isOwnAppUrl,
   matchPlatformMediaUrl,
@@ -148,24 +147,7 @@ async function copyVideoCookies(triggerBtn = null) {
       }),
     );
 
-    const activeUrl = typeof activeTab?.url === "string" ? activeTab.url : "";
-    let activeTabCookies = [];
-    if (isHttpUrl(activeUrl) && !isOwnAppUrl(activeUrl)) {
-      const target = getCookieQueryTarget(activeUrl);
-      if (target.platform === "unknown") {
-        try {
-          activeTabCookies = await ext.cookies.getAll({ url: target.url });
-        } catch {
-          activeTabCookies = [];
-        }
-      }
-    }
-
-    result = buildAllVideoCookiesCode({
-      platformCookies,
-      activeTabUrl: activeUrl,
-      activeTabCookies,
-    });
+    result = buildAllVideoCookiesCode({ platformCookies });
   } catch (err) {
     showFeedback(err?.message || "Không thể đọc cookie từ trình duyệt.", "err");
     return;

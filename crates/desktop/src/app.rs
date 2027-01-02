@@ -1442,7 +1442,7 @@ fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
 
     let trimmed_cookie = state.draft_cookie_string.trim();
     let cookie_status: Element<'_, Message> = if trimmed_cookie.is_empty() {
-        text("Nhấn \"Copy cookie tải video\" 1 lần trên extension để lấy đủ cookie YouTube, Facebook, Instagram, TikTok (và trang đang mở nếu có).")
+        text("Nhấn \"Copy cookie tải video\" 1 lần trên extension để lấy đủ cookie YouTube, Facebook, Instagram, TikTok.")
             .size(11)
             .color(TEXT_MUTED)
             .into()

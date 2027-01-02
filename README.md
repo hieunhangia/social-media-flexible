@@ -76,7 +76,7 @@ Biến môi trường chính (xem [`.env.example`](.env.example)):
 - **Server / VPS (PO Token sidecar):** `docker-compose.yml` tích hợp sẵn container `bgutil-provider` (`brainicism/bgutil-ytdlp-pot-provider`) nội bộ (không mở port ra ngoài) cùng plugin trong `/etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip`. `smf-server` luôn kết nối cố định tới `http://bgutil-provider:4416`.
 - **Cookie khi gặp video cần đăng nhập (Server & Desktop):**
   - **Server / VPS:** Khi gặp lỗi video cần đăng nhập (hoặc xác minh không phải bot), Web UI mở hộp thoại yêu cầu dán chuỗi `smfc1:...` sao chép từ extension. Cookie được **lưu lâu dài ở `localStorage` phía trình duyệt** (có thể xem/cập nhật/xóa trong mục **Cài đặt**) và tự động gửi kèm các lần kiểm tra/tải/thử lại tiếp theo. Phía máy chủ **không lưu trữ cookie** và chỉ dùng tạm trong bộ nhớ cho từng request (không ghi vào cache kiểm tra link dùng chung).
-  - **Ứng dụng Desktop:** Phần cấu hình cookie trong **Cài đặt** chỉ còn 1 ô duy nhất để dán chuỗi `smfc1:...` xuất ra từ nút **Copy cookie tải video** trên extension (chỉ cần nhấn 1 lần để gom đầy đủ cookie tải video của YouTube, Facebook, Instagram, TikTok và trang hiện tại nếu có).
+  - **Ứng dụng Desktop:** Phần cấu hình cookie trong **Cài đặt** chỉ còn 1 ô duy nhất để dán chuỗi `smfc1:...` xuất ra từ nút **Copy cookie tải video** trên extension (chỉ cần nhấn 1 lần để gom đầy đủ cookie tải video của YouTube, Facebook, Instagram, TikTok).
 
 ## Cài đặt tiện ích mở rộng (Extension)
 

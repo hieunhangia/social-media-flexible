@@ -124,9 +124,6 @@ function isValidInstagramUsername(raw) {
   );
 }
 
-const TRACKING_COOKIE_RE =
-  /^(?:_ga(?:_|$)|_gid$|_gat(?:_|$)|_gcl_|__utm|_fbp$|_fbc$|_ttp$|_tt_enable_cookie$|_clck$|_clsk$|_hjid|_hjsession|_hjfirstseen|_hjincludedin|_uetsid$|_uetvid$|_pin_unauth$|_rdt_uuid$|_scid|ajs_|mp_|amp_|optimizely|intercom-)/i;
-
 export function isHttpUrl(url) {
   if (typeof url !== "string") {
     return false;
@@ -610,27 +607,6 @@ function toNonNegInt(value) {
   return Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;
 }
 
-export function getCookieQueryTarget(sourceUrl) {
-  if (!isHttpUrl(sourceUrl)) {
-    throw new Error("URL trang hiện tại không hợp lệ.");
-  }
-  const trimmed = sourceUrl.trim();
-  const platform = detectPlatformDomain(trimmed);
-  if (platform === "youtube") {
-    return { platform, domain: "youtube.com", url: trimmed };
-  }
-  if (platform === "facebook") {
-    return { platform, domain: "facebook.com", url: trimmed };
-  }
-  if (platform === "instagram") {
-    return { platform, domain: "instagram.com", url: trimmed };
-  }
-  if (platform === "tiktok") {
-    return { platform, domain: "tiktok.com", url: trimmed };
-  }
-  return { platform: "unknown", domain: extractNormalizedHost(trimmed), url: trimmed };
-}
-
 function stripCookieControlChars(value) {
   return String(value ?? "").replace(/[\r\n\t]+/g, "");
 }
@@ -651,10 +627,13 @@ function normalizeCookieDomain(cookie) {
 
 export function filterCookiesForPlatform(
   cookies,
-  platform = "unknown",
+  platform,
   nowSec = Math.floor(Date.now() / 1000),
 ) {
   const allowlist = VIDEO_COOKIE_ALLOWLISTS[platform] || null;
+  if (!allowlist) {
+    return [];
+  }
   const deduped = new Map();
 
   for (const raw of Array.isArray(cookies) ? cookies : []) {
@@ -663,19 +642,12 @@ export function filterCookiesForPlatform(
     }
     const name = stripCookieControlChars(raw.name).trim();
     const domain = normalizeCookieDomain(raw);
-    if (!name || !domain) {
+    if (!name || !domain || !allowlist.has(name)) {
       continue;
     }
     const rawExp = Number(raw.expirationDate);
     const expires = Number.isFinite(rawExp) && rawExp > 0 ? Math.floor(rawExp) : null;
     if (expires !== null && expires < nowSec) {
-      continue;
-    }
-    if (allowlist) {
-      if (!allowlist.has(name)) {
-        continue;
-      }
-    } else if (TRACKING_COOKIE_RE.test(name)) {
       continue;
     }
 
@@ -704,8 +676,6 @@ export function filterCookiesForPlatform(
 
 export function buildAllVideoCookiesCode({
   platformCookies = {},
-  activeTabUrl = "",
-  activeTabCookies = [],
   nowSec = Math.floor(Date.now() / 1000),
 } = {}) {
   const deduped = new Map();
@@ -734,18 +704,10 @@ export function buildAllVideoCookiesCode({
     appendItems(entry.domain, filtered);
   }
 
-  if (isHttpUrl(activeTabUrl) && !isOwnAppUrl(activeTabUrl)) {
-    const target = getCookieQueryTarget(activeTabUrl);
-    if (target.platform === "unknown" && target.domain) {
-      const filtered = filterCookiesForPlatform(activeTabCookies, "unknown", nowSec);
-      appendItems(target.domain, filtered);
-    }
-  }
-
   const allCookies = Array.from(deduped.values());
   if (allCookies.length === 0) {
     throw new Error(
-      "Không tìm thấy cookie cần thiết (YouTube, Facebook, Instagram, TikTok hoặc trang hiện tại).",
+      "Không tìm thấy cookie cần thiết (YouTube, Facebook, Instagram, TikTok).",
     );
   }
 
