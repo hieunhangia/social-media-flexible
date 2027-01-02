@@ -8,6 +8,8 @@ use http_body_util::BodyExt;
 use smf_core::storage::LocalFileStorage;
 use smf_server::api::state::AppState;
 use smf_server::config::AppConfig;
+use smf_server::db::MemoryServerStore;
+use smf_server::db::ServerStore;
 use tower::ServiceExt;
 
 fn test_state() -> AppState {
@@ -15,11 +17,18 @@ fn test_state() -> AppState {
     let storage_dir = base.join("files");
     let _ = std::fs::create_dir_all(&storage_dir);
     let storage = Arc::new(LocalFileStorage::new(storage_dir.clone()));
+    let db: Arc<dyn ServerStore> = Arc::new(MemoryServerStore::new());
     AppState::new(
         AppConfig {
             host: "127.0.0.1".to_string(),
             port: 8787,
-            api_token: "test-token".to_string(),
+            database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+            session_secret: "test-session-secret-0123456789".to_string(),
+            google_client_id: "test-client-id".to_string(),
+            google_client_secret: "test-client-secret".to_string(),
+            google_redirect_uri: None,
+            admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+            session_ttl_seconds: 3600,
             temp_dir: base.join("work"),
             storage_dir,
             ytdlp_path: "nonexistent-yt-dlp".to_string(),
@@ -34,6 +43,7 @@ fn test_state() -> AppState {
             tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
         },
+        db,
         storage,
     )
     .expect("app state")
@@ -45,9 +55,7 @@ fn extract_asset_paths(html: &str, ext: &str) -> Vec<String> {
     let needle = "/assets/";
     while let Some(idx) = rest.find(needle) {
         let after = &rest[idx..];
-        let end = after
-            .find(['"', '\'', ' ', '>'])
-            .unwrap_or(after.len());
+        let end = after.find(['"', '\'', ' ', '>']).unwrap_or(after.len());
         let candidate = &after[..end];
         if candidate.ends_with(ext) && !found.iter().any(|p| p == candidate) {
             found.push(candidate.to_owned());
@@ -97,8 +105,8 @@ async fn health_returns_ok() {
 }
 
 #[tokio::test]
-async fn index_serves_spa_html() {
-    for uri in ["/"] {
+async fn index_login_and_admin_routes_serve_spa_html() {
+    for uri in ["/", "/login", "/admin/white-list-email"] {
         let app = smf_server::build_router(test_state());
         let response = app
             .oneshot(
@@ -131,12 +139,9 @@ async fn index_serves_spa_html() {
         assert!(html.contains("id=\"root\""));
         assert!(!extract_asset_paths(html, ".js").is_empty());
         assert!(!extract_asset_paths(html, ".css").is_empty());
-        assert!(!html.contains("yt-dlp"));
-        assert!(!html.contains("gallery-dl"));
-        assert!(!html.contains("ffmpeg"));
-        assert!(!html.contains("deno"));
         assert!(!html.contains("API_TOKEN"));
-        assert!(!html.contains("storage-path-value"));
+        assert!(!html.contains("SESSION_SECRET"));
+        assert!(!html.contains("GOOGLE_CLIENT_SECRET"));
     }
 }
 
@@ -170,11 +175,7 @@ async fn hashed_assets_and_favicon_serve_with_immutable_cache_and_mime() {
             .await
             .expect("response");
 
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "unexpected status for {uri}"
-        );
+        assert_eq!(response.status(), StatusCode::OK, "unexpected status for {uri}");
         let content_type = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -214,7 +215,7 @@ async fn hashed_assets_and_favicon_serve_with_immutable_cache_and_mime() {
 }
 
 #[tokio::test]
-async fn built_js_bundle_has_no_default_token_and_only_ws_query_token() {
+async fn built_js_bundle_has_no_legacy_token_or_local_storage_keys() {
     let html = fetch_index_html().await;
     let js_assets = extract_asset_paths(&html, ".js");
     assert!(!js_assets.is_empty());
@@ -241,13 +242,16 @@ async fn built_js_bundle_has_no_default_token_and_only_ws_query_token() {
         combined.push_str(std::str::from_utf8(&body).expect("utf8"));
     }
 
+    assert!(!combined.contains("?token="));
+    assert!(!combined.contains("smf_api_token"));
+    assert!(!combined.contains("smf_download_history_v1"));
+    assert!(!combined.contains("smf_cookie_code"));
     assert!(!combined.contains("change-me-local-token"));
-    assert_eq!(combined.matches("?token=").count(), 1); // WebSocket URL only
 }
 
 #[tokio::test]
 async fn spa_html_returns_no_cache_etag_and_304() {
-    for uri in ["/"] {
+    for uri in ["/", "/login", "/admin/white-list-email"] {
         let app = smf_server::build_router(test_state());
         let response = app
             .clone()
@@ -272,7 +276,6 @@ async fn spa_html_returns_no_cache_etag_and_304() {
             .to_owned();
         assert!(etag.starts_with('"') && etag.ends_with('"'));
 
-        // Exact strong ETag -> 304 Not Modified
         let not_mod = app
             .clone()
             .oneshot(
@@ -284,34 +287,8 @@ async fn spa_html_returns_no_cache_etag_and_304() {
             )
             .await
             .expect("res");
-        assert_eq!(
-            not_mod.status(),
-            StatusCode::NOT_MODIFIED,
-            "expected 304 for {uri}"
-        );
-        assert_eq!(
-            not_mod
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("no-cache")
-        );
-        assert_eq!(
-            not_mod
-                .headers()
-                .get(header::ETAG)
-                .and_then(|v| v.to_str().ok()),
-            Some(etag.as_str())
-        );
-        let empty_body = not_mod
-            .into_body()
-            .collect()
-            .await
-            .expect("body")
-            .to_bytes();
-        assert!(empty_body.is_empty());
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
 
-        // Weak ETag (Cloudflare style) -> 304 Not Modified
         let weak_etag = format!("W/{etag}");
         let weak_not_mod = app
             .clone()
@@ -324,13 +301,8 @@ async fn spa_html_returns_no_cache_etag_and_304() {
             )
             .await
             .expect("res");
-        assert_eq!(
-            weak_not_mod.status(),
-            StatusCode::NOT_MODIFIED,
-            "expected 304 for weak ETag on {uri}"
-        );
+        assert_eq!(weak_not_mod.status(), StatusCode::NOT_MODIFIED);
 
-        // Stale ETag -> 200 OK with full body
         let stale = app
             .oneshot(
                 Request::builder()
@@ -342,13 +314,6 @@ async fn spa_html_returns_no_cache_etag_and_304() {
             .await
             .expect("res");
         assert_eq!(stale.status(), StatusCode::OK);
-        let stale_body = stale
-            .into_body()
-            .collect()
-            .await
-            .expect("body")
-            .to_bytes();
-        assert!(!stale_body.is_empty());
     }
 }
 

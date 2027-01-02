@@ -4,7 +4,7 @@ import { formatClientError } from "./format.ts";
 
 export interface DownloadCallbacks {
   showToast: (message: string, variant?: "info" | "ok" | "warn" | "err") => void;
-  onAuthFailure: (message: string) => void;
+  onAuthFailure: (status: 401 | 403) => void;
   onExpired?: () => void;
 }
 
@@ -29,8 +29,8 @@ export async function triggerTempDownload(
     const mins = Math.max(1, Math.ceil((Number(link.expires_in_seconds) || 0) / 60));
     showToast(`Đang tải về máy (liên kết có hiệu lực ~${mins} phút).`, "ok");
   } catch (err) {
-    if (err instanceof ApiError && err.status === 401) {
-      onAuthFailure(formatClientError(err));
+    if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+      onAuthFailure(err.status);
       return;
     }
     if (err instanceof ApiError && (err.status === 410 || err.status === 404)) {
@@ -61,8 +61,8 @@ export async function copyTempLink(
     const mins = Math.max(1, Math.ceil((Number(link.expires_in_seconds) || 0) / 60));
     showToast(`Đã sao chép liên kết (có hiệu lực ~${mins} phút).`, "ok");
   } catch (err) {
-    if (err instanceof ApiError && err.status === 401) {
-      onAuthFailure(formatClientError(err));
+    if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+      onAuthFailure(err.status);
       return;
     }
     if (err instanceof ApiError && (err.status === 410 || err.status === 404)) {

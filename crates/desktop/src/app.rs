@@ -532,7 +532,7 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                 JobEvent::JobCreated { job } | JobEvent::JobUpdated { job } => {
                     state.jobs.insert(job.id, job);
                 }
-                JobEvent::JobDeleted { id } => {
+                JobEvent::JobDeleted { id, .. } => {
                     state.jobs.remove(&id);
                 }
             }

@@ -1,60 +1,108 @@
-import { createContext, useCallback, useContext, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import type { ReactNode } from "react";
-import { getStoredToken, setStoredToken } from "../lib/auth-storage.ts";
+import { useLocation } from "wouter";
+import { fetchAuthMe, logout } from "../lib/api.ts";
+import { sanitizeReturnPath } from "../lib/job-merge.ts";
+import type { AuthUser } from "../types/api.ts";
+
+export type AuthStatus = "loading" | "authenticated" | "unauthenticated";
 
 interface AuthContextValue {
-  token: string;
-  authError: boolean;
-  authAlert: string;
+  status: AuthStatus;
+  user: AuthUser | null;
   settingsOpen: boolean;
   setSettingsOpen: (open: boolean) => void;
   toggleSettings: () => void;
-  handleAuthFailure: (message?: string) => void;
-  clearAuthFailure: () => void;
-  saveToken: (rawToken: string) => string;
+  refreshAuth: () => Promise<AuthUser | null>;
+  signOut: () => Promise<void>;
+  handleAuthError: (statusCode: 401 | 403) => void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+export function buildLoginRedirectUrl(currentPathWithSearch: string): string {
+  const safe = sanitizeReturnPath(currentPathWithSearch);
+  if (safe === "/") {
+    return "/login";
+  }
+  return `/login?next=${encodeURIComponent(safe)}`;
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [token, setToken] = useState<string>(() => getStoredToken());
-  const [authError, setAuthError] = useState(false);
-  const [authAlert, setAuthAlert] = useState("");
+  const [, setLocation] = useLocation();
+  const [status, setStatus] = useState<AuthStatus>("loading");
+  const [user, setUser] = useState<AuthUser | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const toggleSettings = useCallback(() => {
     setSettingsOpen((prev) => !prev);
   }, []);
 
-  const handleAuthFailure = useCallback((message?: string) => {
-    setAuthError(true);
-    setAuthAlert(message || "Mã truy cập chưa đúng. Vui lòng kiểm tra và nhập lại.");
-    setSettingsOpen(true);
-  }, []);
+  const refreshAuth = useCallback(async (): Promise<AuthUser | null> => {
+    try {
+      const res = await fetchAuthMe();
+      if (res.authenticated && res.user) {
+        setUser(res.user);
+        setStatus("authenticated");
+        return res.user;
+      }
+      setUser(null);
+      setStatus("unauthenticated");
+      setSettingsOpen(false);
+      if (res.access_denied) {
+        setLocation("/login?error=access_denied", { replace: true });
+      }
+      return null;
+    } catch {
+      setUser(null);
+      setStatus("unauthenticated");
+      setSettingsOpen(false);
+      return null;
+    }
+  }, [setLocation]);
 
-  const clearAuthFailure = useCallback(() => {
-    setAuthError(false);
-    setAuthAlert("");
-  }, []);
+  useEffect(() => {
+    void refreshAuth();
+  }, [refreshAuth]);
 
-  const saveToken = useCallback((rawToken: string) => {
-    const saved = setStoredToken(rawToken);
-    setToken(saved);
-    return saved;
-  }, []);
+  const handleAuthError = useCallback(
+    (statusCode: 401 | 403) => {
+      setUser(null);
+      setStatus("unauthenticated");
+      setSettingsOpen(false);
+      if (statusCode === 403) {
+        setLocation("/login?error=access_denied", { replace: true });
+        return;
+      }
+      const next = `${window.location.pathname}${window.location.search}`;
+      setLocation(buildLoginRedirectUrl(next), { replace: true });
+    },
+    [setLocation],
+  );
+
+  const signOut = useCallback(async () => {
+    try {
+      await logout();
+    } catch {
+      // Clear local client state even if network logout failed.
+    }
+    setUser(null);
+    setStatus("unauthenticated");
+    setSettingsOpen(false);
+    setLocation("/login", { replace: true });
+  }, [setLocation]);
 
   return (
     <AuthContext.Provider
       value={{
-        token,
-        authError,
-        authAlert,
+        status,
+        user,
         settingsOpen,
         setSettingsOpen,
         toggleSettings,
-        handleAuthFailure,
-        clearAuthFailure,
-        saveToken,
+        refreshAuth,
+        signOut,
+        handleAuthError,
       }}
     >
       {children}

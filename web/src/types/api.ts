@@ -100,8 +100,45 @@ export interface ApiErrorResponse {
   error: ApiErrorBody;
 }
 
-export interface VerifyAuthResponse {
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string | null;
+  avatar_url: string | null;
+  is_admin: boolean;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  access_denied?: boolean;
+  user: AuthUser | null;
+}
+
+export interface LogoutResponse {
   ok: boolean;
+}
+
+export interface AccountCookieStatus {
+  has_cookie: boolean;
+  domains: string[];
+  updated_at_ms: number | null;
+}
+
+export interface WhitelistEntry {
+  id: string;
+  email: string;
+  added_by_email: string | null;
+  created_at_ms: number;
+}
+
+export interface WhitelistResponse {
+  entries: WhitelistEntry[];
+  admin_emails: string[];
+}
+
+export interface DeleteWhitelistResponse {
+  deleted: boolean;
+  id: string;
 }
 
 export interface DeleteJobResponse {
@@ -109,14 +146,15 @@ export interface DeleteJobResponse {
   id: string;
 }
 
-export type WsEvent =
-  | { type: "job_updated"; job: ApiJob }
-  | { type: "job_deleted"; id: string }
-  | { type: "job_not_found"; id: string };
+export interface ClearHistoryResponse {
+  deleted_count: number;
+}
 
-export type WsClientMessage =
-  | { type: "subscribe"; ids: string[] }
-  | { type: "unsubscribe"; ids: string[] };
+export type WsEvent =
+  | { type: "snapshot"; jobs: ApiJob[] }
+  | { type: "job_created"; job: ApiJob }
+  | { type: "job_updated"; job: ApiJob }
+  | { type: "job_deleted"; id: string };
 
 export interface CreateJobPayload {
   source_url: string;

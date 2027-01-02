@@ -1,13 +1,27 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, apiRequest, buildWsUrl, verifyAuth } from "../lib/api.ts";
+import {
+  ApiError,
+  addAdminWhitelistEmail,
+  apiRequest,
+  buildWsUrl,
+  clearJobHistory,
+  deleteAccountCookie,
+  deleteAdminWhitelistEmail,
+  fetchAccountCookie,
+  fetchAdminWhitelist,
+  fetchAuthMe,
+  listJobs,
+  logout,
+  saveAccountCookie,
+} from "../lib/api.ts";
 
 describe("api client", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it("parses 422 JSON errors including requires_cookie", async () => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+  it("uses same-origin credentials with no Authorization header and parses 422 errors", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(
         JSON.stringify({
           error: {
@@ -26,7 +40,6 @@ describe("api client", () => {
       apiRequest("/api/inspect", {
         method: "POST",
         body: { source_url: "https://www.youtube.com/watch?v=abc" },
-        token: "tok",
       }),
     ).rejects.toSatisfy((err: unknown) => {
       return (
@@ -38,6 +51,10 @@ describe("api client", () => {
         err.requiresCookie === true
       );
     });
+
+    const callInit = fetchMock.mock.calls[0]?.[1];
+    expect(callInit?.credentials).toBe("same-origin");
+    expect(callInit?.headers).toEqual({ "Content-Type": "application/json" });
   });
 
   it("handles non-JSON error responses cleanly", async () => {
@@ -45,7 +62,7 @@ describe("api client", () => {
       new Response("Bad Gateway", { status: 502, headers: { "Content-Type": "text/plain" } }),
     );
 
-    await expect(apiRequest("/api/auth/verify", { token: "tok" })).rejects.toMatchObject({
+    await expect(apiRequest("/api/auth/me")).rejects.toMatchObject({
       status: 502,
       code: "http_error",
       requiresCookie: false,
@@ -53,25 +70,44 @@ describe("api client", () => {
     });
   });
 
-  it("verifies auth token via /api/auth/verify", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ ok: true }), {
+  it("calls auth, account cookie, jobs, and admin endpoints cleanly", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      return new Response(JSON.stringify({ ok: true }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
-      }),
-    );
+      });
+    });
 
-    await expect(verifyAuth("my-tok")).resolves.toEqual({ ok: true });
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/auth/verify",
-      expect.objectContaining({
-        method: "GET",
-        headers: { Authorization: "Bearer my-tok" },
-      }),
-    );
+    await fetchAuthMe();
+    await logout();
+    await fetchAccountCookie();
+    await saveAccountCookie("  smfc1:abc  ");
+    await deleteAccountCookie();
+    await listJobs();
+    await clearJobHistory();
+    await fetchAdminWhitelist();
+    await addAdminWhitelistEmail(" User@Example.com ");
+    await deleteAdminWhitelistEmail("id-1");
+
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method])).toEqual([
+      ["/api/auth/me", "GET"],
+      ["/api/auth/logout", "POST"],
+      ["/api/account/cookie", "GET"],
+      ["/api/account/cookie", "PUT"],
+      ["/api/account/cookie", "DELETE"],
+      ["/api/jobs", "GET"],
+      ["/api/jobs/history", "DELETE"],
+      ["/api/admin/whitelist", "GET"],
+      ["/api/admin/whitelist", "POST"],
+      ["/api/admin/whitelist/id-1", "DELETE"],
+    ]);
+
+    expect(fetchMock.mock.calls[3]?.[1]?.body).toBe(JSON.stringify({ cookie_code: "smfc1:abc" }));
+    expect(fetchMock.mock.calls[8]?.[1]?.body).toBe(JSON.stringify({ email: "User@Example.com" }));
   });
 
-  it("builds encoded WebSocket URL", () => {
-    expect(buildWsUrl("abc+123")).toMatch(/^wss?:\/\/.+\/api\/ws\?token=abc%2B123$/);
+  it("builds WebSocket URL without token query param", () => {
+    expect(buildWsUrl()).toMatch(/^wss?:\/\/.+\/api\/ws$/);
+    expect(buildWsUrl()).not.toContain("token=");
   });
 });

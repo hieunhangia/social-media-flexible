@@ -11,6 +11,8 @@ pub enum AppError {
     #[error("{0}")]
     Unauthorized(String),
     #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
     Storage(String),
     #[error("{0}")]
     Canceled(String),
@@ -30,6 +32,7 @@ impl AppError {
             Self::RangeNotSatisfiable(_) => "range_not_satisfiable",
             Self::BadRequest(_) => "bad_request",
             Self::Unauthorized(_) => "unauthorized",
+            Self::Forbidden(_) => "forbidden",
             Self::Storage(_) => "storage",
             Self::Canceled(_) => "canceled",
             Self::Download(_) => "download",

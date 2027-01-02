@@ -93,8 +93,9 @@ describe("format utilities", () => {
       "Không thể kết nối tới máy chủ. Vui lòng kiểm tra mạng và thử lại.",
     );
     expect(formatClientError({ status: 401 })).toBe(
-      "Mã truy cập chưa đúng. Vui lòng kiểm tra và nhập lại.",
+      "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
     );
+    expect(formatClientError({ status: 403 })).toBe("Không có quyền truy cập.");
     expect(formatClientError({ status: 404 })).toBe("Không tìm thấy nội dung hoặc tác vụ yêu cầu.");
     expect(formatClientError({ status: 410 })).toBe(
       "Tệp này đã hết thời gian lưu và được dọn dẹp.",

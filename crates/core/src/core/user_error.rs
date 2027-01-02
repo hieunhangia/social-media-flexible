@@ -63,6 +63,7 @@ pub enum UserErrorKind {
     Canceled,
     InterruptedByRestart,
     Unauthorized,
+    Forbidden,
     FileExpired,
     JobNotFound,
     FileNotFound,
@@ -116,6 +117,7 @@ impl UserErrorKind {
             Self::Canceled => "canceled",
             Self::InterruptedByRestart => "interrupted_by_restart",
             Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
             Self::FileExpired => "file_expired",
             Self::JobNotFound => "job_not_found",
             Self::FileNotFound => "file_not_found",
@@ -206,17 +208,14 @@ pub fn format_app_error(
         AppError::Canceled(_) => UserError::from_kind(UserErrorKind::Canceled, surface),
         AppError::Unauthorized(msg) => {
             let lower = msg.to_ascii_lowercase();
-            let text = if lower.contains("not configured") {
-                "Máy chủ chưa cấu hình mã truy cập."
-            } else if lower.contains("missing api token") {
-                "Vui lòng nhập mã truy cập trước khi tiếp tục."
-            } else if lower.contains("invalid api token") {
-                "Mã truy cập chưa đúng. Vui lòng kiểm tra và nhập lại."
+            let text = if lower.contains("download signature") {
+                "Liên kết tải không hợp lệ hoặc đã hết quyền truy cập."
             } else {
-                "Phiên hoặc liên kết tải không hợp lệ hoặc đã hết quyền truy cập."
+                "Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại."
             };
             UserError::new(UserErrorKind::Unauthorized, text)
         }
+        AppError::Forbidden(_) => UserError::new(UserErrorKind::Forbidden, "Không có quyền truy cập."),
         AppError::Gone(_) => UserError::from_kind(UserErrorKind::FileExpired, surface),
         AppError::RangeNotSatisfiable(_) => {
             UserError::from_kind(UserErrorKind::InvalidRange, surface)
@@ -1122,8 +1121,9 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
             }
         },
         UserErrorKind::Unauthorized => {
-            "Phiên hoặc liên kết tải không hợp lệ hoặc đã hết quyền truy cập."
+            "Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại."
         }
+        UserErrorKind::Forbidden => "Không có quyền truy cập.",
         UserErrorKind::FileExpired => "Tệp này đã hết thời gian lưu và được dọn dẹp.",
         UserErrorKind::JobNotFound => "Không tìm thấy tác vụ tải này. Có thể mục đã bị xóa.",
         UserErrorKind::FileNotFound => {
@@ -1632,39 +1632,34 @@ mod tests {
         );
         assert_eq!(
             format_app_error(
-                &AppError::Unauthorized("API token not configured".into()),
+                &AppError::Unauthorized("missing session".into()),
                 None,
                 ClientSurface::Web
             )
             .message,
-            "Máy chủ chưa cấu hình mã truy cập."
+            "Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại."
         );
         assert_eq!(
             format_app_error(
-                &AppError::Unauthorized("missing api token".into()),
+                &AppError::Unauthorized("invalid download signature".into()),
                 None,
                 ClientSurface::Web
             )
             .message,
-            "Vui lòng nhập mã truy cập trước khi tiếp tục."
+            "Liên kết tải không hợp lệ hoặc đã hết quyền truy cập."
         );
         assert_eq!(
             format_app_error(
-                &AppError::Unauthorized("invalid api token".into()),
+                &AppError::Forbidden("denied".into()),
                 None,
                 ClientSurface::Web
-            )
-            .message,
-            "Mã truy cập chưa đúng. Vui lòng kiểm tra và nhập lại."
-        );
-        assert_eq!(
-            format_app_error(
-                &AppError::Unauthorized("expired signed link".into()),
-                None,
-                ClientSurface::Web
-            )
-            .message,
-            "Phiên hoặc liên kết tải không hợp lệ hoặc đã hết quyền truy cập."
+            ),
+            UserError {
+                kind: UserErrorKind::Forbidden,
+                code: "forbidden",
+                message: "Không có quyền truy cập.".to_owned(),
+                requires_cookie: false,
+            }
         );
         assert_eq!(
             format_app_error(&AppError::Gone("expired".into()), None, ClientSurface::Web).kind,

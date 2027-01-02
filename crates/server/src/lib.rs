@@ -1,6 +1,9 @@
 pub mod api;
 pub mod config;
+pub mod crypto;
+pub mod db;
 pub mod error;
+pub mod oauth;
 pub mod signed_link;
 pub mod tool_updater;
 pub mod zip_stream;
@@ -18,6 +21,7 @@ use axum::http::header;
 use axum::middleware;
 use axum::response::IntoResponse;
 use axum::response::Response;
+use axum::routing::delete;
 use axum::routing::get;
 use axum::routing::post;
 use rust_embed::RustEmbed;
@@ -118,11 +122,32 @@ fn serve_asset(path: &str, cache_control: &'static str, req_headers: &HeaderMap)
 
 pub fn build_router(state: AppState) -> Router {
     let allowed_origins = state.config.allowed_origins.clone();
-    let protected_api = Router::new()
-        .route("/api/auth/verify", get(api::auth::verify_auth))
+
+    let admin_api = Router::new()
         .route("/api/system/status", get(api::system::system_status))
+        .route(
+            "/api/admin/whitelist",
+            get(api::admin::list_whitelist).post(api::admin::add_whitelist_email),
+        )
+        .route(
+            "/api/admin/whitelist/{id}",
+            delete(api::admin::delete_whitelist_email),
+        )
+        .route_layer(middleware::from_fn(api::auth::require_admin));
+
+    let protected_api = Router::new()
+        .route(
+            "/api/account/cookie",
+            get(api::account::get_account_cookie)
+                .put(api::account::put_account_cookie)
+                .delete(api::account::delete_account_cookie),
+        )
         .route("/api/inspect", post(api::jobs::inspect_media))
-        .route("/api/jobs", post(api::jobs::create_job))
+        .route(
+            "/api/jobs",
+            get(api::jobs::list_jobs).post(api::jobs::create_job),
+        )
+        .route("/api/jobs/history", delete(api::jobs::clear_job_history))
         .route(
             "/api/jobs/{id}",
             get(api::jobs::get_job).delete(api::jobs::delete_job),
@@ -138,19 +163,26 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/jobs/{id}/cancel", post(api::jobs::cancel_job))
         .route("/api/jobs/{id}/retry", post(api::jobs::retry_job))
         .route("/api/ws", get(api::ws::ws_handler))
+        .merge(admin_api)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
-            api::auth::require_api_token,
+            api::auth::require_auth,
         ));
 
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/auth/me", get(api::auth::auth_me))
+        .route("/api/auth/google/login", get(api::auth::google_login))
+        .route("/api/auth/google/callback", get(api::auth::google_callback))
+        .route("/api/auth/logout", post(api::auth::logout))
         .route(
             "/dl/file/{id}/{index}",
             get(api::jobs::download_signed_file),
         )
         .route("/dl/archive/{id}", get(api::jobs::download_signed_archive))
         .route("/", get(spa_index_handler))
+        .route("/login", get(spa_index_handler))
+        .route("/admin/white-list-email", get(spa_index_handler))
         .route("/favicon.svg", get(favicon_handler))
         .route("/assets/{*path}", get(hashed_asset_handler))
         .merge(protected_api)

@@ -3,13 +3,12 @@ import type { FormEvent, MouseEvent } from "react";
 import { useAuth } from "../context/AuthContext.tsx";
 import { useCookieModal } from "../context/CookieModalContext.tsx";
 import { ApiError } from "../lib/api.ts";
-import { isValidCookieCodeFormat } from "../lib/cookie-storage.ts";
+import { isValidCookieCodeFormat } from "../lib/cookie-format.ts";
 import { formatClientError } from "../lib/format.ts";
 
 export function CookieModal() {
-  const { cookieCode: savedCookieCode, saveCookieCode, modalConfig, closeCookieModal } =
-    useCookieModal();
-  const { handleAuthFailure } = useAuth();
+  const { hasCookie, saveCookieCode, modalConfig, closeCookieModal } = useCookieModal();
+  const { handleAuthError } = useAuth();
   const [cookieCode, setCookieCode] = useState("");
   const [visible, setVisible] = useState(false);
   const [error, setError] = useState("");
@@ -73,12 +72,12 @@ export function CookieModal() {
     setSubmitting(true);
     try {
       await modalConfig.onSubmit(trimmed);
-      saveCookieCode(trimmed);
+      await saveCookieCode(trimmed);
       closeCookieModal();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         closeCookieModal();
-        handleAuthFailure(formatClientError(err));
+        handleAuthError(err.status);
         return;
       }
       setError(formatClientError(err, "Không thể sử dụng chuỗi cookie này. Vui lòng thử lại."));
@@ -113,12 +112,12 @@ export function CookieModal() {
         </p>
         <p className="modal-hint">
           Mở extension trên trình duyệt, nhấn <strong>Copy cookie tải video</strong> rồi dán chuỗi{" "}
-          <code>smfc1:...</code> vào ô bên dưới. Cookie sẽ được lưu lâu dài trên trình duyệt này
-          (không lưu trên máy chủ) để dùng cho các lần tải sau.
+          <code>smfc1:...</code> vào ô bên dưới. Cookie sẽ được mã hóa và lưu theo tài khoản đăng
+          nhập để dùng cho các lần tải sau.
         </p>
-        {savedCookieCode && (
+        {hasCookie && (
           <p className="modal-hint">
-            Cookie đang lưu trên trình duyệt có thể đã hết hạn hoặc thiếu tên miền này. Dán chuỗi{" "}
+            Cookie đang lưu cho tài khoản có thể đã hết hạn hoặc thiếu tên miền này. Dán chuỗi{" "}
             <code>smfc1:...</code> mới để cập nhật.
           </p>
         )}

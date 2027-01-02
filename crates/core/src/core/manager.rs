@@ -96,7 +96,7 @@ pub enum JobEvent {
     Snapshot { jobs: Vec<Job> },
     JobCreated { job: Job },
     JobUpdated { job: Job },
-    JobDeleted { id: Uuid },
+    JobDeleted { id: Uuid, owner_id: Option<Uuid> },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -108,6 +108,8 @@ pub struct InspectInput {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateJobInput {
+    #[serde(default)]
+    pub owner_id: Option<Uuid>,
     pub source_url: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -150,6 +152,8 @@ pub struct EngineConfig {
     pub file_ttl_seconds: Option<u64>,
     pub storage_layout: StorageLayout,
     pub compute_album_crc32: bool,
+    #[allow(dead_code)]
+    pub retain_expired_job_history: bool,
 }
 
 #[derive(Clone)]
@@ -289,6 +293,48 @@ impl JobManager {
         }
         if !broadcast_cleared && !job.output_files.is_empty() {
             return Ok(false);
+        }
+
+        if self.inner.config.retain_expired_job_history {
+            let work_dir = self
+                .inner
+                .config
+                .temp_dir
+                .join(format!("job_{}", short_uuid(id)));
+            let removed_work_dir = work_dir.exists();
+            let _ = tokio::fs::remove_dir_all(&work_dir).await;
+            let removed_lock = self
+                .inner
+                .job_work_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id)
+                .is_some();
+            let removed_selection = self
+                .inner
+                .job_selections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id)
+                .is_some();
+
+            if broadcast_cleared {
+                let updated = self
+                    .inner
+                    .store
+                    .update_job(
+                        id,
+                        JobPatch {
+                            output_files: Some(Vec::new()),
+                            ..JobPatch::default()
+                        },
+                    )
+                    .await?;
+                self.broadcast(JobEvent::JobUpdated { job: updated });
+                return Ok(true);
+            }
+
+            return Ok(removed_work_dir || removed_lock || removed_selection);
         }
 
         if !self.inner.store.delete_job(id).await? {
@@ -585,6 +631,7 @@ impl JobManager {
 
         let record = NewJobRecord {
             id: Uuid::new_v4(),
+            owner_id: input.owner_id,
             source_url,
             platform,
             lane,
@@ -724,6 +771,7 @@ impl JobManager {
 
     pub async fn delete_job(&self, id: Uuid) -> Result<(), AppError> {
         let job = self.get_job(id).await?;
+        let owner_id = job.owner_id;
 
         if let Some(run) = self.remove_run(id) {
             run.cancel.cancel();
@@ -754,12 +802,13 @@ impl JobManager {
             .remove(&id);
 
         self.inner.store.delete_job(id).await?;
-        self.broadcast(JobEvent::JobDeleted { id });
+        self.broadcast(JobEvent::JobDeleted { id, owner_id });
         Ok(())
     }
 
     pub async fn remove_job_record(&self, id: Uuid) -> Result<(), AppError> {
-        let _ = self.get_job(id).await?;
+        let job = self.get_job(id).await?;
+        let owner_id = job.owner_id;
         if let Some(run) = self.remove_run(id) {
             run.cancel.cancel();
         }
@@ -776,7 +825,7 @@ impl JobManager {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
         self.inner.store.delete_job(id).await?;
-        self.broadcast(JobEvent::JobDeleted { id });
+        self.broadcast(JobEvent::JobDeleted { id, owner_id });
         Ok(())
     }
 

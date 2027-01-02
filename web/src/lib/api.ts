@@ -1,13 +1,18 @@
 import type {
+  AccountCookieStatus,
   ApiErrorResponse,
   ApiJob,
+  AuthMeResponse,
+  ClearHistoryResponse,
   CreateJobPayload,
   DeleteJobResponse,
+  DeleteWhitelistResponse,
   DownloadLinkResponse,
   InspectResult,
-  VerifyAuthResponse,
+  LogoutResponse,
+  WhitelistEntry,
+  WhitelistResponse,
 } from "../types/api.ts";
-import { getStoredToken } from "./auth-storage.ts";
 
 export interface ApiErrorOptions {
   detailCode?: string | null;
@@ -41,17 +46,13 @@ export class ApiError extends Error {
 export interface ApiRequestOptions {
   method?: string;
   body?: unknown;
-  token?: string;
 }
 
 export async function apiRequest<T>(
   path: string,
-  { method = "GET", body, token }: ApiRequestOptions = {},
+  { method = "GET", body }: ApiRequestOptions = {},
 ): Promise<T> {
-  const resolvedToken = token !== undefined ? token : getStoredToken();
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${resolvedToken}`,
-  };
+  const headers: Record<string, string> = {};
 
   let serializedBody: string | undefined;
   if (body !== undefined) {
@@ -65,6 +66,7 @@ export async function apiRequest<T>(
       method,
       headers,
       body: serializedBody,
+      credentials: "same-origin",
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Network error";
@@ -104,12 +106,41 @@ export async function apiRequest<T>(
   return data as T;
 }
 
-export function verifyAuth(token: string): Promise<VerifyAuthResponse> {
-  return apiRequest<VerifyAuthResponse>("/api/auth/verify", { token });
+export function fetchAuthMe(): Promise<AuthMeResponse> {
+  return apiRequest<AuthMeResponse>("/api/auth/me");
 }
 
-export function getJob(token: string, id: string): Promise<ApiJob> {
-  return apiRequest<ApiJob>(`/api/jobs/${encodeURIComponent(id)}`, { token });
+export function logout(): Promise<LogoutResponse> {
+  return apiRequest<LogoutResponse>("/api/auth/logout", { method: "POST" });
+}
+
+export function fetchAccountCookie(): Promise<AccountCookieStatus> {
+  return apiRequest<AccountCookieStatus>("/api/account/cookie");
+}
+
+export function saveAccountCookie(cookieCode: string): Promise<AccountCookieStatus> {
+  return apiRequest<AccountCookieStatus>("/api/account/cookie", {
+    method: "PUT",
+    body: { cookie_code: cookieCode.trim() },
+  });
+}
+
+export function deleteAccountCookie(): Promise<AccountCookieStatus> {
+  return apiRequest<AccountCookieStatus>("/api/account/cookie", {
+    method: "DELETE",
+  });
+}
+
+export function listJobs(): Promise<ApiJob[]> {
+  return apiRequest<ApiJob[]>("/api/jobs");
+}
+
+export function clearJobHistory(): Promise<ClearHistoryResponse> {
+  return apiRequest<ClearHistoryResponse>("/api/jobs/history", { method: "DELETE" });
+}
+
+export function getJob(id: string): Promise<ApiJob> {
+  return apiRequest<ApiJob>(`/api/jobs/${encodeURIComponent(id)}`);
 }
 
 export interface InspectMediaParams {
@@ -117,10 +148,7 @@ export interface InspectMediaParams {
   cookie_code?: string;
 }
 
-export function inspectMedia(
-  token: string,
-  { source_url, cookie_code }: InspectMediaParams,
-): Promise<InspectResult> {
+export function inspectMedia({ source_url, cookie_code }: InspectMediaParams): Promise<InspectResult> {
   const payload: InspectMediaParams = { source_url };
   if (typeof cookie_code === "string" && cookie_code.trim() !== "") {
     payload.cookie_code = cookie_code.trim();
@@ -128,11 +156,10 @@ export function inspectMedia(
   return apiRequest<InspectResult>("/api/inspect", {
     method: "POST",
     body: payload,
-    token,
   });
 }
 
-export function createJob(token: string, payload: CreateJobPayload): Promise<ApiJob> {
+export function createJob(payload: CreateJobPayload): Promise<ApiJob> {
   const body: CreateJobPayload = { source_url: payload.source_url };
   if (payload.title && payload.title.trim() !== "") {
     body.title = payload.title.trim();
@@ -155,51 +182,57 @@ export function createJob(token: string, payload: CreateJobPayload): Promise<Api
   if (typeof payload.cookie_code === "string" && payload.cookie_code.trim() !== "") {
     body.cookie_code = payload.cookie_code.trim();
   }
-  return apiRequest<ApiJob>("/api/jobs", { method: "POST", body, token });
+  return apiRequest<ApiJob>("/api/jobs", { method: "POST", body });
 }
 
-export function cancelJob(token: string, id: string): Promise<ApiJob> {
+export function cancelJob(id: string): Promise<ApiJob> {
   return apiRequest<ApiJob>(`/api/jobs/${encodeURIComponent(id)}/cancel`, {
     method: "POST",
-    token,
   });
 }
 
-export function retryJob(token: string, id: string, cookieCode?: string): Promise<ApiJob> {
+export function retryJob(id: string, cookieCode?: string): Promise<ApiJob> {
   const cleanedCookie = typeof cookieCode === "string" ? cookieCode.trim() : "";
   return apiRequest<ApiJob>(`/api/jobs/${encodeURIComponent(id)}/retry`, {
     method: "POST",
     ...(cleanedCookie ? { body: { cookie_code: cleanedCookie } } : {}),
-    token,
   });
 }
 
-export function deleteJob(token: string, id: string): Promise<DeleteJobResponse> {
+export function deleteJob(id: string): Promise<DeleteJobResponse> {
   return apiRequest<DeleteJobResponse>(`/api/jobs/${encodeURIComponent(id)}`, {
     method: "DELETE",
-    token,
   });
 }
 
-export function fetchJobFileLink(
-  token: string,
-  id: string,
-  index: number,
-): Promise<DownloadLinkResponse> {
+export function fetchJobFileLink(id: string, index: number): Promise<DownloadLinkResponse> {
   return apiRequest<DownloadLinkResponse>(
     `/api/jobs/${encodeURIComponent(id)}/files/${index}/link`,
-    { token },
   );
 }
 
-export function fetchJobArchiveLink(token: string, id: string): Promise<DownloadLinkResponse> {
-  return apiRequest<DownloadLinkResponse>(`/api/jobs/${encodeURIComponent(id)}/archive/link`, {
-    token,
+export function fetchJobArchiveLink(id: string): Promise<DownloadLinkResponse> {
+  return apiRequest<DownloadLinkResponse>(`/api/jobs/${encodeURIComponent(id)}/archive/link`);
+}
+
+export function fetchAdminWhitelist(): Promise<WhitelistResponse> {
+  return apiRequest<WhitelistResponse>("/api/admin/whitelist");
+}
+
+export function addAdminWhitelistEmail(email: string): Promise<WhitelistEntry> {
+  return apiRequest<WhitelistEntry>("/api/admin/whitelist", {
+    method: "POST",
+    body: { email: email.trim() },
   });
 }
 
-export function buildWsUrl(token?: string): string {
-  const resolvedToken = token !== undefined ? token : getStoredToken();
+export function deleteAdminWhitelistEmail(id: string): Promise<DeleteWhitelistResponse> {
+  return apiRequest<DeleteWhitelistResponse>(`/api/admin/whitelist/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function buildWsUrl(): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}/api/ws?token=${encodeURIComponent(resolvedToken)}`;
+  return `${proto}//${window.location.host}/api/ws`;
 }

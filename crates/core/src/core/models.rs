@@ -190,6 +190,8 @@ pub struct StoredFile {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     pub id: Uuid,
+    #[serde(default, skip_serializing)]
+    pub owner_id: Option<Uuid>,
     pub source_url: String,
     pub platform: Platform,
     pub lane: JobLane,
@@ -210,6 +212,8 @@ pub struct Job {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewJobRecord {
     pub id: Uuid,
+    #[serde(default)]
+    pub owner_id: Option<Uuid>,
     pub source_url: String,
     pub platform: Platform,
     pub lane: JobLane,

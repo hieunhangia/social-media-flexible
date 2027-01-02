@@ -246,7 +246,10 @@ export function formatClientError(
       return "Không thể kết nối tới máy chủ. Vui lòng kiểm tra mạng và thử lại.";
     }
     if (shaped.status === 401) {
-      return "Mã truy cập chưa đúng. Vui lòng kiểm tra và nhập lại.";
+      return "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.";
+    }
+    if (shaped.status === 403) {
+      return "Không có quyền truy cập.";
     }
     if (shaped.status === 404) {
       return "Không tìm thấy nội dung hoặc tác vụ yêu cầu.";

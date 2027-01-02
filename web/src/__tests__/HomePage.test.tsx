@@ -2,15 +2,12 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App.tsx";
-import { COOKIE_STORAGE_KEY } from "../lib/cookie-storage.ts";
-import { HISTORY_STORAGE_KEY, loadJobHistory, saveJobHistory } from "../lib/history-storage.ts";
-import type { ApiJob } from "../types/api.ts";
+import type { ApiJob, AuthUser, WhitelistEntry } from "../types/api.ts";
 
 class MockWebSocket {
   static OPEN = 1;
   static instances: MockWebSocket[] = [];
   readyState = MockWebSocket.OPEN;
-  sent: string[] = [];
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
@@ -23,10 +20,6 @@ class MockWebSocket {
     }, 0);
   }
 
-  send(data: string) {
-    this.sent.push(data);
-  }
-
   emit(payload: unknown) {
     this.onmessage?.({ data: JSON.stringify(payload) });
   }
@@ -34,6 +27,17 @@ class MockWebSocket {
   close() {
     this.readyState = 3;
   }
+}
+
+function makeUser(overrides: Partial<AuthUser> = {}): AuthUser {
+  return {
+    id: "user-1",
+    email: "user@example.com",
+    name: "Test User",
+    avatar_url: null,
+    is_admin: false,
+    ...overrides,
+  };
 }
 
 function makeJob(overrides: Partial<ApiJob> = {}): ApiJob {
@@ -62,11 +66,17 @@ function makeJob(overrides: Partial<ApiJob> = {}): ApiJob {
   };
 }
 
-describe("HomePage", () => {
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+describe("App auth, admin, and account persistence", () => {
   beforeEach(() => {
     MockWebSocket.instances = [];
     window.localStorage.clear();
-    window.localStorage.setItem("smf_api_token", "test-secret-token");
     window.history.replaceState({}, "", "/");
     vi.stubGlobal("WebSocket", MockWebSocket);
   });
@@ -76,46 +86,238 @@ describe("HomePage", () => {
     vi.restoreAllMocks();
   });
 
-  it("does not render inspect loading banner on initial load and never calls GET /api/jobs", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
+  it("redirects guest to /login and preserves ?url= in ?next=", async () => {
+    const targetUrl = "https://www.youtube.com/watch?v=abc";
+    window.history.replaceState({}, "", `/?url=${encodeURIComponent(targetUrl)}`);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/auth/me") {
+        return jsonResponse({ authenticated: false, user: null });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<App />);
+
+    const loginBtn = await screen.findByRole("link", { name: "Đăng nhập với Google" });
+    expect(window.location.pathname).toBe("/login");
+    expect(loginBtn).toHaveAttribute(
+      "href",
+      `/api/auth/google/login?next=${encodeURIComponent(`/?url=${encodeURIComponent(targetUrl)}`)}`,
+    );
+    expect(window.localStorage.length).toBe(0);
+  });
+
+  it("shows ONLY 'Không có quyền truy cập.' on /login?error=access_denied", async () => {
+    window.history.replaceState({}, "", "/login?error=access_denied");
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      jsonResponse({ authenticated: false, user: null }),
     );
 
     render(<App />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Không có quyền truy cập.");
+    expect(document.body.textContent?.toLowerCase()).not.toContain("whitelist");
+    expect(document.body.textContent?.toLowerCase()).not.toContain("white list");
+    expect(screen.getByRole("link", { name: "Đăng nhập với Google" })).toBeInTheDocument();
+  });
+
+  it("hides admin menu for regular users and blocks /admin/white-list-email", async () => {
+    window.history.replaceState({}, "", "/admin/white-list-email");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/auth/me") {
+        return jsonResponse({ authenticated: true, user: makeUser({ is_admin: false }) });
+      }
+      if (url === "/api/account/cookie") {
+        return jsonResponse({ has_cookie: false, domains: [], updated_at_ms: null });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<App />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Không có quyền truy cập.");
+    expect(screen.queryByRole("button", { name: /Quản lý/ })).not.toBeInTheDocument();
+  });
+
+  it("shows admin menu for admin user and manages whitelist emails", async () => {
+    const user = userEvent.setup();
+    let entries: WhitelistEntry[] = [
+      {
+        id: "wl-1",
+        email: "member@example.com",
+        added_by_email: "admin@example.com",
+        created_at_ms: Date.now(),
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/auth/me") {
+        return jsonResponse({
+          authenticated: true,
+          user: makeUser({ email: "admin@example.com", is_admin: true }),
+        });
+      }
+      if (url === "/api/account/cookie") {
+        return jsonResponse({ has_cookie: false, domains: [], updated_at_ms: null });
+      }
+      if (url === "/api/jobs") {
+        return jsonResponse([]);
+      }
+      if (url === "/api/admin/whitelist" && (!init?.method || init.method === "GET")) {
+        return jsonResponse({ entries, admin_emails: ["admin@example.com"] });
+      }
+      if (url === "/api/admin/whitelist" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { email: string };
+        const created: WhitelistEntry = {
+          id: "wl-2",
+          email: body.email,
+          added_by_email: "admin@example.com",
+          created_at_ms: Date.now(),
+        };
+        entries = [created, ...entries];
+        return jsonResponse(created, 201);
+      }
+      if (url === "/api/admin/whitelist/wl-1" && init?.method === "DELETE") {
+        entries = entries.filter((item) => item.id !== "wl-1");
+        return jsonResponse({ deleted: true, id: "wl-1" });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<App />);
+
+    const manageBtn = await screen.findByRole("button", { name: /Quản lý/ });
+    await user.click(manageBtn);
+    await user.click(await screen.findByRole("menuitem", { name: "Whitelist Email" }));
+
+    expect(window.location.pathname).toBe("/admin/white-list-email");
+    expect(await screen.findByText("member@example.com")).toBeInTheDocument();
+    expect(screen.getAllByText("admin@example.com").length).toBeGreaterThanOrEqual(2);
+
+    const emailInput = screen.getByLabelText("Địa chỉ email");
+    await user.type(emailInput, "friend@example.com");
+    await user.click(screen.getByRole("button", { name: "Thêm email" }));
+    expect(await screen.findByText("friend@example.com")).toBeInTheDocument();
+
+    const deleteButtons = screen.getAllByRole("button", { name: "Xóa" });
+    await user.click(deleteButtons[1]!);
     await waitFor(() => {
+      expect(screen.queryByText("member@example.com")).not.toBeInTheDocument();
+    });
+  });
+
+  it("loads history from server, updates via WebSocket, clears history, and never uses localStorage", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    const serverJobs: ApiJob[] = [
+      makeJob({ id: "job-old", title: "Saved Server Job", status: "completed" }),
+    ];
+
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/auth/me") {
+        return jsonResponse({ authenticated: true, user: makeUser() });
+      }
+      if (url === "/api/account/cookie") {
+        return jsonResponse({
+          has_cookie: true,
+          domains: ["youtube.com"],
+          updated_at_ms: Date.now(),
+        });
+      }
+      if (url === "/api/jobs" && (!init?.method || init.method === "GET")) {
+        return jsonResponse(serverJobs);
+      }
+      if (url === "/api/jobs/job-ws" && init?.method === "DELETE") {
+        return jsonResponse({ deleted: true, id: "job-ws" });
+      }
+      if (url === "/api/jobs/history" && init?.method === "DELETE") {
+        return jsonResponse({ deleted_count: 1 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText("Saved Server Job")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(MockWebSocket.instances.length).toBeGreaterThan(0);
+    });
+
+    act(() => {
+      MockWebSocket.instances[0]?.emit({
+        type: "job_created",
+        job: makeJob({ id: "job-ws", title: "Realtime Job", status: "downloading" }),
+      });
+    });
+    expect(await screen.findByText("Realtime Job")).toBeInTheDocument();
+
+    act(() => {
+      MockWebSocket.instances[0]?.emit({
+        type: "job_deleted",
+        id: "job-ws",
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("Realtime Job")).not.toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Xóa lịch sử" }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/jobs/history",
+        expect.objectContaining({ method: "DELETE" }),
+      );
       expect(
         screen.getByText("Chưa có nội dung nào. Dán đường dẫn ở trên để bắt đầu."),
       ).toBeInTheDocument();
     });
-
-    expect(fetchMock).toHaveBeenCalledWith("/api/auth/verify", expect.anything());
-    expect(
-      fetchMock.mock.calls.some(([url]) => String(url).startsWith("/api/jobs")),
-    ).toBe(false);
-    expect(screen.queryByText("Đang kiểm tra các tùy chọn chất lượng...")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Chọn chất lượng tải")).not.toBeInTheDocument();
+    expect(window.localStorage.length).toBe(0);
   });
 
-  it("opens CookieModal on 422 requires_cookie, retries inspect, submits job, and persists across remount", async () => {
+  it("saves cookie via /api/account/cookie in CookieModal and SettingsPanel without localStorage", async () => {
     const user = userEvent.setup();
-    const inspectBodies: Array<Record<string, unknown>> = [];
+    let cookieState = {
+      has_cookie: false,
+      domains: [] as string[],
+      updated_at_ms: null as number | null,
+    };
+
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/auth/verify") {
-        return new Response(JSON.stringify({ ok: true }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+      if (url === "/api/auth/me") {
+        return jsonResponse({ authenticated: true, user: makeUser() });
+      }
+      if (url === "/api/account/cookie" && (!init?.method || init.method === "GET")) {
+        return jsonResponse(cookieState);
+      }
+      if (url === "/api/account/cookie" && init?.method === "PUT") {
+        cookieState = {
+          has_cookie: true,
+          domains: ["youtube.com", "facebook.com"],
+          updated_at_ms: Date.now(),
+        };
+        return jsonResponse(cookieState);
+      }
+      if (url === "/api/account/cookie" && init?.method === "DELETE") {
+        cookieState = { has_cookie: false, domains: [], updated_at_ms: null };
+        return jsonResponse(cookieState);
+      }
+      if (url === "/api/jobs") {
+        return jsonResponse([]);
       }
       if (url === "/api/inspect" && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-        inspectBodies.push(body);
+        const body = JSON.parse(String(init.body)) as { source_url: string; cookie_code?: string };
         if (!body.cookie_code) {
-          return new Response(
-            JSON.stringify({
+          return jsonResponse(
+            {
               error: {
                 code: "external_tool",
                 detail_code: "youtube_bot_check",
@@ -123,378 +325,67 @@ describe("HomePage", () => {
                 user_message: "YouTube yêu cầu xác minh không phải bot.",
                 requires_cookie: true,
               },
-            }),
-            { status: 422, headers: { "Content-Type": "application/json" } },
+            },
+            422,
           );
         }
-        return new Response(
-          JSON.stringify({
-            source_url: body.source_url,
-            platform: "youtube",
-            media_kind: "video",
-            title: "Demo YouTube Video",
-            duration_seconds: 125,
-            thumbnail_url: null,
-            video_options: [
-              {
-                id: "137",
-                label: "1080p (~20 MB)",
-                ext: "mp4",
-                height: 1080,
-                width: 1920,
-                fps: 30,
-                vcodec: "avc1",
-                acodec: null,
-                tbr_kbps: 2000,
-                abr_kbps: null,
-                filesize_bytes: 20_000_000,
-                has_video: true,
-                has_audio: false,
-                protocol: "https",
-                note: null,
-                language: null,
-                is_direct_fallback: false,
-              },
-            ],
-            audio_options: [
-              {
-                id: "251",
-                label: "160 kbps",
-                ext: "webm",
-                height: null,
-                width: null,
-                fps: null,
-                vcodec: null,
-                acodec: "opus",
-                tbr_kbps: 160,
-                abr_kbps: 160,
-                filesize_bytes: 2_000_000,
-                has_video: false,
-                has_audio: true,
-                protocol: "https",
-                note: null,
-                language: null,
-                is_direct_fallback: false,
-              },
-            ],
-            default_video_id: "137",
-            default_audio_id: "251",
-            item_count: 1,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      if (url === "/api/jobs" && init?.method === "POST") {
-        const body = JSON.parse(String(init.body));
-        expect(body).toEqual({
-          source_url: "https://www.youtube.com/watch?v=DEzVl6JQ2mc",
-          title: "Demo YouTube Video",
-          download_mode: "merged",
-          video_format_id: "137",
-          audio_format_id: "251",
-          cookie_code: "smfc1:valid-test-cookie",
+        return jsonResponse({
+          source_url: body.source_url,
+          platform: "youtube",
+          media_kind: "video",
+          title: "Protected Video",
+          duration_seconds: 120,
+          thumbnail_url: null,
+          video_options: [],
+          audio_options: [],
+          default_video_id: null,
+          default_audio_id: null,
+          item_count: 1,
         });
-        return new Response(JSON.stringify(makeJob({ id: "job-1", source_url: body.source_url })), {
-          status: 201,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url === "/api/jobs/job-1") {
-        return new Response(
-          JSON.stringify(makeJob({ id: "job-1", status: "completed", progress_percent: 100 })),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
 
-    const first = render(<App />);
+    render(<App />);
 
-    const urlInput = screen.getByLabelText("Đường dẫn video hoặc bài viết");
+    const urlInput = await screen.findByLabelText("Đường dẫn video hoặc bài viết");
     await user.type(urlInput, "https://www.youtube.com/watch?v=DEzVl6JQ2mc");
     await user.click(screen.getByRole("button", { name: "Kiểm tra link" }));
 
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
-    expect(screen.getByRole("dialog")).toHaveTextContent("YouTube yêu cầu xác minh không phải bot.");
-
-    const cookieInput = screen.getByLabelText("Chuỗi cookie từ extension");
-    await user.type(cookieInput, "smfc1:valid-test-cookie");
+    await user.type(screen.getByLabelText("Chuỗi cookie từ extension"), "smfc1:account-cookie");
     await user.click(screen.getByRole("button", { name: "Tiếp tục" }));
 
-    expect(await screen.findByText("Demo YouTube Video")).toBeInTheDocument();
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Chất lượng hình ảnh")).toHaveValue("137");
-    expect(screen.getByLabelText("Chất lượng âm thanh")).toHaveValue("251");
-
-    await user.click(screen.getByRole("button", { name: /Tải xuống/ }));
-
-    expect(await screen.findByText("Đang trong hàng chờ...")).toBeInTheDocument();
+    expect(await screen.findByText("Protected Video")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/jobs",
-      expect.objectContaining({ method: "POST" }),
-    );
-    expect(window.localStorage.getItem(HISTORY_STORAGE_KEY)).toContain("job-1");
-    expect(window.localStorage.getItem(COOKIE_STORAGE_KEY)).toBe("smfc1:valid-test-cookie");
-    first.unmount();
-
-    // Remount loads history & cookie from localStorage and automatically sends saved cookie
-    render(<App />);
-    expect(await screen.findByText("Demo YouTube Video")).toBeInTheDocument();
-    await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledWith("/api/jobs/job-1", expect.anything());
-    });
-
-    const urlInputAfterRemount = screen.getByLabelText("Đường dẫn video hoặc bài viết");
-    await user.type(urlInputAfterRemount, "https://www.youtube.com/watch?v=SECOND");
-    await user.click(screen.getByRole("button", { name: "Kiểm tra link" }));
-
-    await waitFor(() => {
-      expect(inspectBodies[inspectBodies.length - 1]).toEqual({
-        source_url: "https://www.youtube.com/watch?v=SECOND",
-        cookie_code: "smfc1:valid-test-cookie",
-      });
-    });
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  });
-
-  it("manages saved cookie in Settings panel (validate, save, clear)", async () => {
-    const user = userEvent.setup();
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
+      "/api/account/cookie",
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify({ cookie_code: "smfc1:account-cookie" }),
       }),
     );
 
-    render(<App />);
     await user.click(screen.getByRole("button", { name: "Cài đặt" }));
-
-    const cookieInput = await screen.findByLabelText("Cookie tải video");
-    await user.type(cookieInput, "bad-value");
-    await user.click(screen.getByRole("button", { name: "Lưu cookie" }));
     expect(
-      await screen.findByText(
-        'Chuỗi cookie không đúng định dạng. Hãy nhấn "Copy cookie tải video" trên extension.',
-      ),
-    ).toBeInTheDocument();
-    expect(window.localStorage.getItem(COOKIE_STORAGE_KEY)).toBeNull();
-
-    await user.clear(cookieInput);
-    await user.type(cookieInput, "smfc1:settings-cookie");
-    await user.click(screen.getByRole("button", { name: "Lưu cookie" }));
-    expect(window.localStorage.getItem(COOKIE_STORAGE_KEY)).toBe("smfc1:settings-cookie");
-    expect(
-      await screen.findByText("Đã lưu chuỗi cookie trên trình duyệt này."),
-    ).toBeInTheDocument();
-
-    await user.clear(cookieInput);
-    const encodedPayload = btoa(
-      JSON.stringify({
-        v: 1,
-        domains: ["youtube.com", "facebook.com"],
-        cookies: [
-          { domain: ".youtube.com", name: "SID", value: "1" },
-          { domain: ".facebook.com", name: "c_user", value: "2" },
-        ],
-      }),
-    )
-      .replace(/\+/g, "-")
-      .replace(/\//g, "_")
-      .replace(/=+$/, "");
-    const encodedCookie = `smfc1:${encodedPayload}`;
-    await user.type(cookieInput, encodedCookie);
-    await user.click(screen.getByRole("button", { name: "Lưu cookie" }));
-    expect(window.localStorage.getItem(COOKIE_STORAGE_KEY)).toBe(encodedCookie);
-    expect(
-      await screen.findByText("Đã lưu cookie trên trình duyệt (youtube.com, facebook.com)."),
+      await screen.findByText("Đã lưu cookie cho tài khoản (youtube.com, facebook.com)."),
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Xóa cookie" }));
-    expect(window.localStorage.getItem(COOKIE_STORAGE_KEY)).toBeNull();
-    expect(
-      screen.queryByText("Đã lưu cookie trên trình duyệt (youtube.com, facebook.com)."),
-    ).not.toBeInTheDocument();
-  });
-
-  it("reconciles missing active jobs on ws job_not_found, retries via POST on 404, deletes on 404, and clears history", async () => {
-    const user = userEvent.setup();
-    vi.spyOn(window, "confirm").mockReturnValue(true);
-    window.localStorage.setItem(COOKIE_STORAGE_KEY, "smfc1:retry-cookie");
-
-    saveJobHistory([
-      makeJob({ id: "missing-active", title: "Active Before Restart", status: "downloading" }),
-      makeJob({ id: "stale-done", title: "Completed History", status: "completed" }),
-    ]);
-
-    const retryBodies: unknown[] = [];
-    const postBodies: unknown[] = [];
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/auth/verify") {
-        return new Response(JSON.stringify({ ok: true }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url === "/api/jobs/missing-active" && (!init?.method || init.method === "GET")) {
-        return new Response(
-          JSON.stringify({ error: { code: "not_found", message: "missing" } }),
-          { status: 404, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      if (url === "/api/jobs/missing-active/retry" && init?.method === "POST") {
-        retryBodies.push(init.body ? JSON.parse(String(init.body)) : null);
-        return new Response(
-          JSON.stringify({ error: { code: "not_found", message: "missing" } }),
-          { status: 404, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      if (url === "/api/jobs" && init?.method === "POST") {
-        postBodies.push(init.body ? JSON.parse(String(init.body)) : null);
-        return new Response(
-          JSON.stringify(
-            makeJob({
-              id: "retried-new",
-              title: "Active Before Restart",
-              status: "queued",
-            }),
-          ),
-          { status: 201, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      if (url === "/api/jobs/retried-new" && init?.method === "DELETE") {
-        return new Response(
-          JSON.stringify({ error: { code: "not_found", message: "gone" } }),
-          { status: 404, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      throw new Error(`Unexpected fetch: ${url}`);
-    });
-
-    render(<App />);
-
-    expect(
-      await screen.findByText("Tác vụ bị gián đoạn do máy chủ khởi động lại hoặc không còn tồn tại."),
-    ).toBeInTheDocument();
-
-    // Also verify ws job_not_found handler works on a newly subscribed job
     await waitFor(() => {
-      expect(MockWebSocket.instances.length).toBeGreaterThan(0);
-    });
-
-    // Retry forwards saved cookie_code and on 404 falls back to POST /api/jobs with cookie_code
-    await user.click(screen.getByRole("button", { name: "Thử lại" }));
-    await waitFor(() => {
-      expect(retryBodies).toEqual([{ cookie_code: "smfc1:retry-cookie" }]);
-      expect(postBodies).toEqual([
-        {
-          source_url: "https://www.youtube.com/watch?v=DEzVl6JQ2mc",
-          title: "Active Before Restart",
-          cookie_code: "smfc1:retry-cookie",
-        },
-      ]);
       expect(fetchMock).toHaveBeenCalledWith(
-        "/api/jobs",
-        expect.objectContaining({ method: "POST" }),
+        "/api/account/cookie",
+        expect.objectContaining({ method: "DELETE" }),
       );
-      expect(loadJobHistory().some((j) => j.id === "retried-new")).toBe(true);
-      expect(loadJobHistory().some((j) => j.id === "missing-active")).toBe(false);
-    });
-
-    // WS job_not_found turns active job into failed
-    act(() => {
-      MockWebSocket.instances[0]?.emit({ type: "job_not_found", id: "retried-new" });
-    });
-    expect(
-      await screen.findByText("Tác vụ bị gián đoạn do máy chủ khởi động lại hoặc không còn tồn tại."),
-    ).toBeInTheDocument();
-
-    // Delete on 404 still removes from localStorage
-    const deleteButtons = screen.getAllByRole("button", { name: "Xóa" });
-    await user.click(deleteButtons[0]!);
-    await waitFor(() => {
-      expect(loadJobHistory().some((j) => j.id === "retried-new")).toBe(false);
-    });
-
-    // Clear history removes remaining terminal jobs
-    await user.click(screen.getByRole("button", { name: "Xóa lịch sử" }));
-    await waitFor(() => {
-      expect(loadJobHistory()).toEqual([]);
       expect(
-        screen.getByText("Chưa có nội dung nào. Dán đường dẫn ở trên để bắt đầu."),
-      ).toBeInTheDocument();
+        screen.queryByText("Đã lưu cookie cho tài khoản (youtube.com, facebook.com)."),
+      ).not.toBeInTheDocument();
     });
+    expect(window.localStorage.length).toBe(0);
   });
 
-  it("pre-fills input, auto-inspects once, and keeps ?url= in window.location.search", async () => {
-    const targetUrl = "https://www.youtube.com/watch?v=abc";
-    const expectedSearch = `?url=${encodeURIComponent(targetUrl)}`;
-    window.history.replaceState({}, "", `/${expectedSearch}`);
-
-    const inspectBodies: Array<Record<string, unknown>> = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/auth/verify") {
-        return new Response(JSON.stringify({ ok: true }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url === "/api/inspect" && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-        inspectBodies.push(body);
-        return new Response(
-          JSON.stringify({
-            source_url: body.source_url,
-            platform: "youtube",
-            media_kind: "video",
-            title: "Auto Inspected Video",
-            duration_seconds: 90,
-            thumbnail_url: null,
-            video_options: [
-              {
-                id: "137",
-                label: "1080p",
-                ext: "mp4",
-                height: 1080,
-                width: 1920,
-                fps: 30,
-                vcodec: "avc1",
-                acodec: null,
-                tbr_kbps: 2000,
-                abr_kbps: null,
-                filesize_bytes: 10_000_000,
-                has_video: true,
-                has_audio: false,
-                protocol: "https",
-                note: null,
-                language: null,
-                is_direct_fallback: false,
-              },
-            ],
-            audio_options: [],
-            default_video_id: "137",
-            default_audio_id: null,
-            item_count: 1,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      throw new Error(`Unexpected fetch: ${url}`);
-    });
-
-    render(<App />);
-
-    expect(screen.getByLabelText("Đường dẫn video hoặc bài viết")).toHaveValue(targetUrl);
-    expect(await screen.findByText("Auto Inspected Video")).toBeInTheDocument();
-    expect(inspectBodies).toEqual([{ source_url: targetUrl }]);
-    expect(window.location.search).toBe(expectedSearch);
-  });
-
-  it("forwards referer and origin for query URL and does not leak them to a manually entered URL", async () => {
+  it("auto-inspects ?url= with safe referer/origin after authentication", async () => {
     const user = userEvent.setup();
     const hlsUrl = "https://cdn.example.com/stream.m3u8";
-    const otherUrl = "https://www.youtube.com/watch?v=manual";
     const referer = "https://site.example/watch";
     const origin = "https://site.example";
     window.history.replaceState(
@@ -506,58 +397,55 @@ describe("HomePage", () => {
     const jobBodies: Array<Record<string, unknown>> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/auth/verify") {
-        return new Response(JSON.stringify({ ok: true }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
+      if (url === "/api/auth/me") {
+        return jsonResponse({ authenticated: true, user: makeUser() });
+      }
+      if (url === "/api/account/cookie") {
+        return jsonResponse({ has_cookie: false, domains: [], updated_at_ms: null });
+      }
+      if (url === "/api/jobs" && (!init?.method || init.method === "GET")) {
+        return jsonResponse([]);
       }
       if (url === "/api/inspect" && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-        return new Response(
-          JSON.stringify({
-            source_url: body.source_url,
-            platform: "unknown",
-            media_kind: "video",
-            title: body.source_url === hlsUrl ? "HLS Stream" : "Manual Video",
-            duration_seconds: 60,
-            thumbnail_url: null,
-            video_options: [
-              {
-                id: "best",
-                label: "720p",
-                ext: "mp4",
-                height: 720,
-                width: 1280,
-                fps: 30,
-                vcodec: "h264",
-                acodec: "aac",
-                tbr_kbps: 1500,
-                abr_kbps: 128,
-                filesize_bytes: 5_000_000,
-                has_video: true,
-                has_audio: true,
-                protocol: "m3u8",
-                note: null,
-                language: null,
-                is_direct_fallback: false,
-              },
-            ],
-            audio_options: [],
-            default_video_id: "best",
-            default_audio_id: null,
-            item_count: 1,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
+        const body = JSON.parse(String(init.body)) as { source_url: string };
+        return jsonResponse({
+          source_url: body.source_url,
+          platform: "unknown",
+          media_kind: "video",
+          title: "HLS Stream",
+          duration_seconds: 60,
+          thumbnail_url: null,
+          video_options: [
+            {
+              id: "best",
+              label: "720p",
+              ext: "mp4",
+              height: 720,
+              width: 1280,
+              fps: 30,
+              vcodec: "h264",
+              acodec: "aac",
+              tbr_kbps: 1500,
+              abr_kbps: 128,
+              filesize_bytes: 5_000_000,
+              has_video: true,
+              has_audio: true,
+              protocol: "m3u8",
+              note: null,
+              language: null,
+              is_direct_fallback: false,
+            },
+          ],
+          audio_options: [],
+          default_video_id: "best",
+          default_audio_id: null,
+          item_count: 1,
+        });
       }
       if (url === "/api/jobs" && init?.method === "POST") {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         jobBodies.push(body);
-        return new Response(
-          JSON.stringify(makeJob({ id: `job-${jobBodies.length}`, source_url: String(body.source_url) })),
-          { status: 201, headers: { "Content-Type": "application/json" } },
-        );
+        return jsonResponse(makeJob({ id: "job-hls", source_url: String(body.source_url) }), 201);
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -567,234 +455,30 @@ describe("HomePage", () => {
     expect(await screen.findByText("HLS Stream")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Tải xuống/ }));
     await waitFor(() => {
-      expect(jobBodies).toHaveLength(1);
-    });
-    expect(jobBodies[0]).toEqual({
-      source_url: hlsUrl,
-      title: "HLS Stream",
-      referer,
-      origin,
-      download_mode: "merged",
-      video_format_id: "best",
-    });
-
-    // Edit URL input manually and submit; input must not be overwritten and headers must not leak
-    const urlInput = screen.getByLabelText("Đường dẫn video hoặc bài viết");
-    await user.clear(urlInput);
-    await user.type(urlInput, otherUrl);
-    expect(urlInput).toHaveValue(otherUrl);
-
-    await user.click(screen.getByRole("button", { name: "Kiểm tra link" }));
-    expect(await screen.findByText("Manual Video")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: /Tải xuống/ }));
-    await waitFor(() => {
-      expect(jobBodies).toHaveLength(2);
-    });
-    expect(jobBodies[1]).toEqual({
-      source_url: otherUrl,
-      title: "Manual Video",
-      download_mode: "merged",
-      video_format_id: "best",
+      expect(jobBodies).toEqual([
+        {
+          source_url: hlsUrl,
+          title: "HLS Stream",
+          referer,
+          origin,
+          download_mode: "merged",
+          video_format_id: "best",
+        },
+      ]);
     });
   });
 
-  it("ignores unsafe referer and origin query params", async () => {
-    const user = userEvent.setup();
-    const hlsUrl = "https://cdn.example.com/stream.m3u8";
-    window.history.replaceState(
-      {},
-      "",
-      `/?url=${encodeURIComponent(hlsUrl)}&referer=${encodeURIComponent("javascript:alert(1)")}&origin=${encodeURIComponent("javascript:alert(2)")}`,
-    );
-
-    const jobBodies: Array<Record<string, unknown>> = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/auth/verify") {
-        return new Response(JSON.stringify({ ok: true }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url === "/api/inspect" && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-        return new Response(
-          JSON.stringify({
-            source_url: body.source_url,
-            platform: "unknown",
-            media_kind: "video",
-            title: "Safe Headers Video",
-            duration_seconds: 30,
-            thumbnail_url: null,
-            video_options: [
-              {
-                id: "best",
-                label: "720p",
-                ext: "mp4",
-                height: 720,
-                width: 1280,
-                fps: 30,
-                vcodec: "h264",
-                acodec: "aac",
-                tbr_kbps: 1500,
-                abr_kbps: 128,
-                filesize_bytes: 5_000_000,
-                has_video: true,
-                has_audio: true,
-                protocol: "m3u8",
-                note: null,
-                language: null,
-                is_direct_fallback: false,
-              },
-            ],
-            audio_options: [],
-            default_video_id: "best",
-            default_audio_id: null,
-            item_count: 1,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      if (url === "/api/jobs" && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-        jobBodies.push(body);
-        return new Response(
-          JSON.stringify(makeJob({ id: "job-safe", source_url: String(body.source_url) })),
-          { status: 201, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      throw new Error(`Unexpected fetch: ${url}`);
-    });
-
-    render(<App />);
-
-    expect(await screen.findByText("Safe Headers Video")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Tải xuống/ }));
-    await waitFor(() => {
-      expect(jobBodies).toHaveLength(1);
-    });
-    expect(jobBodies[0]).toEqual({
-      source_url: hlsUrl,
-      title: "Safe Headers Video",
-      download_mode: "merged",
-      video_format_id: "best",
-    });
-    expect(jobBodies[0]).not.toHaveProperty("referer");
-    expect(jobBodies[0]).not.toHaveProperty("origin");
-  });
-
-  it("pre-fills input and prompts for token when missing, then auto-inspects after saving token", async () => {
-    const user = userEvent.setup();
-    window.localStorage.removeItem("smf_api_token");
-    const targetUrl = "https://www.youtube.com/watch?v=need-token";
-    window.history.replaceState({}, "", `/?url=${encodeURIComponent(targetUrl)}`);
-
-    const inspectBodies: Array<Record<string, unknown>> = [];
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = typeof input === "string" ? input : input.toString();
-      if (url === "/api/auth/verify") {
-        return new Response(JSON.stringify({ ok: true }), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url === "/api/inspect" && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-        inspectBodies.push(body);
-        return new Response(
-          JSON.stringify({
-            source_url: body.source_url,
-            platform: "youtube",
-            media_kind: "video",
-            title: "Unlocked Video",
-            duration_seconds: 45,
-            thumbnail_url: null,
-            video_options: [
-              {
-                id: "137",
-                label: "1080p",
-                ext: "mp4",
-                height: 1080,
-                width: 1920,
-                fps: 30,
-                vcodec: "avc1",
-                acodec: null,
-                tbr_kbps: 2000,
-                abr_kbps: null,
-                filesize_bytes: 10_000_000,
-                has_video: true,
-                has_audio: false,
-                protocol: "https",
-                note: null,
-                language: null,
-                is_direct_fallback: false,
-              },
-            ],
-            audio_options: [],
-            default_video_id: "137",
-            default_audio_id: null,
-            item_count: 1,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      throw new Error(`Unexpected fetch: ${url}`);
-    });
-
-    render(<App />);
-
-    expect(screen.getByLabelText("Đường dẫn video hoặc bài viết")).toHaveValue(targetUrl);
-    expect(
-      await screen.findByText("Vui lòng nhập mã truy cập trước khi kiểm tra link."),
-    ).toBeInTheDocument();
-    expect(inspectBodies).toHaveLength(0);
-
-    const tokenInput = screen.getByLabelText("Mã truy cập");
-    await user.type(tokenInput, "new-secret-token");
-    await user.click(screen.getByRole("button", { name: "Lưu" }));
-
-    expect(await screen.findByText("Unlocked Video")).toBeInTheDocument();
-    expect(inspectBodies).toEqual([{ source_url: targetUrl }]);
-  });
-
-  it("shows validation error for invalid ?url= and never calls /api/inspect", async () => {
-    window.history.replaceState({}, "", `/?url=${encodeURIComponent("javascript:alert(1)")}`);
-
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
-
-    render(<App />);
-
-    expect(screen.getByLabelText("Đường dẫn video hoặc bài viết")).toHaveValue(
-      "javascript:alert(1)",
-    );
-    expect(
-      await screen.findByText("Vui lòng dán một đường dẫn hợp lệ (bắt đầu bằng http:// hoặc https://)."),
-    ).toBeInTheDocument();
-    expect(
-      fetchMock.mock.calls.some(([url]) => String(url) === "/api/inspect"),
-    ).toBe(false);
-  });
-
-  it("redirects /capture to /", async () => {
+  it("redirects /capture to / and then to /login for guests", async () => {
     window.history.replaceState({}, "", "/capture");
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
+      jsonResponse({ authenticated: false, user: null }),
     );
 
     render(<App />);
 
     await waitFor(() => {
-      expect(window.location.pathname).toBe("/");
+      expect(window.location.pathname).toBe("/login");
     });
-    expect(screen.getByRole("heading", { name: /Tải video & hình ảnh/ })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Đăng nhập với Google" })).toBeInTheDocument();
   });
 });

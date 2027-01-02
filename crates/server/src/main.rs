@@ -1,8 +1,12 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use smf_core::core::models::now_epoch_ms;
 use smf_core::storage::FileStorage;
 use smf_core::storage::LocalFileStorage;
+use smf_server::db::PostgresStore;
+use smf_server::db::ServerStore;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -14,6 +18,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cfg = smf_server::config::AppConfig::from_env()?;
+    if cfg.admin_emails.is_empty() {
+        tracing::warn!(
+            "ADMIN_EMAILS is empty; no account will have admin privileges to manage /admin/white-list-email"
+        );
+    }
+
+    let db_store = PostgresStore::connect(&cfg.database_url).await?;
+    db_store.migrate().await?;
+    let db: Arc<dyn ServerStore> = Arc::new(db_store);
+
+    let interrupted = db.mark_interrupted_jobs_failed().await?;
+    if interrupted > 0 {
+        tracing::info!("Marked {interrupted} interrupted job(s) as failed");
+    }
+    let expired_sessions = db.delete_expired_sessions(now_epoch_ms()).await?;
+    if expired_sessions > 0 {
+        tracing::info!("Cleaned up {expired_sessions} expired session(s)");
+    }
 
     tokio::fs::create_dir_all(&cfg.temp_dir).await?;
     let cleaned = smf_core::core::manager::cleanup_temp_dir(&cfg.temp_dir).await;
@@ -24,27 +46,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file_storage: Arc<dyn FileStorage> =
         Arc::new(LocalFileStorage::new(cfg.storage_dir.clone()));
     file_storage.init().await?;
-    let leftover_files = file_storage.list_files().await?;
-    if !leftover_files.is_empty() {
-        let keys: Vec<String> = leftover_files.into_iter().map(|f| f.key).collect();
-        let removed = file_storage.delete_files(&keys).await?;
-        if removed > 0 {
-            tracing::info!("Cleaned up {removed} leftover file(s) from previous server session");
-        }
+
+    let existing_keys: HashSet<String> = file_storage
+        .list_files()
+        .await?
+        .into_iter()
+        .map(|f| f.key)
+        .collect();
+    let cleared_missing = db.clear_missing_output_files(&existing_keys).await?;
+    if cleared_missing > 0 {
+        tracing::info!("Cleared missing file references from {cleared_missing} job record(s)");
     }
     tracing::info!(
-        "Initialized local storage '{}' (scratch: '{}', TTL: {}s)",
+        "Initialized local storage '{}' (scratch: '{}', TTL: {}s, admins: {})",
         cfg.storage_dir.display(),
         cfg.temp_dir.display(),
-        cfg.file_ttl_seconds
+        cfg.file_ttl_seconds,
+        cfg.admin_emails.len()
     );
 
-    let state = smf_server::api::state::AppState::new(cfg.clone(), Arc::clone(&file_storage))?;
+    let state = smf_server::api::state::AppState::new(
+        cfg.clone(),
+        Arc::clone(&db),
+        Arc::clone(&file_storage),
+    )?;
     let manager = state.manager.clone();
 
     let (retention_cancel, retention_token) = smf_core::core::cancel::cancel_pair();
     let retention_manager = manager.clone();
     let retention_storage = Arc::clone(&file_storage);
+    let retention_db = Arc::clone(&db);
     let retention_ttl = cfg.file_ttl_seconds;
     let retention_max_mb = cfg.max_storage_mb;
     let retention_interval = Duration::from_secs(cfg.cleanup_interval_seconds);
@@ -85,6 +116,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Err(err) => {
                             tracing::warn!("Retention sweep failed: {err}");
                         }
+                    }
+
+                    if let Err(err) = retention_db.delete_expired_sessions(now_epoch_ms()).await {
+                        tracing::warn!("Failed to prune expired sessions: {err}");
                     }
                 }
             }

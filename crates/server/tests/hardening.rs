@@ -31,6 +31,9 @@ use smf_core::storage::OpenedFile;
 use smf_core::storage::StorageInfo;
 use smf_core::storage::StoredFileSummary;
 use smf_server::api::state::AppState;
+use smf_server::db::MemoryServerStore;
+use smf_server::db::ServerStore;
+use smf_core::storage::JobStore;
 use smf_server::config::AppConfig;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
@@ -149,7 +152,13 @@ fn make_state(
     let config = AppConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
-        api_token: "hardening-test-token".to_string(),
+        database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: "hardening-test-session-secret-012345".to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
         temp_dir,
         storage_dir,
         ytdlp_path,
@@ -164,7 +173,7 @@ fn make_state(
         tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
-    let state = AppState::new(config, storage.clone()).expect("app state");
+    let state = AppState::new(config, Arc::new(MemoryServerStore::new()) as Arc<dyn ServerStore>, storage.clone()).expect("app state");
     (state, storage)
 }
 
@@ -239,19 +248,21 @@ async fn start_fast_media_server(payload: Vec<u8>) -> (String, tokio::task::Join
 #[test]
 fn app_config_from_lookup_derives_data_dir_and_rejects_overlapping_paths() {
     let base = |key: &str| match key {
-        "API_TOKEN" => Some("super-strong-secret-token-2026".to_owned()),
+        "SESSION_SECRET" => Some("super-strong-secret-token-2026".to_owned()),
+        "GOOGLE_CLIENT_ID" => Some("google-cid".to_owned()),
+        "GOOGLE_CLIENT_SECRET" => Some("google-csecret".to_owned()),
         _ => None,
     };
 
-    for bad in [None, Some(""), Some("   "), Some("change-me-local-token")] {
+    for bad in [None, Some(""), Some("   "), Some("short"), Some("change-me-session-secret")] {
         let err = AppConfig::from_lookup(|key| {
-            if key == "API_TOKEN" {
+            if key == "SESSION_SECRET" {
                 bad.map(str::to_owned)
             } else {
                 base(key)
             }
         })
-        .expect_err("weak or missing API_TOKEN must be rejected");
+        .expect_err("weak or missing SESSION_SECRET must be rejected");
         assert!(matches!(err, AppError::BadRequest(_)));
     }
 
@@ -270,7 +281,7 @@ fn app_config_from_lookup_derives_data_dir_and_rejects_overlapping_paths() {
     let cfg = AppConfig::from_lookup(base).expect("valid config should succeed");
     assert_eq!(cfg.host, "0.0.0.0");
     assert_eq!(cfg.port, 8787);
-    assert_eq!(cfg.api_token, "super-strong-secret-token-2026");
+    assert_eq!(cfg.session_secret, "super-strong-secret-token-2026");
     assert_eq!(cfg.temp_dir, PathBuf::from("/data/work"));
     assert_eq!(cfg.storage_dir, PathBuf::from("/data/files"));
     assert_eq!(cfg.file_ttl_seconds, 3600);
@@ -280,9 +291,8 @@ fn app_config_from_lookup_derives_data_dir_and_rejects_overlapping_paths() {
 
     // Custom DATA_DIR propagates to derived paths
     let custom = AppConfig::from_lookup(|key| match key {
-        "API_TOKEN" => Some("strong-token".to_owned()),
         "DATA_DIR" => Some("/srv/smf".to_owned()),
-        _ => None,
+        _ => base(key),
     })
     .expect("custom data dir");
     assert_eq!(custom.temp_dir, PathBuf::from("/srv/smf/work"));
@@ -297,10 +307,9 @@ fn app_config_from_lookup_derives_data_dir_and_rejects_overlapping_paths() {
     ];
     for (temp, storage) in invalid_cases {
         let err = AppConfig::from_lookup(|key| match key {
-            "API_TOKEN" => Some("strong-token".to_owned()),
             "TEMP_DIR" => Some(temp.to_owned()),
             "STORAGE_DIR" => Some(storage.to_owned()),
-            _ => None,
+            _ => base(key),
         })
         .expect_err("overlapping paths must be rejected");
         assert!(
@@ -336,6 +345,7 @@ async fn shutdown_cancels_inflight_download_and_cleans_temp_dir() {
     let job = state
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: format!("{base_url}/slow.mp4"),
             title: Some("slow_shutdown".to_string()),
             referer: None,
@@ -418,6 +428,7 @@ async fn rapid_cancel_and_retry_prevents_stale_overwrite() {
     let job = state
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: "https://www.tiktok.com/@user/video/42".to_string(),
             title: None,
             referer: None,
@@ -495,7 +506,7 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
         storage_dir.clone(),
         "definitely-missing-yt-dlp".to_string(),
     );
-    let store = state.store.clone();
+    let store: Arc<dyn JobStore> = state.db.clone();
     let mut rx = state.manager.subscribe();
     let now = now_epoch_ms();
 
@@ -505,6 +516,7 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     let expired_id = Uuid::new_v4();
     store
         .insert_job(NewJobRecord {
+            owner_id: None,
             id: expired_id,
             source_url: "https://www.facebook.com/watch/?v=expired".to_string(),
             platform: Platform::Facebook,
@@ -540,6 +552,7 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     let active_id = Uuid::new_v4();
     store
         .insert_job(NewJobRecord {
+            owner_id: None,
             id: active_id,
             source_url: "https://www.facebook.com/watch/?v=active".to_string(),
             platform: Platform::Facebook,
@@ -574,6 +587,7 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     let quota_old_id = Uuid::new_v4();
     store
         .insert_job(NewJobRecord {
+            owner_id: None,
             id: quota_old_id,
             source_url: "https://www.facebook.com/watch/?v=old".to_string(),
             platform: Platform::Facebook,
@@ -607,6 +621,7 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     let quota_new_id = Uuid::new_v4();
     store
         .insert_job(NewJobRecord {
+            owner_id: None,
             id: quota_new_id,
             source_url: "https://www.facebook.com/watch/?v=new".to_string(),
             platform: Platform::Facebook,
@@ -645,6 +660,7 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     let fresh_failed_id = Uuid::new_v4();
     store
         .insert_job(NewJobRecord {
+            owner_id: None,
             id: fresh_failed_id,
             source_url: "https://www.youtube.com/watch?v=freshfail".to_string(),
             platform: Platform::Youtube,
@@ -678,6 +694,7 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     std::fs::write(stale_work_dir.join("part.tmp"), b"checkpoint").expect("write checkpoint");
     store
         .insert_job(NewJobRecord {
+            owner_id: None,
             id: stale_failed_id,
             source_url: "https://www.youtube.com/watch?v=stalefail".to_string(),
             platform: Platform::Youtube,
@@ -746,15 +763,19 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     assert!(storage.contains_key(active_key));
     assert!(storage.contains_key(orphan_fresh_key));
 
-    // Expired & quota-evicted jobs are completely evicted from the in-memory store
-    assert!(store.get_job(expired_id).await.expect("get expired").is_none());
-    assert!(
-        store
-            .get_job(quota_old_id)
-            .await
-            .expect("get quota old")
-            .is_none()
-    );
+    // Expired & quota-evicted jobs preserve history rows with output_files cleared
+    let expired_after = store
+        .get_job(expired_id)
+        .await
+        .expect("get expired")
+        .expect("expired history row must be preserved");
+    assert!(expired_after.output_files.is_empty());
+    let quota_old_after = store
+        .get_job(quota_old_id)
+        .await
+        .expect("get quota old")
+        .expect("quota evicted history row must be preserved");
+    assert!(quota_old_after.output_files.is_empty());
     assert!(
         store
             .get_job(fresh_failed_id)
@@ -764,17 +785,16 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
     );
     assert!(store.get_job(active_id).await.expect("get active").is_some());
 
-    // Zero-TTL pass (simulated age > TTL) evicts stale terminal jobs without files and their checkpoint dirs
-    let report_stale = prune_storage(&state.manager, storage.as_ref(), 0, 0)
+    // Zero-TTL pass cleans stale scratch/checkpoint dirs while preserving DB history rows
+    let _report_stale = prune_storage(&state.manager, storage.as_ref(), 0, 0)
         .await
         .expect("prune stale terminal");
-    assert!(report_stale.jobs_pruned >= 2);
     assert!(
         store
             .get_job(stale_failed_id)
             .await
             .expect("get stale failed")
-            .is_none()
+            .is_some()
     );
     assert!(
         !stale_work_dir.exists(),
@@ -806,7 +826,9 @@ async fn prune_storage_handles_1h_ttl_quota_orphans_active_and_outage_resilience
 #[test]
 fn app_config_parses_and_validates_youtube_env_vars() {
     let cfg = AppConfig::from_lookup(|key| match key {
-        "API_TOKEN" => Some("strong-secret".to_owned()),
+        "SESSION_SECRET" => Some("super-strong-secret-key-2026".to_owned()),
+        "GOOGLE_CLIENT_ID" => Some("cid".to_owned()),
+        "GOOGLE_CLIENT_SECRET" => Some("csecret".to_owned()),
         "YOUTUBE_PLAYER_CLIENTS" => Some("tv_downgraded,web".to_owned()),
         _ => None,
     })
@@ -899,6 +921,7 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
     let job1 = state1
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: "https://www.youtube.com/watch?v=wait1".to_owned(),
             title: None,
             referer: None,
@@ -955,6 +978,7 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
     let job2 = state2
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: "https://youtu.be/fb403".to_owned(),
             title: None,
             referer: None,
@@ -997,7 +1021,13 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
     let cfg3 = AppConfig {
         host: "127.0.0.1".to_owned(),
         port: 0,
-        api_token: "hardening-test-token".to_owned(),
+        database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: "hardening-test-session-secret-012345".to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
         temp_dir: dir.path().join("work3"),
         storage_dir: dir.path().join("files3"),
         ytdlp_path: ytdlp_bot.to_string_lossy().into_owned(),
@@ -1012,10 +1042,11 @@ async fn youtube_job_waits_for_available_at_and_falls_back_on_403_and_skips_gall
         tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
-    let state3 = AppState::new(cfg3, storage3).expect("state3");
+    let state3 = AppState::new(cfg3, Arc::new(MemoryServerStore::new()) as Arc<dyn ServerStore>, storage3).expect("state3");
     let job3 = state3
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: "https://www.youtube.com/watch?v=bot".to_owned(),
             title: None,
             referer: None,
@@ -1140,6 +1171,7 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
     let job1 = state1
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: "https://www.tiktok.com/@u/video/111".to_owned(),
             title: None,
             referer: None,
@@ -1192,6 +1224,7 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
     let job2 = state2
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: "https://www.tiktok.com/@u/video/222".to_owned(),
             title: None,
             referer: None,
@@ -1239,7 +1272,13 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
     let cfg4 = AppConfig {
         host: "127.0.0.1".to_owned(),
         port: 0,
-        api_token: "hardening-test-token".to_owned(),
+        database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: "hardening-test-session-secret-012345".to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
         temp_dir: dir.path().join("work4"),
         storage_dir: dir.path().join("files4"),
         ytdlp_path: yt_audio.to_string_lossy().into_owned(),
@@ -1254,10 +1293,11 @@ async fn tiktok_job_sends_decoded_cookies_falls_back_on_403_recovers_direct_and_
         tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
-    let state4 = AppState::new(cfg4, storage4.clone()).expect("state4");
+    let state4 = AppState::new(cfg4, Arc::new(MemoryServerStore::new()) as Arc<dyn ServerStore>, storage4.clone()).expect("state4");
     let job4 = state4
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: "https://www.tiktok.com/@u/video/444".to_owned(),
             title: None,
             referer: None,
@@ -1359,11 +1399,16 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
 
     let storage1 = Arc::new(FaultInjectStorage::new(dir.path().join("files1")));
     std::fs::create_dir_all(dir.path().join("files1")).expect("files1");
-    let state1 = AppState::new(
-        AppConfig {
+    let state1 = AppState::new(AppConfig {
             host: "127.0.0.1".to_owned(),
             port: 0,
-            api_token: "hardening-test-token".to_owned(),
+            database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: "hardening-test-session-secret-012345".to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
             temp_dir: dir.path().join("work1"),
             storage_dir: dir.path().join("files1"),
             ytdlp_path: tt_yt.to_string_lossy().into_owned(),
@@ -1377,9 +1422,7 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
             cleanup_interval_seconds: 60,
             tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
-        },
-        storage1.clone(),
-    )
+        }, Arc::new(MemoryServerStore::new()) as Arc<dyn ServerStore>, storage1.clone())
     .expect("state1");
 
     let tt_url = "https://www.tiktok.com/@u/video/9001";
@@ -1399,6 +1442,7 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
     let tt_job = state1
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: tt_url.to_owned(),
             title: None,
             referer: None,
@@ -1437,11 +1481,16 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
 
     let storage2 = Arc::new(FaultInjectStorage::new(dir.path().join("files2")));
     std::fs::create_dir_all(dir.path().join("files2")).expect("files2");
-    let state2 = AppState::new(
-        AppConfig {
+    let state2 = AppState::new(AppConfig {
             host: "127.0.0.1".to_owned(),
             port: 0,
-            api_token: "hardening-test-token".to_owned(),
+            database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: "hardening-test-session-secret-012345".to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
             temp_dir: dir.path().join("work2"),
             storage_dir: dir.path().join("files2"),
             ytdlp_path: ig_yt.to_string_lossy().into_owned(),
@@ -1455,9 +1504,7 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
             cleanup_interval_seconds: 60,
             tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
-        },
-        storage2.clone(),
-    )
+        }, Arc::new(MemoryServerStore::new()) as Arc<dyn ServerStore>, storage2.clone())
     .expect("state2");
 
     let ig_url = "https://www.instagram.com/p/C8mixed123/";
@@ -1475,6 +1522,7 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
     let ig_job = state2
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: ig_url.to_owned(),
             title: None,
             referer: None,
@@ -1516,11 +1564,16 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
 
     let storage3 = Arc::new(FaultInjectStorage::new(dir.path().join("files3")));
     std::fs::create_dir_all(dir.path().join("files3")).expect("files3");
-    let state3 = AppState::new(
-        AppConfig {
+    let state3 = AppState::new(AppConfig {
             host: "127.0.0.1".to_owned(),
             port: 0,
-            api_token: "hardening-test-token".to_owned(),
+            database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: "hardening-test-session-secret-012345".to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
             temp_dir: dir.path().join("work3"),
             storage_dir: dir.path().join("files3"),
             ytdlp_path: fb_yt.to_string_lossy().into_owned(),
@@ -1534,9 +1587,7 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
             cleanup_interval_seconds: 60,
             tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
-        },
-        storage3.clone(),
-    )
+        }, Arc::new(MemoryServerStore::new()) as Arc<dyn ServerStore>, storage3.clone())
     .expect("state3");
 
     let fb_url = "https://www.facebook.com/mypage/posts/123456";
@@ -1558,6 +1609,7 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
     let fb_job = state3
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: fb_url.to_owned(),
             title: None,
             referer: None,
@@ -1655,6 +1707,7 @@ async fn inspect_cache_hit_with_audio_only_mode_without_format_id_succeeds() {
     let job = state
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: url.to_owned(),
             title: None,
             referer: None,
@@ -1755,11 +1808,16 @@ async fn instagram_avatar_uses_gallery_dl_only_on_success_and_429_failure() {
 
     let storage1 = Arc::new(FaultInjectStorage::new(dir.path().join("files1")));
     std::fs::create_dir_all(dir.path().join("files1")).expect("files1");
-    let state1 = AppState::new(
-        AppConfig {
+    let state1 = AppState::new(AppConfig {
             host: "127.0.0.1".to_owned(),
             port: 0,
-            api_token: "hardening-test-token".to_owned(),
+            database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: "hardening-test-session-secret-012345".to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
             temp_dir: dir.path().join("work1"),
             storage_dir: dir.path().join("files1"),
             ytdlp_path: yt_script.to_string_lossy().into_owned(),
@@ -1773,9 +1831,7 @@ async fn instagram_avatar_uses_gallery_dl_only_on_success_and_429_failure() {
             cleanup_interval_seconds: 60,
             tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
-        },
-        storage1.clone(),
-    )
+        }, Arc::new(MemoryServerStore::new()) as Arc<dyn ServerStore>, storage1.clone())
     .expect("state1");
 
     let profile_url = "https://www.instagram.com/nasa/?igsh=1";
@@ -1793,6 +1849,7 @@ async fn instagram_avatar_uses_gallery_dl_only_on_success_and_429_failure() {
     let job = state1
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: profile_url.to_owned(),
             title: None,
             referer: None,
@@ -1848,11 +1905,16 @@ async fn instagram_avatar_uses_gallery_dl_only_on_success_and_429_failure() {
 
     let storage2 = Arc::new(FaultInjectStorage::new(dir.path().join("files2")));
     std::fs::create_dir_all(dir.path().join("files2")).expect("files2");
-    let state2 = AppState::new(
-        AppConfig {
+    let state2 = AppState::new(AppConfig {
             host: "127.0.0.1".to_owned(),
             port: 0,
-            api_token: "hardening-test-token".to_owned(),
+            database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: "hardening-test-session-secret-012345".to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
             temp_dir: dir.path().join("work2"),
             storage_dir: dir.path().join("files2"),
             ytdlp_path: yt_fail.to_string_lossy().into_owned(),
@@ -1866,9 +1928,7 @@ async fn instagram_avatar_uses_gallery_dl_only_on_success_and_429_failure() {
             cleanup_interval_seconds: 60,
             tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
-        },
-        storage2,
-    )
+        }, Arc::new(MemoryServerStore::new()) as Arc<dyn ServerStore>, storage2)
     .expect("state2");
 
     let inspect_err = state2
@@ -1885,6 +1945,7 @@ async fn instagram_avatar_uses_gallery_dl_only_on_success_and_429_failure() {
     let fail_job = state2
         .manager
         .submit_job(CreateJobInput {
+            owner_id: None,
             source_url: profile_url.to_owned(),
             title: None,
             referer: None,

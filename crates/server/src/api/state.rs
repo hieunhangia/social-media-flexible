@@ -6,39 +6,54 @@ use smf_core::downloaders::DownloadConfig;
 use smf_core::downloaders::SegmentedDownloader;
 use smf_core::storage::FileStorage;
 use smf_core::storage::JobStore;
-use smf_core::storage::MemoryJobStore;
 
 use crate::config::AppConfig;
+use crate::db::ServerStore;
+use crate::oauth::GoogleOAuthClient;
+use crate::oauth::HttpGoogleOAuthClient;
 
 const DEFAULT_MAX_CONCURRENT: usize = 3;
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: AppConfig,
-    pub store: Arc<MemoryJobStore>,
+    pub db: Arc<dyn ServerStore>,
     pub file_storage: Arc<dyn FileStorage>,
     pub manager: JobManager,
+    pub oauth: Arc<dyn GoogleOAuthClient>,
 }
 
 impl AppState {
     pub fn new(
         config: AppConfig,
+        db: Arc<dyn ServerStore>,
         file_storage: Arc<dyn FileStorage>,
     ) -> Result<Self, AppError> {
+        let oauth = Arc::new(HttpGoogleOAuthClient::new()?);
+        Self::with_oauth(config, db, file_storage, oauth)
+    }
+
+    pub fn with_oauth(
+        config: AppConfig,
+        db: Arc<dyn ServerStore>,
+        file_storage: Arc<dyn FileStorage>,
+        oauth: Arc<dyn GoogleOAuthClient>,
+    ) -> Result<Self, AppError> {
         let downloader = SegmentedDownloader::new(DownloadConfig::default())?;
-        let store = Arc::new(MemoryJobStore::new());
+        let job_store: Arc<dyn JobStore> = db.clone();
         let manager = JobManager::new(
             config.to_engine_config(),
-            Arc::clone(&store) as Arc<dyn JobStore>,
+            job_store,
             Arc::clone(&file_storage),
             downloader,
             DEFAULT_MAX_CONCURRENT,
         );
         Ok(Self {
             config,
-            store,
+            db,
             file_storage,
             manager,
+            oauth,
         })
     }
 }

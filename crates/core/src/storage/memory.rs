@@ -39,6 +39,7 @@ impl MemoryJobStore {
         let now = now_epoch_ms();
         let job = Job {
             id: input.id,
+            owner_id: input.owner_id,
             source_url: input.source_url,
             platform: input.platform,
             lane: input.lane,

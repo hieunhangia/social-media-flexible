@@ -83,6 +83,7 @@ pub fn build_job_input_from_url(
     let cleaned_origin = clean_http_header_value(origin.as_deref());
 
     Ok(CreateJobInput {
+        owner_id: None,
         source_url: trimmed.to_owned(),
         title: cleaned_title,
         referer: cleaned_referer,

@@ -135,6 +135,7 @@ mod tests {
     fn make_failed_job(platform: Platform, error_message: Option<&str>) -> Job {
         Job {
             id: Uuid::nil(),
+            owner_id: None,
             source_url: "https://example.com/item".to_owned(),
             platform,
             lane: JobLane::Server,

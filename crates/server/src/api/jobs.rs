@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::Json;
 use axum::body::Body;
 use axum::body::Bytes;
@@ -16,6 +17,8 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::ApiError;
+use crate::api::account::load_user_cookies;
+use crate::api::auth::AuthUser;
 use crate::api::state::AppState;
 use crate::signed_link::LinkTarget;
 use crate::signed_link::sign_link;
@@ -68,6 +71,25 @@ fn decode_optional_cookie_code(raw: Option<&str>) -> Result<Option<Vec<CookieIte
     decode_cookie_code(trimmed).map(Some)
 }
 
+async fn resolve_cookies(
+    state: &AppState,
+    user_id: Uuid,
+    explicit_cookie_code: Option<&str>,
+) -> Result<Option<Vec<CookieItem>>, AppError> {
+    if let Some(items) = decode_optional_cookie_code(explicit_cookie_code)? {
+        return Ok(Some(items));
+    }
+    Ok(load_user_cookies(state, user_id).await)
+}
+
+async fn get_owned_job(state: &AppState, user_id: Uuid, id: Uuid) -> Result<Job, AppError> {
+    let job = state.manager.get_job(id).await?;
+    if job.owner_id != Some(user_id) {
+        return Err(AppError::NotFound(format!("job {id} not found")));
+    }
+    Ok(job)
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct RetryJobRequest {
     #[serde(default)]
@@ -114,6 +136,11 @@ pub struct DeleteJobResponse {
     pub id: Uuid,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ClearHistoryResponse {
+    pub deleted_count: usize,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SignedDownloadQuery {
     pub exp: i64,
@@ -130,12 +157,38 @@ pub struct DownloadLinkResponse {
     pub expires_in_seconds: u64,
 }
 
+pub async fn list_jobs(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<Json<Vec<ApiJob>>, ApiError> {
+    let jobs = state.db.list_jobs_for_user(user.id, 200, 0).await?;
+    Ok(Json(jobs.into_iter().map(ApiJob::from).collect()))
+}
+
+pub async fn clear_job_history(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+) -> Result<Json<ClearHistoryResponse>, ApiError> {
+    let terminal_jobs = state.db.list_terminal_jobs_for_user(user.id).await?;
+    let mut deleted_count = 0usize;
+    for job in terminal_jobs {
+        match state.manager.delete_job(job.id).await {
+            Ok(()) => deleted_count = deleted_count.saturating_add(1),
+            Err(AppError::NotFound(_)) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(Json(ClearHistoryResponse { deleted_count }))
+}
+
 pub async fn inspect_media(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Json(req): Json<InspectRequest>,
 ) -> Result<Json<InspectResult>, ApiError> {
     let platform = detect_platform(&req.source_url);
-    let cookies = decode_optional_cookie_code(req.cookie_code.as_deref())
+    let cookies = resolve_cookies(&state, user.id, req.cookie_code.as_deref())
+        .await
         .map_err(|err| ApiError::with_platform(err, platform))?;
     let input = InspectInput {
         source_url: req.source_url,
@@ -151,12 +204,15 @@ pub async fn inspect_media(
 
 pub async fn create_job(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Json(req): Json<CreateJobRequest>,
 ) -> Result<(StatusCode, Json<ApiJob>), ApiError> {
     let platform = detect_platform(&req.source_url);
-    let cookies = decode_optional_cookie_code(req.cookie_code.as_deref())
+    let cookies = resolve_cookies(&state, user.id, req.cookie_code.as_deref())
+        .await
         .map_err(|err| ApiError::with_platform(err, platform))?;
     let input = CreateJobInput {
+        owner_id: Some(user.id),
         source_url: req.source_url,
         title: req.title,
         referer: req.referer,
@@ -176,49 +232,58 @@ pub async fn create_job(
 
 pub async fn get_job(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ApiJob>, ApiError> {
-    let job = state.manager.get_job(id).await?;
+    let job = get_owned_job(&state, user.id, id).await?;
     Ok(Json(ApiJob::from(job)))
 }
 
 pub async fn cancel_job(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ApiJob>, ApiError> {
+    let _ = get_owned_job(&state, user.id, id).await?;
     let job = state.manager.cancel_job(id).await?;
     Ok(Json(ApiJob::from(job)))
 }
 
 pub async fn retry_job(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Path(id): Path<Uuid>,
     body: Bytes,
 ) -> Result<Json<ApiJob>, ApiError> {
-    let cookies = if body.is_empty() {
+    let _ = get_owned_job(&state, user.id, id).await?;
+    let explicit_cookie = if body.is_empty() {
         None
     } else {
         let req: RetryJobRequest = serde_json::from_slice(&body)
             .map_err(|e| AppError::BadRequest(format!("invalid JSON body: {e}")))?;
-        decode_optional_cookie_code(req.cookie_code.as_deref())?
+        req.cookie_code
     };
+    let cookies = resolve_cookies(&state, user.id, explicit_cookie.as_deref()).await?;
     let job = state.manager.retry_job(id, cookies).await?;
     Ok(Json(ApiJob::from(job)))
 }
 
 pub async fn delete_job(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<DeleteJobResponse>, ApiError> {
+    let _ = get_owned_job(&state, user.id, id).await?;
     state.manager.delete_job(id).await?;
     Ok(Json(DeleteJobResponse { deleted: true, id }))
 }
 
 pub async fn get_job_file_link(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Path((id, index)): Path<(Uuid, usize)>,
 ) -> Result<Json<DownloadLinkResponse>, ApiError> {
-    let job = state.manager.get_job(id).await?;
+    let job = get_owned_job(&state, user.id, id).await?;
     let (expires_at_ms, remaining_secs) =
         ensure_job_not_expired(&job, state.config.file_ttl_seconds)?;
     let file = job
@@ -228,7 +293,7 @@ pub async fn get_job_file_link(
 
     let exp_secs = compute_exp_secs(expires_at_ms);
     let sig = sign_link(
-        &state.config.api_token,
+        &state.config.session_secret,
         LinkTarget::File { job_id: id, index },
         exp_secs,
     );
@@ -251,9 +316,10 @@ pub async fn get_job_file_link(
 
 pub async fn get_job_archive_link(
     State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<DownloadLinkResponse>, ApiError> {
-    let job = state.manager.get_job(id).await?;
+    let job = get_owned_job(&state, user.id, id).await?;
     let (expires_at_ms, remaining_secs) =
         ensure_job_not_expired(&job, state.config.file_ttl_seconds)?;
     let (_, content_length) = prepare_zip_entries_from_stored_files(&job.output_files)?;
@@ -261,7 +327,7 @@ pub async fn get_job_archive_link(
 
     let exp_secs = compute_exp_secs(expires_at_ms);
     let sig = sign_link(
-        &state.config.api_token,
+        &state.config.session_secret,
         LinkTarget::Archive { job_id: id },
         exp_secs,
     );
@@ -289,7 +355,7 @@ pub async fn download_signed_file(
     req: Request,
 ) -> Result<Response, ApiError> {
     verify_link(
-        &state.config.api_token,
+        &state.config.session_secret,
         LinkTarget::File { job_id: id, index },
         query.exp,
         &query.sig,
@@ -366,7 +432,7 @@ pub async fn download_signed_archive(
     Query(query): Query<SignedDownloadQuery>,
 ) -> Result<Response, ApiError> {
     verify_link(
-        &state.config.api_token,
+        &state.config.session_secret,
         LinkTarget::Archive { job_id: id },
         query.exp,
         &query.sig,

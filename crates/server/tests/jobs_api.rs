@@ -34,7 +34,11 @@ use smf_core::storage::LocalFileStorage;
 use smf_core::storage::OpenedFile;
 use smf_core::storage::StorageInfo;
 use smf_core::storage::StoredFileSummary;
+use smf_server::api::auth::SESSION_COOKIE_NAME;
 use smf_server::api::state::AppState;
+use smf_server::crypto::sha256_hex;
+use smf_server::db::MemoryServerStore;
+use smf_server::db::ServerStore;
 use smf_server::config::AppConfig;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
@@ -43,7 +47,9 @@ use tokio::net::TcpStream;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const TEST_TOKEN: &str = "jobs-api-test-token";
+const TEST_TOKEN: &str = "jobs-api-test-session-secret-012345";
+const TEST_SESSION_TOKEN: &str = "test-session-cookie-value-alpha";
+const OTHER_SESSION_TOKEN: &str = "test-session-cookie-value-beta";
 
 #[derive(Clone)]
 struct TestStorage {
@@ -127,11 +133,34 @@ impl FileStorage for TestStorage {
     }
 }
 
+fn make_state_with_auth(config: AppConfig, storage: Arc<dyn FileStorage>) -> (AppState, Uuid, Uuid) {
+    let mem = Arc::new(MemoryServerStore::new());
+    let exp = now_epoch_ms() + 3_600_000;
+    let user_id = mem.seed_user_session_sync(
+        "sub-admin",
+        "admin@example.com",
+        &sha256_hex(TEST_SESSION_TOKEN.as_bytes()),
+        exp,
+    );
+    mem.add_whitelisted_email_sync("other@example.com", Some("admin@example.com"));
+    let other_user_id = mem.seed_user_session_sync(
+        "sub-other",
+        "other@example.com",
+        &sha256_hex(OTHER_SESSION_TOKEN.as_bytes()),
+        exp,
+    );
+    let db: Arc<dyn ServerStore> = mem;
+    let state = AppState::new(config, db, storage).expect("app state");
+    (state, user_id, other_user_id)
+}
+
 struct TestEnv {
     dir: PathBuf,
     storage: Arc<TestStorage>,
     state: AppState,
     app: Router,
+    user_id: Uuid,
+    other_user_id: Uuid,
 }
 
 impl TestEnv {
@@ -146,7 +175,13 @@ impl TestEnv {
         let config = AppConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
-            api_token: TEST_TOKEN.to_string(),
+            database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+            session_secret: TEST_TOKEN.to_string(),
+            google_client_id: "test-google-client-id".to_string(),
+            google_client_secret: "test-google-client-secret".to_string(),
+            google_redirect_uri: None,
+            admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+            session_ttl_seconds: 3600,
             temp_dir,
             storage_dir,
             ytdlp_path: "definitely-missing-yt-dlp-binary".to_string(),
@@ -161,13 +196,15 @@ impl TestEnv {
             tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
         };
-        let state = AppState::new(config, storage.clone()).expect("app state");
+        let (state, user_id, other_user_id) = make_state_with_auth(config, storage.clone());
         let app = smf_server::build_router(state.clone());
         Self {
             dir,
             storage,
             state,
             app,
+            user_id,
+            other_user_id,
         }
     }
 }
@@ -272,7 +309,7 @@ async fn send_json(
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
-        .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"));
+        .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={TEST_SESSION_TOKEN}"));
     let body = match body {
         Some(v) => {
             builder = builder.header(header::CONTENT_TYPE, "application/json");
@@ -435,7 +472,13 @@ async fn direct_single_skips_crc32_and_album_commits_atomically_with_lazy_zip() 
         let album_config = AppConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
-            api_token: TEST_TOKEN.to_string(),
+            database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: TEST_TOKEN.to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
             temp_dir,
             storage_dir,
             ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
@@ -450,7 +493,7 @@ async fn direct_single_skips_crc32_and_album_commits_atomically_with_lazy_zip() 
             tool_update_interval_seconds: 0,
             max_storage_mb: 20480,
         };
-        let album_state = AppState::new(album_config, album_storage.clone()).expect("album state");
+        let (album_state, _, _) = make_state_with_auth(album_config, album_storage.clone());
         let album_app = smf_server::build_router(album_state);
 
         let album_payload = json!({
@@ -622,9 +665,10 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
 
     let id = Uuid::new_v4();
     env.state
-        .store
+        .db
         .insert_job(NewJobRecord {
             id,
+            owner_id: Some(env.user_id),
             source_url: "https://www.facebook.com/watch/?v=77".to_string(),
             platform: Platform::Facebook,
             lane: JobLane::Direct,
@@ -634,7 +678,7 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
         .await
         .expect("insert job");
     env.state
-        .store
+        .db
         .update_job(
             id,
             JobPatch {
@@ -777,7 +821,7 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
 
     // Expire the job -> both /link and /dl/file return 410 Gone
     env.state
-        .store
+        .db
         .update_job(
             id,
             JobPatch {
@@ -833,9 +877,10 @@ async fn signed_link_response_returns_remaining_ttl_without_extra_mode() {
 
     let id = Uuid::new_v4();
     env.state
-        .store
+        .db
         .insert_job(NewJobRecord {
             id,
+            owner_id: Some(env.user_id),
             source_url: "https://www.tiktok.com/@u/video/1".to_string(),
             platform: Platform::Tiktok,
             lane: JobLane::Direct,
@@ -845,7 +890,7 @@ async fn signed_link_response_returns_remaining_ttl_without_extra_mode() {
         .await
         .expect("insert");
     env.state
-        .store
+        .db
         .update_job(
             id,
             JobPatch {
@@ -902,7 +947,7 @@ async fn create_job_validation_errors_do_not_insert_rows() {
         );
     }
 
-    let jobs = env.state.store.list_jobs(10, 0).await.expect("list jobs");
+    let jobs = env.state.db.list_jobs(10, 0).await.expect("list jobs");
     assert!(jobs.is_empty());
 }
 
@@ -943,9 +988,10 @@ async fn cancel_slow_download_and_idempotent_cancel_completed() {
 
     let done_id = Uuid::new_v4();
     env.state
-        .store
+        .db
         .insert_job(NewJobRecord {
             id: done_id,
+            owner_id: Some(env.user_id),
             source_url: "https://www.facebook.com/video/1".to_string(),
             platform: Platform::Facebook,
             lane: JobLane::Direct,
@@ -955,7 +1001,7 @@ async fn cancel_slow_download_and_idempotent_cancel_completed() {
         .await
         .expect("insert done");
     env.state
-        .store
+        .db
         .update_job(
             done_id,
             JobPatch {
@@ -989,9 +1035,10 @@ async fn delete_job_always_removes_files_from_storage() {
 
     let id = Uuid::new_v4();
     env.state
-        .store
+        .db
         .insert_job(NewJobRecord {
             id,
+            owner_id: Some(env.user_id),
             source_url: "https://www.facebook.com/watch/?v=1".to_string(),
             platform: Platform::Facebook,
             lane: JobLane::Direct,
@@ -1001,7 +1048,7 @@ async fn delete_job_always_removes_files_from_storage() {
         .await
         .expect("insert job");
     env.state
-        .store
+        .db
         .update_job(
             id,
             JobPatch {
@@ -1035,7 +1082,7 @@ async fn delete_job_always_removes_files_from_storage() {
     assert!(!env.storage.contains_key(key1));
     assert!(!env.storage.contains_key(key2));
     assert!(!env.state.config.storage_dir.join("del").exists());
-    assert!(env.state.store.get_job(id).await.expect("get").is_none());
+    assert!(env.state.db.get_job(id).await.expect("get").is_none());
 }
 
 #[tokio::test]
@@ -1068,7 +1115,8 @@ async fn ws_rejects_missing_token_and_upgrades_with_valid_token() {
 
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let upgrade_req = format!(
-        "GET /api/ws?token={TEST_TOKEN} HTTP/1.1\r\n\
+        "GET /api/ws HTTP/1.1\r\n\
+         Cookie: {SESSION_COOKIE_NAME}={TEST_SESSION_TOKEN}\r\n\
          Host: {addr}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
@@ -1097,7 +1145,7 @@ async fn update_ytdlp_endpoint_removed_returns_404() {
     let req = Request::builder()
         .method(Method::POST)
         .uri("/api/system/update-ytdlp")
-        .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={TEST_SESSION_TOKEN}"))
         .body(Body::empty())
         .expect("build request");
     let res = env.app.clone().oneshot(req).await.expect("send request");
@@ -1146,6 +1194,7 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
         }
     }
 
+    #[allow(dead_code)]
     async fn send_ws_text_frame(stream: &mut TcpStream, text: &str) {
         let payload = text.as_bytes();
         let mask = [0x12u8, 0x34, 0x56, 0x78];
@@ -1171,9 +1220,10 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
 
     let failed_id = Uuid::new_v4();
     env.state
-        .store
+        .db
         .insert_job(NewJobRecord {
             id: failed_id,
+            owner_id: Some(env.user_id),
             source_url: "https://www.tiktok.com/@user/video/10231".to_string(),
             platform: Platform::Tiktok,
             lane: JobLane::Server,
@@ -1183,7 +1233,7 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
         .await
         .expect("insert failed");
     env.state
-        .store
+        .db
         .update_job(
             failed_id,
             JobPatch {
@@ -1199,9 +1249,10 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
 
     let queued_id = Uuid::new_v4();
     env.state
-        .store
+        .db
         .insert_job(NewJobRecord {
             id: queued_id,
+            owner_id: Some(env.user_id),
             source_url: "https://www.instagram.com/p/ok/".to_string(),
             platform: Platform::Instagram,
             lane: JobLane::Direct,
@@ -1229,7 +1280,7 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
     assert!(queued_json["user_error_message"].is_null());
     assert_eq!(queued_json["requires_cookie"], false);
 
-    // 2. GET /api/jobs is removed (405 Method Not Allowed because only POST exists)
+    // 2. GET /api/jobs lists only the authenticated user's jobs
     let list_res = env
         .app
         .clone()
@@ -1237,15 +1288,56 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
             Request::builder()
                 .method(Method::GET)
                 .uri("/api/jobs")
-                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={TEST_SESSION_TOKEN}"))
                 .body(Body::empty())
                 .expect("req"),
         )
         .await
         .expect("res");
-    assert_eq!(list_res.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_json: Vec<Value> = serde_json::from_slice(
+        &list_res.into_body().collect().await.expect("body").to_bytes(),
+    )
+    .expect("json");
+    assert_eq!(list_json.len(), 2);
 
-    // 3. WebSocket sends NO unsolicited snapshot; requires explicit subscribe per job ID
+    // Other user cannot see or access these jobs
+    let other_list_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/jobs")
+                .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={OTHER_SESSION_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(other_list_res.status(), StatusCode::OK);
+    let other_list_json: Vec<Value> = serde_json::from_slice(
+        &other_list_res.into_body().collect().await.expect("body").to_bytes(),
+    )
+    .expect("json");
+    assert!(other_list_json.is_empty());
+
+    let other_get_res = env
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/jobs/{failed_id}"))
+                .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={OTHER_SESSION_TOKEN}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(other_get_res.status(), StatusCode::NOT_FOUND);
+
+    // 3. WebSocket delivers events scoped to the authenticated user only
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let app = env.app.clone();
@@ -1255,7 +1347,8 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
 
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let upgrade_req = format!(
-        "GET /api/ws?token={TEST_TOKEN} HTTP/1.1\r\n\
+        "GET /api/ws HTTP/1.1\r\n\
+         Cookie: {SESSION_COOKIE_NAME}={TEST_SESSION_TOKEN}\r\n\
          Host: {addr}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
@@ -1267,7 +1360,6 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
         .await
         .expect("write upgrade");
 
-    // Read HTTP 101 header cleanly byte-by-byte up to \r\n\r\n so we don't consume the first WS frame.
     let mut header_buf = Vec::new();
     let mut byte = [0u8; 1];
     while !header_buf.ends_with(b"\r\n\r\n") {
@@ -1276,53 +1368,30 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
     }
     assert!(String::from_utf8_lossy(&header_buf).starts_with("HTTP/1.1 101"));
 
-    // Confirm no unsolicited snapshot arrives on connect
-    let unsolicited =
-        tokio::time::timeout(Duration::from_millis(120), read_ws_text_frame(&mut stream)).await;
-    assert!(
-        unsolicited.is_err(),
-        "expected no unsolicited WS snapshot on connect"
-    );
+    // Job created for OTHER user must NOT leak over this user's WS
+    let other_job_id = Uuid::new_v4();
+    let _ = env
+        .state
+        .manager
+        .submit_job(smf_core::core::manager::CreateJobInput {
+            owner_id: Some(env.other_user_id),
+            source_url: "https://www.tiktok.com/@other/video/999".to_string(),
+            title: None,
+            referer: None,
+            origin: None,
+            cookies: None,
+            video_format_id: None,
+            audio_format_id: None,
+            download_mode: None,
+        })
+        .await
+        .expect("submit other user job");
+    let _ = other_job_id;
+    let leaked =
+        tokio::time::timeout(Duration::from_millis(200), read_ws_text_frame(&mut stream)).await;
+    assert!(leaked.is_err(), "other user's job events must not leak over WS");
 
-    // Subscribe to failed_id, queued_id, and one missing UUID
-    let missing_id = Uuid::new_v4();
-    let subscribe_msg = json!({
-        "type": "subscribe",
-        "ids": [failed_id.to_string(), queued_id.to_string(), missing_id.to_string()]
-    })
-    .to_string();
-    send_ws_text_frame(&mut stream, &subscribe_msg).await;
-
-    let mut sub_events = Vec::new();
-    for _ in 0..3 {
-        let raw = tokio::time::timeout(Duration::from_secs(2), read_ws_text_frame(&mut stream))
-            .await
-            .expect("subscribe reply timeout");
-        sub_events.push(serde_json::from_str::<Value>(&raw).expect("parse sub reply"));
-    }
-
-    let sub_failed = sub_events
-        .iter()
-        .find(|e| e["type"] == "job_updated" && e["job"]["id"] == failed_id.to_string())
-        .expect("subscribed failed job event");
-    assert_eq!(sub_failed["job"]["error_code"], "tiktok_region_locked");
-    assert_eq!(sub_failed["job"]["user_error_message"], failed_user_msg);
-
-    let sub_queued = sub_events
-        .iter()
-        .find(|e| e["type"] == "job_updated" && e["job"]["id"] == queued_id.to_string())
-        .expect("subscribed queued job event");
-    assert!(sub_queued["job"]["error_code"].is_null());
-    assert!(sub_queued["job"]["user_error_message"].is_null());
-
-    assert!(
-        sub_events
-            .iter()
-            .any(|e| e["type"] == "job_not_found" && e["id"] == missing_id.to_string()),
-        "expected job_not_found for unknown id"
-    );
-
-    // Cancel subscribed queued job -> job_updated arrives
+    // Cancel own queued job -> job_updated arrives automatically
     let (status, canceled_json) = send_json(
         &env.app,
         Method::POST,
@@ -1343,21 +1412,7 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
     assert!(updated_evt["job"]["error_code"].is_null());
     assert!(updated_evt["job"]["user_error_message"].is_null());
 
-    // Unsubscribed newly created job MUST NOT leak over WS until client subscribes
-    let (status, unsub_json) = send_json(
-        &env.app,
-        Method::POST,
-        "/api/jobs",
-        Some(json!({ "source_url": "https://www.tiktok.com/@u/video/missingbin-unsub" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let _unsub_id = unsub_json["id"].as_str().expect("unsub id").to_string();
-    let leaked =
-        tokio::time::timeout(Duration::from_millis(250), read_ws_text_frame(&mut stream)).await;
-    assert!(leaked.is_err(), "unsubscribed job updates must not leak over WS");
-
-    // Now create a job and subscribe to it -> failed job_updated carries error_code + user_error_message
+    // Create own job -> job_created arrives and failed job_updated carries error_code + user_error_message
     let (status, srv_json) = send_json(
         &env.app,
         Method::POST,
@@ -1367,11 +1422,6 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let srv_id = srv_json["id"].as_str().expect("srv id").to_string();
-    send_ws_text_frame(
-        &mut stream,
-        &json!({ "type": "subscribe", "ids": [srv_id] }).to_string(),
-    )
-    .await;
 
     let failed_evt = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1395,6 +1445,8 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
     );
 
     server.abort();
+    let _ = send_ws_text_frame;
+    let _ = env.user_id;
 }
 
 #[tokio::test]
@@ -1415,9 +1467,10 @@ async fn download_job_archive_streams_valid_zip_from_local_storage() {
 
     let album_id = Uuid::new_v4();
     env.state
-        .store
+        .db
         .insert_job(NewJobRecord {
             id: album_id,
+            owner_id: Some(env.user_id),
             source_url: "https://www.facebook.com/media/set/1".to_string(),
             platform: Platform::Facebook,
             lane: JobLane::Direct,
@@ -1427,7 +1480,7 @@ async fn download_job_archive_streams_valid_zip_from_local_storage() {
         .await
         .expect("insert album");
     env.state
-        .store
+        .db
         .update_job(
             album_id,
             JobPatch {
@@ -1554,7 +1607,7 @@ async fn download_job_archive_streams_valid_zip_from_local_storage() {
 
     // Expired album -> 410 Gone
     env.state
-        .store
+        .db
         .update_job(
             album_id,
             JobPatch {
@@ -1616,7 +1669,13 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_commits() {
     let config = AppConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
-        api_token: TEST_TOKEN.to_string(),
+        database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: TEST_TOKEN.to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
         temp_dir: temp_dir.clone(),
         storage_dir,
         ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
@@ -1631,7 +1690,7 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_commits() {
         tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
-    let state = AppState::new(config, storage.clone()).expect("app state");
+    let (state, _, _) = make_state_with_auth(config, storage.clone());
     let app = smf_server::build_router(state);
 
     let (status, json) = send_json(
@@ -1720,7 +1779,13 @@ async fn parallel_album_downloads_concurrently_and_preserves_order() {
     let config = AppConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
-        api_token: TEST_TOKEN.to_string(),
+        database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: TEST_TOKEN.to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
         temp_dir,
         storage_dir,
         ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
@@ -1735,7 +1800,7 @@ async fn parallel_album_downloads_concurrently_and_preserves_order() {
         tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
-    let state = AppState::new(config, storage.clone()).expect("app state");
+    let (state, _, _) = make_state_with_auth(config, storage.clone());
     let app = smf_server::build_router(state);
 
     let started = tokio::time::Instant::now();
@@ -1866,7 +1931,13 @@ async fn retry_failed_server_job_resumes_from_checkpoint() {
     let config = AppConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
-        api_token: TEST_TOKEN.to_string(),
+        database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: TEST_TOKEN.to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
         temp_dir: temp_dir.clone(),
         storage_dir,
         ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
@@ -1881,7 +1952,7 @@ async fn retry_failed_server_job_resumes_from_checkpoint() {
         tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
-    let state = AppState::new(config, storage.clone()).expect("state");
+    let (state, _, _) = make_state_with_auth(config, storage.clone());
     let app = smf_server::build_router(state);
 
     let (status, json) = send_json(
@@ -2005,7 +2076,13 @@ async fn inspect_endpoint_returns_options_caches_and_supports_selected_audio_job
     let config = AppConfig {
         host: "127.0.0.1".to_owned(),
         port: 0,
-        api_token: TEST_TOKEN.to_owned(),
+        database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: TEST_TOKEN.to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
         temp_dir,
         storage_dir,
         ytdlp_path: script.to_string_lossy().into_owned(),
@@ -2020,7 +2097,7 @@ async fn inspect_endpoint_returns_options_caches_and_supports_selected_audio_job
         tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
-    let state = AppState::new(config, storage.clone()).expect("state");
+    let (state, _, _) = make_state_with_auth(config, storage.clone());
     let app = smf_server::build_router(state);
 
     // 1. Direct URL fast-path
@@ -2121,7 +2198,13 @@ async fn server_cookie_code_is_ephemeral_validated_and_bypasses_inspect_cache() 
     let config = AppConfig {
         host: "127.0.0.1".to_owned(),
         port: 0,
-        api_token: TEST_TOKEN.to_owned(),
+        database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: TEST_TOKEN.to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
         temp_dir,
         storage_dir,
         ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
@@ -2136,7 +2219,7 @@ async fn server_cookie_code_is_ephemeral_validated_and_bypasses_inspect_cache() 
         tool_update_interval_seconds: 0,
         max_storage_mb: 20480,
     };
-    let state = AppState::new(config, storage).expect("state");
+    let (state, _, _) = make_state_with_auth(config, storage);
     let app = smf_server::build_router(state);
 
     // 1. Invalid cookie_code is rejected with 400 + invalid_cookies_config
@@ -2246,6 +2329,206 @@ async fn server_cookie_code_is_ephemeral_validated_and_bypasses_inspect_cache() 
     let log = std::fs::read_to_string(&calls_file).expect("read log");
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(lines, vec!["cookie=0", "cookie=1", "cookie=0", "cookie=1", "cookie=0", "cookie=1"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn account_cookie_encrypted_persistence_and_history_clear_isolation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("smf-account-cookie-{}", Uuid::new_v4()));
+    let temp_dir = dir.join("work");
+    let storage_dir = dir.join("files");
+    std::fs::create_dir_all(&temp_dir).expect("temp_dir");
+    std::fs::create_dir_all(&storage_dir).expect("storage_dir");
+
+    let calls_file = dir.join("calls.log");
+    let ytdlp_script = dir.join("mock-yt-dlp.sh");
+    std::fs::write(
+        &ytdlp_script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             has_cookie=0\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$arg\" = \"--cookies\" ]; then has_cookie=1; fi\n\
+             done\n\
+             echo \"cookie=$has_cookie\" >> '{}'\n\
+             if [ \"$has_cookie\" -eq 0 ]; then\n\
+               echo \"ERROR: [youtube] demo: Sign in to confirm you're not a bot\" >&2\n\
+               exit 1\n\
+             fi\n\
+             printf '%s' '{{\"id\":\"demo\",\"title\":\"Saved Cookie Video\",\"ext\":\"mp4\",\"formats\":[{{\"format_id\":\"18\",\"ext\":\"mp4\",\"height\":360,\"vcodec\":\"avc1\",\"acodec\":\"mp4a\",\"url\":\"https://example.com/v.mp4\"}}]}}'\n",
+            calls_file.display()
+        ),
+    )
+    .expect("write script");
+    let mut perms = std::fs::metadata(&ytdlp_script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&ytdlp_script, perms).expect("chmod");
+
+    let storage = Arc::new(TestStorage::new(storage_dir.clone()));
+    let config = AppConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: TEST_TOKEN.to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
+        temp_dir,
+        storage_dir,
+        ytdlp_path: ytdlp_script.to_string_lossy().into_owned(),
+        gallery_dl_path: "definitely-missing-gallery-dl".to_owned(),
+        ffmpeg_path: "definitely-missing-ffmpeg".to_owned(),
+        deno_path: "definitely-missing-deno".to_owned(),
+        ytdlp: Default::default(),
+        allowed_origins: Vec::new(),
+        public_base_url: None,
+        file_ttl_seconds: 3600,
+        cleanup_interval_seconds: 60,
+        tool_update_interval_seconds: 0,
+        max_storage_mb: 20480,
+    };
+    let (state, user_id, other_user_id) = make_state_with_auth(config, storage);
+    let app = smf_server::build_router(state.clone());
+
+    // 1. Starts empty
+    let (status, initial) = send_json(&app, Method::GET, "/api/account/cookie", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initial["has_cookie"], false);
+    assert_eq!(initial["domains"], json!([]));
+
+    // 2. PUT saves encrypted at rest (no plaintext smfc1: stored)
+    let valid_cookie = "smfc1:eyJ2IjoxLCJkb21haW5zIjpbInlvdXR1YmUuY29tIl0sImNvb2tpZXMiOlt7ImRvbWFpbiI6Ii55b3V0dWJlLmNvbSIsIm5hbWUiOiJTSUQiLCJ2YWx1ZSI6ImFiYzEyMyIsInBhdGgiOiIvIiwic2VjdXJlIjp0cnVlLCJleHBpcmVzIjoxOTAwMDAwMDAwLCJodHRwX29ubHkiOnRydWV9XX0";
+    let (status, saved) = send_json(
+        &app,
+        Method::PUT,
+        "/api/account/cookie",
+        Some(json!({ "cookie_code": valid_cookie })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["has_cookie"], true);
+    assert_eq!(saved["domains"], json!(["youtube.com"]));
+    assert!(saved.get("cookie_code").is_none());
+
+    let raw_rec = state
+        .db
+        .get_user_cookie(user_id)
+        .await
+        .expect("db get")
+        .expect("cookie record");
+    assert!(raw_rec.encrypted_cookie_code.starts_with("v1:"));
+    assert!(!raw_rec.encrypted_cookie_code.contains("smfc1:"));
+
+    // GET never leaks secret cookie code
+    let (status, fetched) = send_json(&app, Method::GET, "/api/account/cookie", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fetched["has_cookie"], true);
+    assert!(fetched.get("cookie_code").is_none());
+
+    // Other user has no cookie
+    let other_cookie_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/account/cookie")
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={OTHER_SESSION_TOKEN}"),
+                )
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(other_cookie_res.status(), StatusCode::OK);
+    let other_cookie_json: Value = serde_json::from_slice(
+        &other_cookie_res
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes(),
+    )
+    .expect("json");
+    assert_eq!(other_cookie_json["has_cookie"], false);
+
+    // 3. POST /api/inspect without cookie_code automatically uses saved account cookie
+    let (status, inspect_ok) = send_json(
+        &app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({ "source_url": "https://www.youtube.com/watch?v=demo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(inspect_ok["title"], "Saved Cookie Video");
+
+    // 4. DELETE /api/account/cookie clears it; next inspect runs without cookies
+    let (status, cleared) = send_json(&app, Method::DELETE, "/api/account/cookie", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cleared["has_cookie"], false);
+
+    let (status, inspect_fail) = send_json(
+        &app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({ "source_url": "https://www.youtube.com/watch?v=demo" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(inspect_fail["error"]["requires_cookie"], true);
+
+    let log = std::fs::read_to_string(&calls_file).expect("read log");
+    assert_eq!(log.lines().collect::<Vec<_>>(), vec!["cookie=1", "cookie=0"]);
+
+    // 5. DELETE /api/jobs/history removes ONLY logged-in user's terminal jobs
+    let own_done = Uuid::new_v4();
+    let own_active = Uuid::new_v4();
+    let other_done = Uuid::new_v4();
+    for (id, owner, st) in [
+        (own_done, user_id, JobStatus::Completed),
+        (own_active, user_id, JobStatus::Downloading),
+        (other_done, other_user_id, JobStatus::Completed),
+    ] {
+        state
+            .db
+            .insert_job(NewJobRecord {
+                id,
+                owner_id: Some(owner),
+                source_url: "https://example.com/v.mp4".to_owned(),
+                platform: Platform::Unknown,
+                lane: JobLane::Direct,
+                media_kind: MediaKind::Video,
+                title: None,
+            })
+            .await
+            .expect("insert job");
+        state
+            .db
+            .update_job(
+                id,
+                JobPatch {
+                    status: Some(st),
+                    ..JobPatch::default()
+                },
+            )
+            .await
+            .expect("update job");
+    }
+
+    let (status, clear_json) = send_json(&app, Method::DELETE, "/api/jobs/history", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(clear_json["deleted_count"], 1);
+    assert!(state.db.get_job(own_done).await.expect("get").is_none());
+    assert!(state.db.get_job(own_active).await.expect("get").is_some());
+    assert!(state.db.get_job(other_done).await.expect("get").is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

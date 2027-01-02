@@ -109,6 +109,7 @@ impl SqliteStore {
             let now = now_epoch_ms();
             let job = Job {
                 id: input.id,
+                owner_id: None,
                 source_url: input.source_url,
                 platform: input.platform,
                 lane: input.lane,
@@ -481,6 +482,7 @@ impl RawJobRow {
 
         Ok(Job {
             id,
+            owner_id: None,
             source_url: self.source_url,
             platform,
             lane,

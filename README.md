@@ -2,13 +2,13 @@
 
 Công cụ tải video và ảnh tốc độ cao từ YouTube, Facebook, Instagram, TikTok và các luồng HLS/DASH. Mã nguồn được tổ chức thành **Cargo workspace 3 crate dùng chung 100% engine tải lõi**:
 
-- **`crates/core` (`smf-core`)**: Toàn bộ engine dùng chung — HLS 12-luồng pipe trực tiếp vào `ffmpeg` (không `.segments.ts`, không pass 2 `+faststart`), bộ tải đa luồng 8 kết nối, trình trích xuất `yt-dlp` / `gallery-dl` / `deno`, SQLite, và `LocalFileStorage` atomic `rename()`. Không chứa mã xác thực, HTTP server hay GUI.
-- **`crates/server` (`smf-server`, bin `social-media-flexible`)**: Bản triển khai Docker Compose / VPS (1 container duy nhất), có xác thực `API_TOKEN`, CORS, link tải ký số HMAC hết hạn 1 giờ, nhúng sẵn SPA React/TypeScript (`web/dist/`).
-- **`crates/desktop` (`smf-desktop`, bin `social-media-flexible`)**: Ứng dụng cửa sổ native siêu nhẹ cho **Linux (Wayland & X11)** và **Windows**, dựng bằng `iced 0.14` (`tiny-skia` software renderer, không cần GPU driver / WebView nặng). **Không có logic API key hay bảo mật** — mở file là dùng ngay (portable hoàn toàn), lưu toàn bộ dữ liệu vào thư mục `data/` cạnh file chạy và tải trực tiếp từ CDN (0 độ trễ chặng VPS).
+- **`crates/core` (`smf-core`)**: Toàn bộ engine dùng chung — HLS 12-luồng pipe trực tiếp vào `ffmpeg` (không `.segments.ts`, không pass 2 `+faststart`), bộ tải đa luồng 8 kết nối, trình trích xuất `yt-dlp` / `gallery-dl` / `deno`, SQLite (cho bản desktop), và `LocalFileStorage` atomic `rename()`. Không chứa mã xác thực, HTTP server hay GUI.
+- **`crates/server` (`smf-server`, bin `social-media-flexible`)**: Bản triển khai Docker Compose / VPS với **đăng nhập Google OAuth 2.0 (PKCE)**, phiên `HttpOnly` cookie lưu trong **PostgreSQL**, phân quyền theo **Email Whitelist** & biến môi trường **`ADMIN_EMAILS`**, lịch sử tải và cookie mã hóa lưu theo từng tài khoản (không dùng `localStorage`), link tải ký số HMAC hết hạn 1 giờ, nhúng sẵn SPA React/TypeScript (`web/dist/`).
+- **`crates/desktop` (`smf-desktop`, bin `social-media-flexible`)**: Ứng dụng cửa sổ native siêu nhẹ cho **Linux (Wayland & X11)** và **Windows**, dựng bằng `iced 0.14` (`tiny-skia` software renderer, không cần GPU driver / WebView nặng). **Không có logic đăng nhập hay bảo mật** — mở file là dùng ngay (portable hoàn toàn), lưu toàn bộ dữ liệu vào thư mục `data/` cạnh file chạy và tải trực tiếp từ CDN (0 độ trễ chặng VPS).
 
 ## Ứng dụng Desktop native (`social-media-flexible` — Wayland / X11 / Windows)
 
-- **Portable hoàn toàn, không cần API token:** Dữ liệu ứng dụng nằm gọn trong thư mục **`data/` cạnh file chạy**: `data/settings.json` (cấu hình), `data/desktop_jobs.db` (lịch sử tải), và `data/tools/` (các công cụ phụ thuộc). Media được lưu mặc định vào thư mục **`downloads/` cạnh file chạy** (file được giữ vĩnh viễn và tự đổi tên `video (2).mp4` nếu trùng tên; có thể đổi trong Cài đặt).
+- **Portable hoàn toàn, không cần đăng nhập:** Dữ liệu ứng dụng nằm gọn trong thư mục **`data/` cạnh file chạy**: `data/settings.json` (cấu hình), `data/desktop_jobs.db` (lịch sử tải), và `data/tools/` (các công cụ phụ thuộc). Media được lưu mặc định vào thư mục **`downloads/` cạnh file chạy** (file được giữ vĩnh viễn và tự đổi tên `video (2).mp4` nếu trùng tên; có thể đổi trong Cài đặt).
 - **Nhận mọi dạng link từ extension:** Dán URL Facebook / Instagram / TikTok / web (qua `yt-dlp`/`gallery-dl`), link `.m3u8`/`.mpd` (pipe thẳng vào `ffmpeg` đa luồng), hoặc link file trực tiếp `.mp4`/`.jpg`/... (8 kết nối) sao chép từ nút **Copy link tải trên máy** trên extension.
 - **Bắt buộc tự kiểm tra & tải phụ thuộc vào thư mục `data/tools/`:** Ứng dụng Desktop chỉ đọc trực tiếp `ffmpeg`, `yt-dlp`, `gallery-dl`, `deno`, `bgutil-pot` (đuôi `.exe` trên Windows) và plugin trong thư mục **`data/tools/` cạnh file chạy**. Khi khởi chạy mà thiếu bất kỳ công cụ bắt buộc nào, app sẽ hiện màn hình thiết lập bắt buộc để tải và giải nén trực tiếp vào `<thư_mục_chứa_binary>/data/tools/` trước khi mở giao diện chính. Trên Windows không hiện cửa sổ console đen (`CREATE_NO_WINDOW`).
 
@@ -26,57 +26,64 @@ cargo xwin build --release --offline --locked -p smf-desktop --target x86_64-pc-
 
 > Lưu ý: Cả `smf-server` và `smf-desktop` đều xuất file binary tên `social-media-flexible` (hoặc `social-media-flexible.exe` trên Windows). Khi build trực tiếp cùng lúc cả hai trên cùng 1 máy, hãy tách lệnh `-p smf-server` / `-p smf-desktop` hoặc đặt `CARGO_TARGET_DIR` riêng để tránh ghi đè lẫn nhau trong `target/release/`.
 
-## Kiến trúc Server (1 container Docker duy nhất)
+## Kiến trúc Server (Google OAuth + Whitelist + PostgreSQL)
 
-1. **HLS Pipe-to-FFmpeg (giảm mạnh Disk I/O & xóa độ trễ ở 100%):**
-   - Tải song song **12 luồng** với cửa sổ trượt **48 phân đoạn** và giới hạn bộ đệm RAM backpressure (`96 MiB`), tái sử dụng HTTP connection pool dùng chung.
-   - Hỗ trợ cả HLS VOD thường lẫn HLS tách riêng hình & tiếng (`#EXT-X-MEDIA:TYPE=AUDIO`, tải song song 8 luồng video + 4 luồng audio).
-   - Các phân đoạn MPEG-TS (bao gồm cả segment ngụy trang PNG/JPEG/GIF) được tự động gỡ header giả và **pipe thẳng vào `ffmpeg -f mpegts -fflags +genpts -i pipe:0 -c copy`** song song ngay lúc đang tải — không tạo file `.segments.ts` trung gian.
-   - **Không dùng `-movflags +faststart`** cho file tải về, loại bỏ hoàn toàn pass đọc/ghi lại toàn bộ file MP4 lần 2 của FFmpeg.
-2. **Lưu trữ nội bộ zero-copy ngay trong container (`/data`), không lưu lịch sử trên server:**
-   - `TEMP_DIR` (`/data/work`) và `STORAGE_DIR` (`/data/files`) dùng chung **1 volume duy nhất (`app_data:/data`)** để chuyển file bằng syscall `rename()` nguyên tử (`< 1 ms`).
-   - **Tách biệt hoàn toàn lịch sử tải:** `smf-server` không dùng SQLite; trạng thái tác vụ đang chạy chỉ nằm tạm trong RAM và tự động giải phóng sau khi hết hạn. Toàn bộ lịch sử tải được lưu hoàn toàn ở `localStorage` phía trình duyệt. Mỗi khi server khởi động lại, `/data/work` và `/data/files` được dọn sạch tự động.
-   - **Lazy SIMD CRC32 (`crc32fast`)**: Tác vụ 1 file và chế độ Desktop không đọc lại file từ đĩa để tính CRC32.
-   - Phục vụ file bằng stream `256 KiB`, hỗ trợ HTTP Range `206` và nén `.zip` stream trực tiếp.
-3. **Tự động hết hạn 1 tiếng & dọn sạch 100% khi xóa container:**
-   - Mọi link tải ký số HMAC-SHA256 (`/dl/file/...`, `/dl/archive/...`) hết hạn sau `FILE_TTL_SECONDS` (mặc định `3600s`) và trả HTTP `410 Gone`.
-   - `docker compose down -v` xóa sạch toàn bộ container và dữ liệu.
+1. **Xác thực thuần Google OAuth 2.0 (Authorization Code + PKCE):**
+   - Guest chưa đăng nhập truy cập bất kỳ trang nào sẽ được chuyển hướng ngay tới `/login` với nút **Đăng nhập với Google**.
+   - Phiên đăng nhập sử dụng cookie `smf_session` (`HttpOnly`, `SameSite=Lax`, `Secure` trên HTTPS) và chỉ lưu bản băm SHA-256 trong PostgreSQL.
+   - Chỉ email Google đã xác minh nằm trong biến môi trường `ADMIN_EMAILS` hoặc bảng `whitelisted_emails` mới được truy cập. Nếu không nằm trong danh sách, hệ thống từ chối ngay và chỉ báo `"Không có quyền truy cập."`.
+   - Tài khoản có email trong `ADMIN_EMAILS` sẽ thấy menu **Quản lý → Whitelist Email** dẫn tới `/admin/white-list-email` để thêm/xóa email. Xóa một email không phải admin sẽ thu hồi ngay mọi phiên đăng nhập đang hoạt động của email đó.
+2. **Lưu trữ theo tài khoản bằng PostgreSQL (không dùng `localStorage`):**
+   - Toàn bộ lịch sử tải (`jobs`) và cookie tải media (`user_cookies`, mã hóa AES-256-CBC + HMAC-SHA256 từ `SESSION_SECRET`) được lưu trong PostgreSQL theo `user_id` của tài khoản đăng nhập.
+   - Mọi API và sự kiện WebSocket (`/api/ws`) đều cô lập nghiêm ngặt theo tài khoản.
+   - Khi tệp media tạm thời trên đĩa hết hạn (`FILE_TTL_SECONDS`, mặc định `3600s`), server xóa tệp và xóa danh sách `output_files` nhưng **vẫn giữ lại bản ghi lịch sử tải** của tài khoản.
+3. **HLS Pipe-to-FFmpeg & Lưu trữ nội bộ zero-copy (`/data`):**
+   - Tải song song **12 luồng** với cửa sổ trượt **48 phân đoạn** và giới hạn bộ đệm RAM backpressure (`96 MiB`), pipe thẳng vào `ffmpeg -f mpegts -fflags +genpts -i pipe:0 -c copy` (không `.segments.ts`, không `-movflags +faststart`).
+   - `TEMP_DIR` (`/data/work`) và `STORAGE_DIR` (`/data/files`) dùng chung volume `app_data:/data` để chuyển file bằng syscall `rename()` nguyên tử.
+   - Mọi link tải ký số HMAC-SHA256 (`/dl/file/...`, `/dl/archive/...`) ký bằng `SESSION_SECRET`, hết hạn sau `FILE_TTL_SECONDS` và trả HTTP `410 Gone`.
 
 ## Triển khai Server bằng Docker Compose (hoặc Coolify)
 
 ```bash
 cp .env.example .env
-# Điền API_TOKEN và ALLOWED_ORIGINS
+# Điền SESSION_SECRET, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, ADMIN_EMAILS, ALLOWED_ORIGINS
 docker compose up -d --build
 ```
 
-Xóa sạch toàn bộ container và dữ liệu:
+> `postgres` (`postgres:17-alpine`, không mở port ra ngoài) luôn được tích hợp sẵn trong `docker-compose.yml` giống `bgutil-provider`; `smf-server` tự động kết nối cố định tới `postgres://smf:smf@postgres:5432/smf`.
 
-```bash
-docker compose down -v
+Trong Google Cloud Console, cấu hình Authorized redirect URI:
+
+```text
+https://<your-domain>/api/auth/google/callback
 ```
 
 Biến môi trường chính (xem [`.env.example`](.env.example)):
 
 | Biến | Bắt buộc | Mặc định | Ý nghĩa |
 | --- | --- | --- | --- |
-| `API_TOKEN` | **Có** | *(trống)* | Mã bí mật bảo vệ API `/api/*` và ký link tải `/dl/*`. |
+| `SESSION_SECRET` | **Có** | *(trống)* | Khóa bí mật (tối thiểu 16 ký tự) ký OAuth state, link tải `/dl/*` và mã hóa cookie tài khoản. |
+| `GOOGLE_CLIENT_ID` | **Có** | *(trống)* | OAuth 2.0 Client ID của Google. |
+| `GOOGLE_CLIENT_SECRET` | **Có** | *(trống)* | OAuth 2.0 Client Secret của Google. |
+| `GOOGLE_REDIRECT_URI` | Không | *(tự suy ra)* | Redirect URI callback cố định (tự dùng `PUBLIC_BASE_URL` hoặc host request nếu để trống). |
+| `ADMIN_EMAILS` | Nên đặt | *(trống)* | Danh sách email admin ngăn cách bằng dấu phẩy. |
+| `SESSION_TTL_SECONDS` | Không | `2592000` | Thời hạn phiên đăng nhập (giây, mặc định 30 ngày). |
 | `DATA_DIR` | Không | `/data` | Thư mục gốc chứa dữ liệu tạm trong container. |
 | `TEMP_DIR` | Không | `/data/work` | Thư mục đệm tải tạm. |
 | `STORAGE_DIR` | Không | `/data/files` | Thư mục lưu file hoàn chỉnh chờ tải trong 1 tiếng. |
 | `FILE_TTL_SECONDS` | Không | `3600` | Thời hạn giữ file và link tải (giây). |
-| `CLEANUP_INTERVAL_SECONDS` | Không | `60` | Chu kỳ quét dọn file hết hạn (giây). |
+| `CLEANUP_INTERVAL_SECONDS` | Không | `60` | Chu kỳ quét dọn file và phiên hết hạn (giây). |
 | `MAX_STORAGE_MB` | Không | `20480` | Giới hạn dung lượng tối đa (MB). |
 | `ALLOWED_ORIGINS` | Nên đặt | *(trống)* | Danh sách origin HTTPS được phép CORS. |
-| `PUBLIC_BASE_URL` | Không | *(trống)* | URL công khai của app cho link `/dl/*`. |
+| `PUBLIC_BASE_URL` | Không | *(trống)* | URL công khai của app cho link `/dl/*` và OAuth callback. |
 
 ## Tải video YouTube ổn định (Desktop & VPS)
 
-- **Chờ `available_at` & đồng bộ IPv4 (fix lỗi `403 Forbidden`):** YouTube thường gắn thời gian chờ quảng cáo trước khi phát (`available_at`) và khóa URL `googlevideo.com` theo IP. Engine tự động dùng `--force-ipv4` (tự fallback nếu mạng chỉ có IPv6), đợi tới `available_at + 1s`, hỗ trợ ghép luồng HLS tách hình/tiếng (`visionos`/`web_safari`) và tự động chuyển sang tải bằng `yt-dlp` gốc nếu CDN vẫn trả `403`.
-- **Server / VPS (PO Token sidecar):** `docker-compose.yml` tích hợp sẵn container `bgutil-provider` (`brainicism/bgutil-ytdlp-pot-provider`) nội bộ (không mở port ra ngoài) cùng plugin trong `/etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip`. `smf-server` luôn kết nối cố định tới `http://bgutil-provider:4416`.
+- **Chờ `available_at` & đồng bộ IPv4 (fix lỗi `403 Forbidden`):** Engine tự động dùng `--force-ipv4` (tự fallback nếu mạng chỉ có IPv6), đợi tới `available_at + 1s`, hỗ trợ ghép luồng HLS tách hình/tiếng và tự động chuyển sang tải bằng `yt-dlp` gốc nếu CDN vẫn trả `403`.
+- **Server / VPS (PO Token sidecar):** `docker-compose.yml` tích hợp sẵn container `bgutil-provider` (`brainicism/bgutil-ytdlp-pot-provider`) nội bộ cùng plugin trong `/etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip`.
 - **Cookie khi gặp video cần đăng nhập (Server & Desktop):**
-  - **Server / VPS:** Khi gặp lỗi video cần đăng nhập (hoặc xác minh không phải bot), Web UI mở hộp thoại yêu cầu dán chuỗi `smfc1:...` sao chép từ extension. Cookie được **lưu lâu dài ở `localStorage` phía trình duyệt** (có thể xem/cập nhật/xóa trong mục **Cài đặt**) và tự động gửi kèm các lần kiểm tra/tải/thử lại tiếp theo. Phía máy chủ **không lưu trữ cookie** và chỉ dùng tạm trong bộ nhớ cho từng request (không ghi vào cache kiểm tra link dùng chung).
-  - **Ứng dụng Desktop:** Phần cấu hình cookie trong **Cài đặt** chỉ còn 1 ô duy nhất để dán chuỗi `smfc1:...` xuất ra từ nút **Copy cookie tải video** trên extension (chỉ cần nhấn 1 lần để gom đầy đủ cookie tải video của YouTube, Facebook, Instagram, TikTok).
+  - **Server / VPS:** Khi gặp lỗi cần đăng nhập (hoặc xác minh không phải bot), Web UI mở hộp thoại yêu cầu dán chuỗi `smfc1:...` sao chép từ extension. Cookie được **mã hóa và lưu theo tài khoản đăng nhập trong PostgreSQL** (có thể cập nhật/xóa trong mục **Cài đặt**) và tự động áp dụng cho mọi lần kiểm tra/tải/thử lại của tài khoản đó.
+  - **Ứng dụng Desktop:** Phần cấu hình cookie trong **Cài đặt** nhận chuỗi `smfc1:...` xuất ra từ nút **Copy cookie tải video** trên extension.
 
 ## Cài đặt tiện ích mở rộng (Extension)
 

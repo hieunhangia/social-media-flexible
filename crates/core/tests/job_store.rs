@@ -16,6 +16,7 @@ use uuid::Uuid;
 fn new_job(url: &str) -> NewJobRecord {
     NewJobRecord {
         id: Uuid::new_v4(),
+        owner_id: None,
         source_url: url.to_string(),
         platform: detect_platform(url),
         lane: JobLane::Direct,

@@ -1,11 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import {
-  COOKIE_STORAGE_KEY,
-  clearStoredCookieCode,
-  getStoredCookieCode,
-  setStoredCookieCode,
-} from "../lib/cookie-storage.ts";
+  ApiError,
+  deleteAccountCookie,
+  fetchAccountCookie,
+  saveAccountCookie,
+} from "../lib/api.ts";
+import { useAuth } from "./AuthContext.tsx";
 
 export interface CookieModalConfig {
   message: string;
@@ -13,9 +14,13 @@ export interface CookieModalConfig {
 }
 
 interface CookieModalContextValue {
-  cookieCode: string;
-  saveCookieCode: (rawCode: string) => string;
-  clearCookieCode: () => void;
+  hasCookie: boolean;
+  domains: string[];
+  updatedAtMs: number | null;
+  loadingCookie: boolean;
+  refreshCookieStatus: () => Promise<void>;
+  saveCookieCode: (rawCode: string) => Promise<string[]>;
+  clearCookieCode: () => Promise<void>;
   modalConfig: CookieModalConfig | null;
   openCookieModal: (config: CookieModalConfig) => void;
   closeCookieModal: () => void;
@@ -24,28 +29,65 @@ interface CookieModalContextValue {
 const CookieModalContext = createContext<CookieModalContextValue | null>(null);
 
 export function CookieModalProvider({ children }: { children: ReactNode }) {
-  const [cookieCode, setCookieCode] = useState<string>(() => getStoredCookieCode());
+  const { user, handleAuthError } = useAuth();
+  const userId = user?.id ?? null;
+
+  const [hasCookie, setHasCookie] = useState(false);
+  const [domains, setDomains] = useState<string[]>([]);
+  const [updatedAtMs, setUpdatedAtMs] = useState<number | null>(null);
+  const [loadingCookie, setLoadingCookie] = useState(false);
   const [modalConfig, setModalConfig] = useState<CookieModalConfig | null>(null);
 
-  useEffect(() => {
-    const handleStorage = (event: StorageEvent) => {
-      if (event.key === COOKIE_STORAGE_KEY || event.key === null) {
-        setCookieCode(getStoredCookieCode());
+  const refreshCookieStatus = useCallback(async () => {
+    if (!userId) {
+      setHasCookie(false);
+      setDomains([]);
+      setUpdatedAtMs(null);
+      return;
+    }
+    setLoadingCookie(true);
+    try {
+      const status = await fetchAccountCookie();
+      setHasCookie(Boolean(status.has_cookie));
+      setDomains(Array.isArray(status.domains) ? status.domains : []);
+      setUpdatedAtMs(status.updated_at_ms ?? null);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        handleAuthError(err.status);
       }
-    };
-    window.addEventListener("storage", handleStorage);
-    return () => window.removeEventListener("storage", handleStorage);
-  }, []);
+    } finally {
+      setLoadingCookie(false);
+    }
+  }, [handleAuthError, userId]);
 
-  const saveCookieCode = useCallback((rawCode: string) => {
-    const saved = setStoredCookieCode(rawCode);
-    setCookieCode(saved);
-    return saved;
-  }, []);
+  useEffect(() => {
+    if (!userId) {
+      setHasCookie(false);
+      setDomains([]);
+      setUpdatedAtMs(null);
+      setModalConfig(null);
+      return;
+    }
+    void refreshCookieStatus();
+  }, [refreshCookieStatus, userId]);
 
-  const clearCookieCode = useCallback(() => {
-    clearStoredCookieCode();
-    setCookieCode("");
+  const saveCookieCode = useCallback(
+    async (rawCode: string): Promise<string[]> => {
+      const saved = await saveAccountCookie(rawCode);
+      const nextDomains = Array.isArray(saved.domains) ? saved.domains : [];
+      setHasCookie(Boolean(saved.has_cookie));
+      setDomains(nextDomains);
+      setUpdatedAtMs(saved.updated_at_ms ?? null);
+      return nextDomains;
+    },
+    [],
+  );
+
+  const clearCookieCode = useCallback(async (): Promise<void> => {
+    const res = await deleteAccountCookie();
+    setHasCookie(Boolean(res.has_cookie));
+    setDomains([]);
+    setUpdatedAtMs(null);
   }, []);
 
   const openCookieModal = useCallback((config: CookieModalConfig) => {
@@ -59,7 +101,11 @@ export function CookieModalProvider({ children }: { children: ReactNode }) {
   return (
     <CookieModalContext.Provider
       value={{
-        cookieCode,
+        hasCookie,
+        domains,
+        updatedAtMs,
+        loadingCookie,
+        refreshCookieStatus,
         saveCookieCode,
         clearCookieCode,
         modalConfig,

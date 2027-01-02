@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { useSearch } from "wouter";
+import { useLocation, useSearch } from "wouter";
 import { Badge } from "../components/Badge.tsx";
 import { Header } from "../components/Header.tsx";
 import { LinkIcon, RefreshIcon } from "../components/Icons.tsx";
@@ -8,8 +8,8 @@ import { InspectLoading } from "../components/InspectLoading.tsx";
 import { InspectPanel } from "../components/InspectPanel.tsx";
 import type { InspectSelection } from "../components/InspectPanel.tsx";
 import { JobCard } from "../components/JobCard.tsx";
-import { TokenPanel } from "../components/TokenPanel.tsx";
-import { useAuth } from "../context/AuthContext.tsx";
+import { SettingsPanel } from "../components/SettingsPanel.tsx";
+import { buildLoginRedirectUrl, useAuth } from "../context/AuthContext.tsx";
 import { useCookieModal } from "../context/CookieModalContext.tsx";
 import { useToast } from "../context/ToastContext.tsx";
 import { useJobsRealtime } from "../hooks/useJobsRealtime.ts";
@@ -17,6 +17,7 @@ import { useNowTick } from "../hooks/useNowTick.ts";
 import {
   ApiError,
   cancelJob,
+  clearJobHistory,
   createJob,
   deleteJob,
   fetchJobArchiveLink,
@@ -24,9 +25,7 @@ import {
   inspectMedia,
   retryJob,
 } from "../lib/api.ts";
-import { getStoredCookieCode } from "../lib/cookie-storage.ts";
 import { copyTempLink, triggerTempDownload } from "../lib/download.ts";
-import { reconcileMissingJob } from "../lib/history-storage.ts";
 import {
   ACTIVE_STATUSES,
   detectPlatformClient,
@@ -61,9 +60,10 @@ function matchesFilter(job: ApiJob, filter: FilterKey): boolean {
 }
 
 export function HomePage() {
-  const { token, authError, handleAuthFailure, clearAuthFailure, setSettingsOpen } = useAuth();
+  const { status, user, handleAuthError } = useAuth();
+  const [, setLocation] = useLocation();
   const { showToast } = useToast();
-  const { cookieCode, modalConfig, openCookieModal } = useCookieModal();
+  const { modalConfig, openCookieModal } = useCookieModal();
   const search = useSearch();
 
   const { queryUrl, queryReferer, queryOrigin } = useMemo(() => {
@@ -78,6 +78,13 @@ export function HomePage() {
     };
   }, [search]);
 
+  useEffect(() => {
+    if (status === "unauthenticated") {
+      const current = `${window.location.pathname}${window.location.search}`;
+      setLocation(buildLoginRedirectUrl(current), { replace: true });
+    }
+  }, [search, setLocation, status]);
+
   const [urlInput, setUrlInput] = useState("");
   const [formError, setFormError] = useState("");
   const [inspecting, setInspecting] = useState(false);
@@ -86,7 +93,6 @@ export function HomePage() {
   const [activeFilter, setActiveFilter] = useState<FilterKey>("all");
   const [refreshing, setRefreshing] = useState(false);
 
-  const tokenInputRef = useRef<HTMLInputElement | null>(null);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const activeHeadersRef = useRef<{ sourceUrl: string; referer?: string; origin?: string } | null>(
     null,
@@ -96,11 +102,6 @@ export function HomePage() {
   const promptedJobIdsRef = useRef<Set<string>>(new Set());
   const modalOpenRef = useRef(false);
   modalOpenRef.current = modalConfig !== null;
-
-  const resolveSavedCookie = useCallback(
-    (): string | undefined => (cookieCode || getStoredCookieCode()).trim() || undefined,
-    [cookieCode],
-  );
 
   const openRetryJobCookieModalRef = useRef<(job: ApiJob) => void>(() => {});
 
@@ -119,20 +120,22 @@ export function HomePage() {
     [showToast],
   );
 
+  const isAuthenticated = status === "authenticated" && user !== null;
+
   const {
     jobsById,
+    loadingJobs,
     connectionState,
     upsertJob,
     removeJob,
     markJobExpired,
-    clearTerminalJobs,
+    clearTerminalJobsLocal,
     syncJobs,
     reconnectNow,
   } = useJobsRealtime({
-    token,
-    authError,
-    onAuthFailure: handleAuthFailure,
-    onClearAuthFailure: clearAuthFailure,
+    enabled: isAuthenticated,
+    userId: user?.id ?? null,
+    onAuthError: handleAuthError,
     onErrorToast: handleErrorToast,
     onActiveJobNeedsCookie: handleActiveJobNeedsCookie,
   });
@@ -141,18 +144,18 @@ export function HomePage() {
     (job: ApiJob) => {
       openCookieModal({
         message: formatJobError(job),
-        onSubmit: async (cookieCode) => {
-          const created = await createJob(token, {
+        onSubmit: async (submittedCookie) => {
+          const created = await createJob({
             source_url: job.source_url,
             title: job.title || undefined,
-            cookie_code: cookieCode,
+            cookie_code: submittedCookie,
           });
-          upsertJob(created, { subscribe: true, immediatePersist: true });
-          showToast("Đã lưu cookie trên trình duyệt và gửi tác vụ.", "ok");
+          upsertJob(created);
+          showToast("Đã lưu cookie vào tài khoản và gửi tác vụ.", "ok");
         },
       });
     },
-    [openCookieModal, showToast, token, upsertJob],
+    [openCookieModal, showToast, upsertJob],
   );
   openRetryJobCookieModalRef.current = openRetryJobCookieModal;
 
@@ -164,7 +167,7 @@ export function HomePage() {
     [jobsById],
   );
 
-  const nowMs = useNowTick(30000, !authError && allJobs.length > 0);
+  const nowMs = useNowTick(30000, isAuthenticated && allJobs.length > 0);
 
   const counts = useMemo(() => {
     let active = 0;
@@ -191,14 +194,6 @@ export function HomePage() {
   const detectedPlatform = detectPlatformClient(urlInput);
   const detectedLabel = platformLabel(detectedPlatform);
 
-  const handleTokenSaved = async (savedToken: string) => {
-    const ok = await syncJobs(savedToken);
-    if (!ok) return;
-    setSettingsOpen(false);
-    reconnectNow(savedToken);
-    showToast("Đã lưu mã truy cập.", "ok");
-  };
-
   const handleUrlChange = (nextValue: string) => {
     setUrlInput(nextValue);
     if (formError) setFormError("");
@@ -213,9 +208,7 @@ export function HomePage() {
         return;
       }
 
-      if (!token) {
-        handleAuthFailure("Vui lòng nhập mã truy cập trước khi kiểm tra link.");
-        window.setTimeout(() => tokenInputRef.current?.focus(), 0);
+      if (!isAuthenticated) {
         return;
       }
 
@@ -229,14 +222,11 @@ export function HomePage() {
       setInspectResult(null);
 
       try {
-        const result = await inspectMedia(token, {
-          source_url: sourceUrl,
-          cookie_code: resolveSavedCookie(),
-        });
+        const result = await inspectMedia({ source_url: sourceUrl });
         setInspectResult(result);
       } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          handleAuthFailure(formatClientError(err));
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          handleAuthError(err.status);
           return;
         }
         const message = formatClientError(
@@ -248,13 +238,13 @@ export function HomePage() {
           openCookieModal({
             message,
             onSubmit: async (submittedCookie) => {
-              const result = await inspectMedia(token, {
+              const result = await inspectMedia({
                 source_url: sourceUrl,
                 cookie_code: submittedCookie,
               });
               setInspectResult(result);
               setFormError("");
-              showToast("Đã lưu cookie trên trình duyệt.", "ok");
+              showToast("Đã lưu cookie vào tài khoản.", "ok");
             },
           });
         }
@@ -262,7 +252,7 @@ export function HomePage() {
         setInspecting(false);
       }
     },
-    [handleAuthFailure, openCookieModal, resolveSavedCookie, showToast, token],
+    [handleAuthError, isAuthenticated, openCookieModal, showToast],
   );
 
   useEffect(() => {
@@ -276,6 +266,10 @@ export function HomePage() {
       setFormError("");
     }
 
+    if (!isAuthenticated) {
+      return;
+    }
+
     if (!isSafeHttpUrl(queryUrl)) {
       const invalidKey = `invalid\0${queryUrl}`;
       if (lastAutoInspectKeyRef.current !== invalidKey) {
@@ -285,16 +279,7 @@ export function HomePage() {
       return;
     }
 
-    if (!token) {
-      const noTokenKey = `no-token\0${queryUrl}`;
-      if (lastAutoInspectKeyRef.current !== noTokenKey) {
-        lastAutoInspectKeyRef.current = noTokenKey;
-        handleAuthFailure("Vui lòng nhập mã truy cập trước khi kiểm tra link.");
-      }
-      return;
-    }
-
-    const autoKey = `${token}\0${queryUrl}\0${queryReferer ?? ""}\0${queryOrigin ?? ""}`;
+    const autoKey = `${user.id}\0${queryUrl}\0${queryReferer ?? ""}\0${queryOrigin ?? ""}`;
     if (lastAutoInspectKeyRef.current !== autoKey) {
       lastAutoInspectKeyRef.current = autoKey;
       void runInspect(
@@ -304,7 +289,7 @@ export function HomePage() {
           : undefined,
       );
     }
-  }, [handleAuthFailure, queryOrigin, queryReferer, queryUrl, runInspect, token]);
+  }, [isAuthenticated, queryOrigin, queryReferer, queryUrl, runInspect, user?.id]);
 
   const handleInspectSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -317,14 +302,8 @@ export function HomePage() {
   };
 
   const handleSelectedDownload = async (selection: InspectSelection) => {
-    if (!inspectResult || submittingSelection) return;
+    if (!inspectResult || submittingSelection || !isAuthenticated) return;
     setFormError("");
-
-    if (!token) {
-      handleAuthFailure("Vui lòng nhập mã truy cập trước khi tải xuống.");
-      window.setTimeout(() => tokenInputRef.current?.focus(), 0);
-      return;
-    }
 
     const payload: CreateJobPayload = {
       source_url: inspectResult.source_url,
@@ -340,11 +319,6 @@ export function HomePage() {
       if (activeHeaders.origin) {
         payload.origin = activeHeaders.origin;
       }
-    }
-
-    const savedCookie = resolveSavedCookie();
-    if (savedCookie) {
-      payload.cookie_code = savedCookie;
     }
 
     if (selection.mode === "video_only") {
@@ -363,8 +337,8 @@ export function HomePage() {
 
     setSubmittingSelection(true);
     try {
-      const job = await createJob(token, payload);
-      upsertJob(job, { subscribe: true, immediatePersist: true });
+      const job = await createJob(payload);
+      upsertJob(job);
       const toastMsg =
         selection.mode === "video_only"
           ? "Đã thêm bản chỉ video vào danh sách tải."
@@ -375,17 +349,17 @@ export function HomePage() {
               : "Đã thêm bản ghép đã chọn vào danh sách tải.";
       showToast(toastMsg, "ok");
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        handleAuthFailure(formatClientError(err));
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        handleAuthError(err.status);
         return;
       }
       if (err instanceof ApiError && err.requiresCookie) {
         openCookieModal({
           message: formatClientError(err),
           onSubmit: async (submittedCookie) => {
-            const job = await createJob(token, { ...payload, cookie_code: submittedCookie });
-            upsertJob(job, { subscribe: true, immediatePersist: true });
-            showToast("Đã lưu cookie trên trình duyệt và gửi tác vụ.", "ok");
+            const job = await createJob({ ...payload, cookie_code: submittedCookie });
+            upsertJob(job);
+            showToast("Đã lưu cookie vào tài khoản và gửi tác vụ.", "ok");
           },
         });
         return;
@@ -410,7 +384,7 @@ export function HomePage() {
 
   const makeDownloadCallbacks = (jobId: string) => ({
     showToast,
-    onAuthFailure: (message: string) => handleAuthFailure(message),
+    onAuthFailure: (code: 401 | 403) => handleAuthError(code),
     onExpired: () => {
       markJobExpired(jobId);
     },
@@ -418,16 +392,16 @@ export function HomePage() {
 
   const handleCancelJob = async (job: ApiJob) => {
     try {
-      const updated = await cancelJob(token, job.id);
-      upsertJob(updated, { immediatePersist: true });
+      const updated = await cancelJob(job.id);
+      upsertJob(updated);
       showToast("Đã hủy.", "info");
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        handleAuthFailure(formatClientError(err));
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        handleAuthError(err.status);
         return;
       }
       if (err instanceof ApiError && err.status === 404) {
-        upsertJob(reconcileMissingJob(job), { immediatePersist: true });
+        removeJob(job.id);
         showToast("Tác vụ này không còn tồn tại trên máy chủ.", "warn");
         return;
       }
@@ -436,29 +410,30 @@ export function HomePage() {
   };
 
   const handleRetryJob = async (job: ApiJob) => {
-    const savedCookie = resolveSavedCookie();
     try {
-      const updated = await retryJob(token, job.id, savedCookie);
-      upsertJob(updated, { subscribe: true, immediatePersist: true });
+      const updated = await retryJob(job.id);
+      upsertJob(updated);
       showToast("Đã thêm lại vào hàng chờ.", "ok");
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        handleAuthFailure(formatClientError(err));
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        handleAuthError(err.status);
         return;
       }
       if (err instanceof ApiError && err.status === 404) {
         try {
-          const created = await createJob(token, {
+          const created = await createJob({
             source_url: job.source_url,
             title: job.title || undefined,
-            ...(savedCookie ? { cookie_code: savedCookie } : {}),
           });
           removeJob(job.id);
-          upsertJob(created, { subscribe: true, immediatePersist: true });
+          upsertJob(created);
           showToast("Đã thêm lại vào hàng chờ.", "ok");
         } catch (createErr) {
-          if (createErr instanceof ApiError && createErr.status === 401) {
-            handleAuthFailure(formatClientError(createErr));
+          if (
+            createErr instanceof ApiError &&
+            (createErr.status === 401 || createErr.status === 403)
+          ) {
+            handleAuthError(createErr.status);
             return;
           }
           showToast(
@@ -481,23 +456,16 @@ export function HomePage() {
       if (!confirmed) return;
     }
 
-    const mightExistOnServer =
-      ACTIVE_STATUSES.has(job.status) ||
-      hasLiveFiles ||
-      (job.lane === "server" && job.status === "failed");
-
-    if (mightExistOnServer && token) {
-      try {
-        await deleteJob(token, job.id);
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          handleAuthFailure(formatClientError(err));
-          return;
-        }
-        if (!(err instanceof ApiError && err.status === 404)) {
-          showToast(formatClientError(err, "Không thể xóa lúc này. Vui lòng thử lại."), "err");
-          return;
-        }
+    try {
+      await deleteJob(job.id);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        handleAuthError(err.status);
+        return;
+      }
+      if (!(err instanceof ApiError && err.status === 404)) {
+        showToast(formatClientError(err, "Không thể xóa lúc này. Vui lòng thử lại."), "err");
+        return;
       }
     }
 
@@ -510,34 +478,36 @@ export function HomePage() {
     if (terminalCount === 0) return;
 
     const confirmed = window.confirm(
-      `Xóa ${terminalCount} mục đã kết thúc khỏi lịch sử tải trên trình duyệt này?`,
+      `Xóa ${terminalCount} mục đã kết thúc khỏi lịch sử tải của tài khoản này?`,
     );
     if (!confirmed) return;
 
-    if (token) {
-      const jobsWithLiveFiles = allJobs.filter((job) => {
-        if (ACTIVE_STATUSES.has(job.status)) return false;
-        const outputs = job.output_files ?? [];
-        return outputs.length > 0 && !(job.expires_at_ms && job.expires_at_ms <= Date.now());
-      });
-      if (jobsWithLiveFiles.length > 0) {
-        await Promise.allSettled(jobsWithLiveFiles.map((job) => deleteJob(token, job.id)));
+    try {
+      await clearJobHistory();
+      clearTerminalJobsLocal();
+      showToast("Đã xóa lịch sử tải của tài khoản.", "ok");
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        handleAuthError(err.status);
+        return;
       }
+      showToast(formatClientError(err, "Không thể xóa lịch sử lúc này. Vui lòng thử lại."), "err");
     }
-
-    clearTerminalJobs();
-    showToast("Đã xóa lịch sử tải trên trình duyệt.", "ok");
   };
+
+  if (!isAuthenticated) {
+    return (
+      <div className="container">
+        <div className="empty-state">Đang kiểm tra đăng nhập...</div>
+      </div>
+    );
+  }
 
   return (
     <div className="container">
       <Header connectionState={connectionState} />
 
-      <TokenPanel
-        subtitle="Nhập một lần để lưu trên trình duyệt này."
-        onTokenSaved={handleTokenSaved}
-        inputRef={tokenInputRef}
-      />
+      <SettingsPanel />
 
       <section className="card hero-card" aria-labelledby="quick-download-heading">
         <div className="hero-header">
@@ -655,27 +625,27 @@ export function HomePage() {
               onCookieRetry={openRetryJobCookieModal}
               onDownloadFile={(target, idx, filename) =>
                 triggerTempDownload(
-                  () => fetchJobFileLink(token, target.id, idx),
+                  () => fetchJobFileLink(target.id, idx),
                   filename,
                   makeDownloadCallbacks(target.id),
                 )
               }
               onCopyFileLink={(target, idx) =>
                 copyTempLink(
-                  () => fetchJobFileLink(token, target.id, idx),
+                  () => fetchJobFileLink(target.id, idx),
                   makeDownloadCallbacks(target.id),
                 )
               }
               onDownloadArchive={(target) =>
                 triggerTempDownload(
-                  () => fetchJobArchiveLink(token, target.id),
+                  () => fetchJobArchiveLink(target.id),
                   "album.zip",
                   makeDownloadCallbacks(target.id),
                 )
               }
               onCopyArchiveLink={(target) =>
                 copyTempLink(
-                  () => fetchJobArchiveLink(token, target.id),
+                  () => fetchJobArchiveLink(target.id),
                   makeDownloadCallbacks(target.id),
                 )
               }
@@ -683,10 +653,8 @@ export function HomePage() {
           ))}
         </div>
 
-        {authError && allJobs.length === 0 ? (
-          <div className="empty-state auth-required">
-            Vui lòng nhập mã truy cập ở trên để xem và tải nội dung của bạn.
-          </div>
+        {loadingJobs && allJobs.length === 0 ? (
+          <div className="empty-state">Đang tải lịch sử...</div>
         ) : (
           visibleJobs.length === 0 && (
             <div className="empty-state">{EMPTY_MESSAGES[activeFilter]}</div>

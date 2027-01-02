@@ -135,6 +135,7 @@ impl DesktopSettings {
             file_ttl_seconds: None,
             storage_layout: StorageLayout::DirectSave,
             compute_album_crc32: false,
+            retain_expired_job_history: false,
         }
     }
 }
