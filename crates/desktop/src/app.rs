@@ -748,13 +748,11 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             } else {
                 match decode_cookie_code(trimmed_cookie) {
                     Ok(items) => {
-                        let total = items.len();
-                        let by_domain = summarize_cookies_by_domain(&items);
-                        let detail = format_cookie_domain_summary(&by_domain);
-                        if detail.is_empty() {
-                            format!(" ({total} cookie)")
+                        let domains = summarize_cookies_by_domain(&items);
+                        if domains.is_empty() {
+                            String::new()
                         } else {
-                            format!(" ({total} cookie: {detail})")
+                            format!(" ({})", domains.join(", "))
                         }
                     }
                     Err(err) => {
@@ -1451,12 +1449,13 @@ fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
     } else {
         match decode_cookie_code(trimmed_cookie) {
             Ok(items) => {
-                let by_domain = summarize_cookies_by_domain(&items);
-                let detail = format_cookie_domain_summary(&by_domain);
-                text(format!("Đã nhận diện {} cookie: {detail}", items.len()))
-                    .size(11)
-                    .color(TEXT_OK)
-                    .into()
+                let domains = summarize_cookies_by_domain(&items);
+                let status = if domains.is_empty() {
+                    "Đã nhận diện chuỗi cookie hợp lệ.".to_owned()
+                } else {
+                    format!("Đã nhận diện cookie ({}).", domains.join(", "))
+                };
+                text(status).size(11).color(TEXT_OK).into()
             }
             Err(_) => text("Chuỗi cookie không hợp lệ hoặc bị hỏng. Hãy sao chép lại từ extension.")
                 .size(11)
@@ -1471,9 +1470,6 @@ fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
         folder_row,
         column![cookie_input, cookie_status].spacing(4),
         row![
-            text("Lưu ý: Toàn bộ cấu hình, lịch sử tải, công cụ (yt-dlp, ffmpeg, gallery-dl, deno, bgutil-pot, plugin) và thư mục tải mặc định được lưu trong thư mục data cạnh file chạy.")
-                .size(12)
-                .color(TEXT_MUTED),
             iced::widget::space::horizontal(),
             button(text("Lưu & Áp dụng").size(13))
                 .style(button::primary)
@@ -1485,14 +1481,6 @@ fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
     .spacing(10);
 
     card(panel.into())
-}
-
-fn format_cookie_domain_summary(by_domain: &[(String, usize)]) -> String {
-    by_domain
-        .iter()
-        .map(|(domain, count)| format!("{domain} ({count})"))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn view_download_card(state: &DesktopApp) -> Element<'_, Message> {

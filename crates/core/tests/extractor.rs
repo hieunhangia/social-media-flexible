@@ -2235,9 +2235,9 @@ fn decode_cookie_code_parses_valid_smfc1_and_rejects_invalid() {
     assert_eq!(
         smf_core::extractors::summarize_cookies_by_domain(&multi),
         vec![
-            ("youtube.com".to_owned(), 2),
-            ("tiktok.com".to_owned(), 1),
-            ("vimeo.com".to_owned(), 1),
+            "youtube.com".to_owned(),
+            "tiktok.com".to_owned(),
+            "vimeo.com".to_owned(),
         ]
     );
 }

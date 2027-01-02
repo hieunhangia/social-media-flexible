@@ -84,27 +84,18 @@ pub fn decode_cookie_code(raw: &str) -> Result<Vec<CookieItem>, AppError> {
     Ok(cookies)
 }
 
-pub fn summarize_cookies_by_domain(cookies: &[CookieItem]) -> Vec<(String, usize)> {
-    let mut order: Vec<String> = Vec::new();
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+pub fn summarize_cookies_by_domain(cookies: &[CookieItem]) -> Vec<String> {
+    let mut domains: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for cookie in cookies {
         let label = normalize_cookie_summary_domain(&cookie.domain);
-        if label.is_empty() {
-            continue;
-        }
-        if let Some(count) = counts.get_mut(&label) {
-            *count += 1;
-        } else {
-            order.push(label.clone());
-            counts.insert(label, 1);
+        if !label.is_empty() && seen.insert(label.clone()) {
+            domains.push(label);
         }
     }
 
-    order
-        .into_iter()
-        .filter_map(|domain| counts.get(&domain).map(|&c| (domain, c)))
-        .collect()
+    domains
 }
 
 fn normalize_cookie_summary_domain(raw: &str) -> String {
