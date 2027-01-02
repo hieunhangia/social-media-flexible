@@ -80,11 +80,7 @@ Biến môi trường chính (xem [`.env.example`](.env.example)):
 
 ## Cài đặt tiện ích mở rộng (Extension)
 
-```bash
-node scripts/build-extension.mjs
-```
-
-- **Chrome (MV3):** `chrome://extensions` → **Developer mode** → **Load unpacked** → `dist/chromium/`.
+- **Chrome (MV3):** `chrome://extensions` → **Developer mode** → **Load unpacked** → `chromium-extension/`.
 
 ## Phát triển Web UI (React + TypeScript + Vite)
 
@@ -105,5 +101,5 @@ npm --prefix web run build
 cargo test --offline --locked -p smf-core -p smf-server
 cargo test --offline --locked -p smf-desktop
 cargo clippy --all-targets --offline --locked -p smf-core -p smf-server -p smf-desktop -- -D warnings
-node --test extension/*.test.mjs
+node --test chromium-extension/*.test.mjs
 ```

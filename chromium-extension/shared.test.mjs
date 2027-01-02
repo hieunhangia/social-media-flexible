@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
 
-import { buildExtension } from "../scripts/build-extension.mjs";
 import {
   COOKIE_CODE_PREFIX,
   WEB_APP_ORIGIN,
@@ -543,36 +540,26 @@ test("manifest.json satisfies MV3 toolbar-only sniffer schema with zero page ove
   }
 });
 
-test("build-extension.mjs outputs a clean Chrome MV3 package without test files or content.css", () => {
-  const outDir = mkdtempSync(path.join(tmpdir(), "smf-ext-build-"));
-  try {
-    const result = buildExtension({ outDir });
-    assert.deepEqual(readdirSync(outDir), ["chromium"]);
-    const chromiumFiles = readdirSync(result.chromiumDir);
+test("chromium-extension contains the expected Chrome MV3 runtime files without legacy files", () => {
+  const files = readdirSync(new URL("./", import.meta.url));
 
-    assert.equal(chromiumFiles.some((name) => name.endsWith(".test.mjs")), false);
-    assert.equal(chromiumFiles.includes("content.css"), false);
-    assert.equal(chromiumFiles.includes("page-hook.js"), false);
-    assert.equal(chromiumFiles.includes("capture-parser.js"), false);
-    assert.ok(chromiumFiles.includes("manifest.json"));
-    assert.ok(chromiumFiles.includes("background.js"));
-    assert.ok(chromiumFiles.includes("popup.html"));
-    assert.ok(chromiumFiles.includes("popup.js"));
-    assert.ok(chromiumFiles.includes("popup.css"));
-    assert.ok(chromiumFiles.includes("media-sniffer.js"));
-    assert.ok(chromiumFiles.includes("media-quality.js"));
-    assert.ok(chromiumFiles.includes("manifest-hook.js"));
+  assert.equal(files.includes("content.css"), false);
+  assert.equal(files.includes("page-hook.js"), false);
+  assert.equal(files.includes("capture-parser.js"), false);
+  assert.ok(files.includes("manifest.json"));
+  assert.ok(files.includes("background.js"));
+  assert.ok(files.includes("popup.html"));
+  assert.ok(files.includes("popup.js"));
+  assert.ok(files.includes("popup.css"));
+  assert.ok(files.includes("media-sniffer.js"));
+  assert.ok(files.includes("media-quality.js"));
+  assert.ok(files.includes("manifest-hook.js"));
 
-    const chromiumManifest = JSON.parse(
-      readFileSync(path.join(result.chromiumDir, "manifest.json"), "utf8"),
-    );
-    assert.deepEqual(chromiumManifest.background, {
-      service_worker: "background.js",
-      type: "module",
-    });
-  } finally {
-    rmSync(outDir, { recursive: true, force: true });
-  }
+  const manifest = JSON.parse(readFileSync(new URL("./manifest.json", import.meta.url), "utf8"));
+  assert.deepEqual(manifest.background, {
+    service_worker: "background.js",
+    type: "module",
+  });
 });
 
 test("platform cookie filtering keeps only essential cookies for supported platforms", () => {

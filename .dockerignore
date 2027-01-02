@@ -12,7 +12,7 @@ git.diff
 *.db
 *.db-wal
 *.db-shm
-extension/
+chromium-extension/
 tests/
 .vscode/
 .idea/
