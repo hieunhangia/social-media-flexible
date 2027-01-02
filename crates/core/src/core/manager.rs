@@ -152,8 +152,6 @@ pub struct EngineConfig {
     pub file_ttl_seconds: Option<u64>,
     pub storage_layout: StorageLayout,
     pub compute_album_crc32: bool,
-    #[allow(dead_code)]
-    pub retain_expired_job_history: bool,
 }
 
 #[derive(Clone)]
@@ -285,7 +283,7 @@ impl JobManager {
             return Ok(false);
         }
 
-        let Some(mut job) = self.inner.store.get_job(id).await? else {
+        let Some(job) = self.inner.store.get_job(id).await? else {
             return Ok(false);
         };
         if !is_terminal(job.status) {
@@ -295,76 +293,45 @@ impl JobManager {
             return Ok(false);
         }
 
-        if self.inner.config.retain_expired_job_history {
-            let work_dir = self
-                .inner
-                .config
-                .temp_dir
-                .join(format!("job_{}", short_uuid(id)));
-            let removed_work_dir = work_dir.exists();
-            let _ = tokio::fs::remove_dir_all(&work_dir).await;
-            let removed_lock = self
-                .inner
-                .job_work_locks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id)
-                .is_some();
-            let removed_selection = self
-                .inner
-                .job_selections
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id)
-                .is_some();
-
-            if broadcast_cleared {
-                let updated = self
-                    .inner
-                    .store
-                    .update_job(
-                        id,
-                        JobPatch {
-                            output_files: Some(Vec::new()),
-                            ..JobPatch::default()
-                        },
-                    )
-                    .await?;
-                self.broadcast(JobEvent::JobUpdated { job: updated });
-                return Ok(true);
-            }
-
-            return Ok(removed_work_dir || removed_lock || removed_selection);
-        }
-
-        if !self.inner.store.delete_job(id).await? {
-            return Ok(false);
-        }
-
         let work_dir = self
             .inner
             .config
             .temp_dir
             .join(format!("job_{}", short_uuid(id)));
+        let removed_work_dir = work_dir.exists();
         let _ = tokio::fs::remove_dir_all(&work_dir).await;
-        self.inner
+        let removed_lock = self
+            .inner
             .job_work_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
-        self.inner
+            .remove(&id)
+            .is_some();
+        let removed_selection = self
+            .inner
             .job_selections
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
+            .remove(&id)
+            .is_some();
 
         if broadcast_cleared {
-            job.output_files.clear();
-            job.updated_at_ms = now_epoch_ms();
-            self.broadcast(JobEvent::JobUpdated { job });
+            let updated = self
+                .inner
+                .store
+                .update_job(
+                    id,
+                    JobPatch {
+                        output_files: Some(Vec::new()),
+                        ..JobPatch::default()
+                    },
+                )
+                .await?;
+            self.broadcast(JobEvent::JobUpdated { job: updated });
+            return Ok(true);
         }
 
-        Ok(true)
+        Ok(removed_work_dir || removed_lock || removed_selection)
     }
 
     pub async fn get_job(&self, id: Uuid) -> Result<Job, AppError> {

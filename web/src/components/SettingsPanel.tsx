@@ -95,7 +95,7 @@ export function SettingsPanel() {
         <label htmlFor="input-cookie-code" className="sr-only">
           Cookie tải video
         </label>
-        <div className="token-row">
+        <div className="inline-input-row">
           <input
             id="input-cookie-code"
             type={cookieVisible ? "text" : "password"}

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::ApiError;
 use crate::api::auth::AuthUser;
 use crate::api::state::AppState;
-use crate::db::AddWhitelistError;
+use crate::db::AddWhitelistOutcome;
 use crate::db::WhitelistEntry;
 use crate::db::normalize_and_validate_email;
 use smf_core::core::error::AppError;
@@ -55,14 +55,11 @@ pub async fn add_whitelist_email(
         .add_whitelisted_email(&email, Some(&admin.email))
         .await?
     {
-        Ok(entry) => Ok((StatusCode::CREATED, Json(entry))),
-        Err(AddWhitelistError::Duplicate) => Err(ApiError::conflict(
+        AddWhitelistOutcome::Added(entry) => Ok((StatusCode::CREATED, Json(entry))),
+        AddWhitelistOutcome::AlreadyExists => Err(ApiError::conflict(
             "email already whitelisted",
             "Email này đã có trong danh sách.",
         )),
-        Err(AddWhitelistError::Storage(_)) => {
-            Err(AppError::Storage("failed to add email".to_owned()).into())
-        }
     }
 }
 

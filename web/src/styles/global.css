@@ -246,24 +246,19 @@ a:focus-visible {
   margin-bottom: 14px;
 }
 
-.settings-divider {
-  margin: 18px 0;
-  border-top: 1px solid var(--border);
-}
-
 .settings-status {
   margin-top: 8px;
   font-size: 0.85rem;
   color: var(--ok, var(--muted));
 }
 
-.token-row {
+.inline-input-row {
   display: flex;
   gap: 8px;
   align-items: center;
 }
 
-.token-row input {
+.inline-input-row input {
   flex: 1 1 auto;
   min-width: 0;
 }
@@ -923,13 +918,6 @@ a.job-url:hover {
   gap: 14px;
 }
 
-.empty-state.auth-required {
-  background: var(--surface);
-  border-style: solid;
-  border-color: var(--border);
-  color: var(--text-secondary);
-}
-
 /* Toast */
 .toast-container {
   position: fixed;
@@ -1264,26 +1252,15 @@ a.job-url:hover {
     width: 100%;
   }
 
-  .settings-divider {
-  margin: 18px 0;
-  border-top: 1px solid var(--border);
-}
-
-.settings-status {
-  margin-top: 8px;
-  font-size: 0.85rem;
-  color: var(--ok, var(--muted));
-}
-
-.token-row {
+  .inline-input-row {
     flex-wrap: wrap;
   }
 
-  .token-row input {
+  .inline-input-row input {
     flex: 1 1 100%;
   }
 
-  .token-row .btn {
+  .inline-input-row .btn {
     flex: 1 1 auto;
   }
 

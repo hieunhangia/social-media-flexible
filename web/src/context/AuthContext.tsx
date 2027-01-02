@@ -13,7 +13,6 @@ interface AuthContextValue {
   settingsOpen: boolean;
   setSettingsOpen: (open: boolean) => void;
   toggleSettings: () => void;
-  refreshAuth: () => Promise<AuthUser | null>;
   signOut: () => Promise<void>;
   handleAuthError: (statusCode: 401 | 403) => void;
 }
@@ -100,7 +99,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         settingsOpen,
         setSettingsOpen,
         toggleSettings,
-        refreshAuth,
         signOut,
         handleAuthError,
       }}

@@ -263,7 +263,6 @@ impl AppConfig {
             file_ttl_seconds: Some(self.file_ttl_seconds),
             storage_layout: StorageLayout::JobScoped,
             compute_album_crc32: true,
-            retain_expired_job_history: true,
         }
     }
 }

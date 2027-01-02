@@ -7,7 +7,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::postgres::PgRow;
 use uuid::Uuid;
 
-use crate::db::AddWhitelistError;
+use crate::db::AddWhitelistOutcome;
 use crate::db::ServerStore;
 use crate::db::UserCookieRecord;
 use crate::db::UserRecord;
@@ -536,7 +536,7 @@ impl ServerStore for PostgresStore {
         &'a self,
         email: &'a str,
         added_by_email: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Result<WhitelistEntry, AddWhitelistError>, AppError>> {
+    ) -> BoxFuture<'a, Result<AddWhitelistOutcome, AppError>> {
         Box::pin(async move {
             let id = Uuid::new_v4();
             let normalized = email.trim().to_ascii_lowercase();
@@ -554,9 +554,9 @@ impl ServerStore for PostgresStore {
             .await;
 
             match res {
-                Ok(row) => Ok(Ok(row_to_whitelist_entry(&row)?)),
+                Ok(row) => Ok(AddWhitelistOutcome::Added(row_to_whitelist_entry(&row)?)),
                 Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
-                    Ok(Err(AddWhitelistError::Duplicate))
+                    Ok(AddWhitelistOutcome::AlreadyExists)
                 }
                 Err(e) => Err(AppError::Storage(format!("failed to add whitelisted email: {e}"))),
             }

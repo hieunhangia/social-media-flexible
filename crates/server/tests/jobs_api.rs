@@ -47,7 +47,7 @@ use tokio::net::TcpStream;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const TEST_TOKEN: &str = "jobs-api-test-session-secret-012345";
+const TEST_SESSION_SECRET: &str = "jobs-api-test-session-secret-012345";
 const TEST_SESSION_TOKEN: &str = "test-session-cookie-value-alpha";
 const OTHER_SESSION_TOKEN: &str = "test-session-cookie-value-beta";
 
@@ -176,7 +176,7 @@ impl TestEnv {
             host: "127.0.0.1".to_string(),
             port: 0,
             database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
-            session_secret: TEST_TOKEN.to_string(),
+            session_secret: TEST_SESSION_SECRET.to_string(),
             google_client_id: "test-google-client-id".to_string(),
             google_client_secret: "test-google-client-secret".to_string(),
             google_redirect_uri: None,
@@ -473,7 +473,7 @@ async fn direct_single_skips_crc32_and_album_commits_atomically_with_lazy_zip() 
             host: "127.0.0.1".to_string(),
             port: 0,
             database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
-        session_secret: TEST_TOKEN.to_string(),
+        session_secret: TEST_SESSION_SECRET.to_string(),
         google_client_id: "test-google-client-id".to_string(),
         google_client_secret: "test-google-client-secret".to_string(),
         google_redirect_uri: None,
@@ -709,9 +709,9 @@ async fn signed_links_support_ranges_tamper_rejection_and_expiry_410() {
     assert!(link_json.get("mode").is_none());
     let link_url = link_json["url"].as_str().expect("url string");
     assert!(link_url.starts_with(&format!("/dl/file/{id}/0?exp=")));
-    assert!(!link_url.contains(TEST_TOKEN));
+    assert!(!link_url.contains(TEST_SESSION_SECRET));
 
-    // Fetch public signed link WITHOUT API_TOKEN -> 200 OK
+    // Fetch public signed link WITHOUT session cookie -> 200 OK
     let res = env
         .app
         .clone()
@@ -1086,7 +1086,7 @@ async fn delete_job_always_removes_files_from_storage() {
 }
 
 #[tokio::test]
-async fn ws_rejects_missing_token_and_upgrades_with_valid_token() {
+async fn ws_rejects_missing_session_and_upgrades_with_valid_session() {
     let env = TestEnv::new();
 
     let res = env
@@ -1192,28 +1192,6 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
                 return String::from_utf8(payload).expect("ws utf8 text");
             }
         }
-    }
-
-    #[allow(dead_code)]
-    async fn send_ws_text_frame(stream: &mut TcpStream, text: &str) {
-        let payload = text.as_bytes();
-        let mask = [0x12u8, 0x34, 0x56, 0x78];
-        let mut frame = Vec::with_capacity(payload.len() + 14);
-        frame.push(0x81); // FIN + text frame
-        if payload.len() <= 125 {
-            frame.push(0x80 | (payload.len() as u8));
-        } else if payload.len() <= u16::MAX as usize {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        } else {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-        }
-        frame.extend_from_slice(&mask);
-        for (i, b) in payload.iter().enumerate() {
-            frame.push(b ^ mask[i % 4]);
-        }
-        stream.write_all(&frame).await.expect("write ws text frame");
     }
 
     let env = TestEnv::new();
@@ -1369,7 +1347,6 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
     assert!(String::from_utf8_lossy(&header_buf).starts_with("HTTP/1.1 101"));
 
     // Job created for OTHER user must NOT leak over this user's WS
-    let other_job_id = Uuid::new_v4();
     let _ = env
         .state
         .manager
@@ -1386,7 +1363,6 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
         })
         .await
         .expect("submit other user job");
-    let _ = other_job_id;
     let leaked =
         tokio::time::timeout(Duration::from_millis(200), read_ws_text_frame(&mut stream)).await;
     assert!(leaked.is_err(), "other user's job events must not leak over WS");
@@ -1445,8 +1421,6 @@ async fn failed_job_exposes_user_error_on_rest_and_ws() {
     );
 
     server.abort();
-    let _ = send_ws_text_frame;
-    let _ = env.user_id;
 }
 
 #[tokio::test]
@@ -1526,7 +1500,7 @@ async fn download_job_archive_streams_valid_zip_from_local_storage() {
     assert!(link_json.get("mode").is_none());
     let archive_url = link_json["url"].as_str().expect("archive url");
     assert!(archive_url.starts_with(&format!("/dl/archive/{album_id}?exp=")));
-    assert!(!archive_url.contains(TEST_TOKEN));
+    assert!(!archive_url.contains(TEST_SESSION_SECRET));
 
     let res = env
         .app
@@ -1670,7 +1644,7 @@ async fn server_lane_falls_back_from_ytdlp_to_gallery_dl_and_commits() {
         host: "127.0.0.1".to_string(),
         port: 0,
         database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
-        session_secret: TEST_TOKEN.to_string(),
+        session_secret: TEST_SESSION_SECRET.to_string(),
         google_client_id: "test-google-client-id".to_string(),
         google_client_secret: "test-google-client-secret".to_string(),
         google_redirect_uri: None,
@@ -1780,7 +1754,7 @@ async fn parallel_album_downloads_concurrently_and_preserves_order() {
         host: "127.0.0.1".to_string(),
         port: 0,
         database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
-        session_secret: TEST_TOKEN.to_string(),
+        session_secret: TEST_SESSION_SECRET.to_string(),
         google_client_id: "test-google-client-id".to_string(),
         google_client_secret: "test-google-client-secret".to_string(),
         google_redirect_uri: None,
@@ -1932,7 +1906,7 @@ async fn retry_failed_server_job_resumes_from_checkpoint() {
         host: "127.0.0.1".to_string(),
         port: 0,
         database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
-        session_secret: TEST_TOKEN.to_string(),
+        session_secret: TEST_SESSION_SECRET.to_string(),
         google_client_id: "test-google-client-id".to_string(),
         google_client_secret: "test-google-client-secret".to_string(),
         google_redirect_uri: None,
@@ -2077,7 +2051,7 @@ async fn inspect_endpoint_returns_options_caches_and_supports_selected_audio_job
         host: "127.0.0.1".to_owned(),
         port: 0,
         database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
-        session_secret: TEST_TOKEN.to_string(),
+        session_secret: TEST_SESSION_SECRET.to_string(),
         google_client_id: "test-google-client-id".to_string(),
         google_client_secret: "test-google-client-secret".to_string(),
         google_redirect_uri: None,
@@ -2199,7 +2173,7 @@ async fn server_cookie_code_is_ephemeral_validated_and_bypasses_inspect_cache() 
         host: "127.0.0.1".to_owned(),
         port: 0,
         database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
-        session_secret: TEST_TOKEN.to_string(),
+        session_secret: TEST_SESSION_SECRET.to_string(),
         google_client_id: "test-google-client-id".to_string(),
         google_client_secret: "test-google-client-secret".to_string(),
         google_redirect_uri: None,
@@ -2373,7 +2347,7 @@ async fn account_cookie_encrypted_persistence_and_history_clear_isolation() {
         host: "127.0.0.1".to_owned(),
         port: 0,
         database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
-        session_secret: TEST_TOKEN.to_string(),
+        session_secret: TEST_SESSION_SECRET.to_string(),
         google_client_id: "test-google-client-id".to_string(),
         google_client_secret: "test-google-client-secret".to_string(),
         google_redirect_uri: None,

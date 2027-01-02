@@ -1465,7 +1465,7 @@ fn view_settings_panel(state: &DesktopApp) -> Element<'_, Message> {
     };
 
     let panel = column![
-        text("Cài đặt ứng dụng cục bộ (không cần API token)").size(15),
+        text("Cài đặt ứng dụng cục bộ").size(15),
         text("Thư mục lưu file tải về").size(12).color(TEXT_MUTED),
         folder_row,
         column![cookie_input, cookie_status].spacing(4),

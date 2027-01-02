@@ -16,9 +16,7 @@ export interface CookieModalConfig {
 interface CookieModalContextValue {
   hasCookie: boolean;
   domains: string[];
-  updatedAtMs: number | null;
   loadingCookie: boolean;
-  refreshCookieStatus: () => Promise<void>;
   saveCookieCode: (rawCode: string) => Promise<string[]>;
   clearCookieCode: () => Promise<void>;
   modalConfig: CookieModalConfig | null;
@@ -34,7 +32,6 @@ export function CookieModalProvider({ children }: { children: ReactNode }) {
 
   const [hasCookie, setHasCookie] = useState(false);
   const [domains, setDomains] = useState<string[]>([]);
-  const [updatedAtMs, setUpdatedAtMs] = useState<number | null>(null);
   const [loadingCookie, setLoadingCookie] = useState(false);
   const [modalConfig, setModalConfig] = useState<CookieModalConfig | null>(null);
 
@@ -42,7 +39,6 @@ export function CookieModalProvider({ children }: { children: ReactNode }) {
     if (!userId) {
       setHasCookie(false);
       setDomains([]);
-      setUpdatedAtMs(null);
       return;
     }
     setLoadingCookie(true);
@@ -50,7 +46,6 @@ export function CookieModalProvider({ children }: { children: ReactNode }) {
       const status = await fetchAccountCookie();
       setHasCookie(Boolean(status.has_cookie));
       setDomains(Array.isArray(status.domains) ? status.domains : []);
-      setUpdatedAtMs(status.updated_at_ms ?? null);
     } catch (err) {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         handleAuthError(err.status);
@@ -64,7 +59,6 @@ export function CookieModalProvider({ children }: { children: ReactNode }) {
     if (!userId) {
       setHasCookie(false);
       setDomains([]);
-      setUpdatedAtMs(null);
       setModalConfig(null);
       return;
     }
@@ -77,7 +71,6 @@ export function CookieModalProvider({ children }: { children: ReactNode }) {
       const nextDomains = Array.isArray(saved.domains) ? saved.domains : [];
       setHasCookie(Boolean(saved.has_cookie));
       setDomains(nextDomains);
-      setUpdatedAtMs(saved.updated_at_ms ?? null);
       return nextDomains;
     },
     [],
@@ -87,7 +80,6 @@ export function CookieModalProvider({ children }: { children: ReactNode }) {
     const res = await deleteAccountCookie();
     setHasCookie(Boolean(res.has_cookie));
     setDomains([]);
-    setUpdatedAtMs(null);
   }, []);
 
   const openCookieModal = useCallback((config: CookieModalConfig) => {
@@ -103,9 +95,7 @@ export function CookieModalProvider({ children }: { children: ReactNode }) {
       value={{
         hasCookie,
         domains,
-        updatedAtMs,
         loadingCookie,
-        refreshCookieStatus,
         saveCookieCode,
         clearCookieCode,
         modalConfig,

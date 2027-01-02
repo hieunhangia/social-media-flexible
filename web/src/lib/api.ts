@@ -139,10 +139,6 @@ export function clearJobHistory(): Promise<ClearHistoryResponse> {
   return apiRequest<ClearHistoryResponse>("/api/jobs/history", { method: "DELETE" });
 }
 
-export function getJob(id: string): Promise<ApiJob> {
-  return apiRequest<ApiJob>(`/api/jobs/${encodeURIComponent(id)}`);
-}
-
 export interface InspectMediaParams {
   source_url: string;
   cookie_code?: string;

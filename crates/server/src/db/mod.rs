@@ -40,10 +40,10 @@ pub struct UserCookieRecord {
     pub updated_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AddWhitelistError {
-    Duplicate,
-    Storage(usize),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddWhitelistOutcome {
+    Added(WhitelistEntry),
+    AlreadyExists,
 }
 
 pub trait ServerStore: JobStore + Send + Sync {
@@ -85,7 +85,7 @@ pub trait ServerStore: JobStore + Send + Sync {
         &'a self,
         email: &'a str,
         added_by_email: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Result<WhitelistEntry, AddWhitelistError>, AppError>>;
+    ) -> BoxFuture<'a, Result<AddWhitelistOutcome, AppError>>;
 
     fn delete_whitelisted_email(
         &self,

@@ -420,27 +420,8 @@ export function HomePage() {
         return;
       }
       if (err instanceof ApiError && err.status === 404) {
-        try {
-          const created = await createJob({
-            source_url: job.source_url,
-            title: job.title || undefined,
-          });
-          removeJob(job.id);
-          upsertJob(created);
-          showToast("Đã thêm lại vào hàng chờ.", "ok");
-        } catch (createErr) {
-          if (
-            createErr instanceof ApiError &&
-            (createErr.status === 401 || createErr.status === 403)
-          ) {
-            handleAuthError(createErr.status);
-            return;
-          }
-          showToast(
-            formatClientError(createErr, "Không thể thử lại lúc này. Vui lòng thử lại."),
-            "err",
-          );
-        }
+        removeJob(job.id);
+        showToast("Tác vụ này không còn tồn tại trên máy chủ.", "warn");
         return;
       }
       showToast(formatClientError(err, "Không thể thử lại lúc này. Vui lòng thử lại."), "err");

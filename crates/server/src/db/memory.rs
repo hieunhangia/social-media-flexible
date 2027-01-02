@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use uuid::Uuid;
 
-use crate::db::AddWhitelistError;
+use crate::db::AddWhitelistOutcome;
 use crate::db::ServerStore;
 use crate::db::UserCookieRecord;
 use crate::db::UserRecord;
@@ -295,7 +295,7 @@ impl ServerStore for MemoryServerStore {
         &'a self,
         email: &'a str,
         added_by_email: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<Result<WhitelistEntry, AddWhitelistError>, AppError>> {
+    ) -> BoxFuture<'a, Result<AddWhitelistOutcome, AppError>> {
         Box::pin(async move {
             let normalized = email.trim().to_ascii_lowercase();
             let mut auth = self
@@ -303,7 +303,7 @@ impl ServerStore for MemoryServerStore {
                 .lock()
                 .map_err(|_| AppError::Storage("auth store mutex poisoned".to_owned()))?;
             if auth.whitelist.values().any(|e| e.email == normalized) {
-                return Ok(Err(AddWhitelistError::Duplicate));
+                return Ok(AddWhitelistOutcome::AlreadyExists);
             }
             let entry = WhitelistEntry {
                 id: Uuid::new_v4(),
@@ -312,7 +312,7 @@ impl ServerStore for MemoryServerStore {
                 created_at_ms: now_epoch_ms(),
             };
             auth.whitelist.insert(entry.id, entry.clone());
-            Ok(Ok(entry))
+            Ok(AddWhitelistOutcome::Added(entry))
         })
     }
 

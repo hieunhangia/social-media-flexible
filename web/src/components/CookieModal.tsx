@@ -125,7 +125,7 @@ export function CookieModal() {
           <label htmlFor="cookie-modal-input" className="sr-only">
             Chuỗi cookie từ extension
           </label>
-          <div className="token-row">
+          <div className="inline-input-row">
             <input
               ref={inputRef}
               id="cookie-modal-input"

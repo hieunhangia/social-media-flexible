@@ -170,7 +170,7 @@ export function AdminWhitelistPage() {
           <label htmlFor="whitelist-email-input" className="sr-only">
             Địa chỉ email
           </label>
-          <div className="token-row">
+          <div className="inline-input-row">
             <input
               id="whitelist-email-input"
               type="email"

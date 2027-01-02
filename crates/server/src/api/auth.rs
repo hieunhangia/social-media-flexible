@@ -405,16 +405,16 @@ pub fn verify_csrf_origin(
         return Ok(());
     }
 
-    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        let proto = effective_proto(config, headers);
-        let expected_origin = format!("{proto}://{host}");
-        if origin.eq_ignore_ascii_case(&expected_origin) {
-            return Ok(());
-        }
-        // Also allow matching host regardless of proxy scheme mismatch (e.g. behind TLS terminator).
-        let alt_https = format!("https://{host}");
-        let alt_http = format!("http://{host}");
-        if origin.eq_ignore_ascii_case(&alt_https) || origin.eq_ignore_ascii_case(&alt_http) {
+    for header_name in ["x-forwarded-host", "host"] {
+        let Some(raw) = headers.get(header_name).and_then(|v| v.to_str().ok()) else {
+            continue;
+        };
+        let Some(host) = raw.split(',').next().map(str::trim).filter(|h| !h.is_empty()) else {
+            continue;
+        };
+        if origin.eq_ignore_ascii_case(&format!("https://{host}"))
+            || origin.eq_ignore_ascii_case(&format!("http://{host}"))
+        {
             return Ok(());
         }
     }
@@ -533,6 +533,23 @@ fn should_use_secure_cookie(config: &AppConfig, headers: &HeaderMap) -> bool {
     effective_proto(config, headers) == "https"
 }
 
+fn request_host(headers: &HeaderMap) -> Option<&str> {
+    if let Some(xfh) = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+    {
+        let first = xfh.split(',').next().unwrap_or("").trim();
+        if !first.is_empty() {
+            return Some(first);
+        }
+    }
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+}
+
 fn resolve_redirect_uri(config: &AppConfig, headers: &HeaderMap) -> String {
     if let Some(explicit) = config.google_redirect_uri.as_deref() {
         return explicit.trim_end_matches('/').to_owned();
@@ -541,12 +558,7 @@ fn resolve_redirect_uri(config: &AppConfig, headers: &HeaderMap) -> String {
         return format!("{}/api/auth/google/callback", base.trim_end_matches('/'));
     }
     let proto = effective_proto(config, headers);
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .unwrap_or("127.0.0.1:8787");
+    let host = request_host(headers).unwrap_or("127.0.0.1:8787");
     format!("{proto}://{host}/api/auth/google/callback")
 }
 
