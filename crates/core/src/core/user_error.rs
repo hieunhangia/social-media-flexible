@@ -57,6 +57,7 @@ pub enum UserErrorKind {
     FacebookUnavailableOrLogin,
     FacebookUnavailable,
     InstagramLoginOrRateLimit,
+    InstagramUnavailableOrLogin,
     InstagramUnavailable,
     // Generic
     Canceled,
@@ -110,6 +111,7 @@ impl UserErrorKind {
             Self::FacebookUnavailableOrLogin => "facebook_unavailable_or_login",
             Self::FacebookUnavailable => "facebook_unavailable",
             Self::InstagramLoginOrRateLimit => "instagram_login_or_rate_limit",
+            Self::InstagramUnavailableOrLogin => "instagram_unavailable_or_login",
             Self::InstagramUnavailable => "instagram_unavailable",
             Self::Canceled => "canceled",
             Self::InterruptedByRestart => "interrupted_by_restart",
@@ -152,6 +154,7 @@ impl UserErrorKind {
                 | Self::FacebookUnavailableOrLogin
                 | Self::TiktokPrivateOrLogin
                 | Self::InstagramLoginOrRateLimit
+                | Self::InstagramUnavailableOrLogin
                 | Self::YoutubePrivate
                 | Self::YoutubeAgeRestricted
                 | Self::YoutubeBotCheck
@@ -400,6 +403,22 @@ fn is_upstream_5xx(lower: &str) -> bool {
     contains_any(lower, UPSTREAM_5XX_PATTERNS)
 }
 
+fn is_rate_limited(lower: &str) -> bool {
+    contains_numeric_token(lower, "429")
+        || contains_any(
+            lower,
+            &[
+                "http error 429",
+                "http status 429",
+                "returned http 429",
+                "too many requests",
+                "rate limit",
+                "rate-limit",
+                "please wait a few minutes",
+            ],
+        )
+}
+
 fn strip_missing_gallery_dl_fallback(lower: &str) -> &str {
     if let Some((prefix, tail)) = lower.split_once("; gallery-dl fallback failed:")
         && tail.contains("failed to spawn gallery-dl")
@@ -533,7 +552,14 @@ fn classify_platform_specific(
         Platform::Youtube => {
             if contains_any(
                 lower,
-                &["not a bot", "confirm you're not a bot", "po token", "sabr"],
+                &[
+                    "not a bot",
+                    "confirm you're not a bot",
+                    "po token",
+                    "sabr",
+                    "captcha challenge before playback",
+                    "requiring a captcha challenge",
+                ],
             ) || (lower.contains("sign in to confirm you")
                 && !contains_any(
                     lower,
@@ -651,7 +677,12 @@ fn classify_platform_specific(
                         "captcha",
                         "verify to continue",
                         "login required",
+                        "requiring login",
                         "log in to view",
+                        "log in for access",
+                        "you do not have permission to view",
+                        "you may need cookies",
+                        "redirect to login",
                         "requires login",
                         "sign in",
                     ],
@@ -659,7 +690,8 @@ fn classify_platform_specific(
             {
                 Some(UserErrorKind::TiktokPrivateOrLogin)
             } else if !is_upstream_5xx(lower)
-                && (contains_any_numeric_token(lower, &["10202", "10203", "10217"])
+                && !is_rate_limited(lower)
+                && (contains_any_numeric_token(lower, &["10202", "10203", "10217", "10221"])
                     || contains_any(
                         lower,
                         &[
@@ -667,6 +699,7 @@ fn classify_platform_specific(
                             "video is currently unavailable",
                             "item doesn't exist",
                             "couldn't find this video",
+                            "could not be found",
                             "video not available",
                             "post is not available",
                             "not available",
@@ -692,6 +725,9 @@ fn classify_platform_specific(
                     "private",
                     "checkpoint",
                     "consent",
+                    "redirect to login",
+                    "redirected to login",
+                    "redirect to challenge",
                 ],
             ) || contains_any(cleaned, &["login", "log in", "sign in", "cookie"])
             {
@@ -700,6 +736,7 @@ fn classify_platform_specific(
             {
                 Some(UserErrorKind::FacebookUnavailableOrLogin)
             } else if !is_upstream_5xx(lower)
+                && !is_rate_limited(lower)
                 && (contains_numeric_token(lower, "404")
                     || (lower.contains("no video found")
                         && (!lower.contains("gallery-dl fallback failed:")
@@ -727,7 +764,10 @@ fn classify_platform_specific(
             }
         }
         Platform::Instagram => {
-            if contains_any(
+            if lower.contains("empty media response") && lower.contains("without being logged-in")
+            {
+                Some(UserErrorKind::InstagramUnavailableOrLogin)
+            } else if contains_any(
                 lower,
                 &[
                     "please wait a few minutes",
@@ -736,6 +776,10 @@ fn classify_platform_specific(
                     "checkpoint_required",
                     "challenge_required",
                     "login required",
+                    "this content is unreachable",
+                    "redirect to login",
+                    "redirect to challenge",
+                    "restricted video",
                     "only available for registered users",
                     "private account",
                     "restricted profile",
@@ -744,6 +788,7 @@ fn classify_platform_specific(
             {
                 Some(UserErrorKind::InstagramLoginOrRateLimit)
             } else if !is_upstream_5xx(lower)
+                && !is_rate_limited(lower)
                 && (contains_numeric_token(lower, "404")
                     || contains_any(
                         lower,
@@ -825,20 +870,7 @@ fn classify_generic(lower: &str, cleaned: &str) -> Option<UserErrorKind> {
         ],
     ) {
         Some(UserErrorKind::PrivateOrLoginRequired)
-    } else if contains_numeric_token(lower, "429")
-        || contains_any(
-            lower,
-            &[
-                "http error 429",
-                "http status 429",
-                "returned http 429",
-                "too many requests",
-                "rate limit",
-                "rate-limit",
-                "please wait a few minutes",
-            ],
-        )
-    {
+    } else if is_rate_limited(lower) {
         Some(UserErrorKind::RateLimited)
     } else if is_upstream_5xx(lower) {
         Some(UserErrorKind::UpstreamServerError)
@@ -1069,6 +1101,14 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
                 "Instagram đang yêu cầu đăng nhập hoặc tạm giới hạn truy cập. Hãy sao chép cookie từ extension dán vào Cài đặt hoặc thử lại sau."
             }
         },
+        UserErrorKind::InstagramUnavailableOrLogin => match surface {
+            ClientSurface::Web => {
+                "Không tìm thấy nội dung Instagram này. Có thể bài viết đã bị xóa hoặc chỉ hiển thị với một số người / yêu cầu đăng nhập. Nếu bạn vẫn xem được trên Instagram, hãy sao chép cookie từ extension và dán vào hộp thoại để thử lại."
+            }
+            ClientSurface::Desktop => {
+                "Không tìm thấy nội dung Instagram này. Có thể bài viết đã bị xóa hoặc chỉ hiển thị với một số người / yêu cầu đăng nhập. Nếu bạn vẫn xem được trên Instagram, hãy sao chép cookie từ extension và dán vào Cài đặt rồi thử lại."
+            }
+        },
         UserErrorKind::InstagramUnavailable => {
             "Không tìm thấy nội dung Instagram này. Có thể bài viết đã bị xóa, story đã hết hạn hoặc tài khoản đang riêng tư."
         }
@@ -1124,9 +1164,14 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
             }
         },
         UserErrorKind::AgeRestricted => "Nội dung này bị giới hạn độ tuổi nên chưa thể tải.",
-        UserErrorKind::PrivateOrLoginRequired => {
-            "Nội dung này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập nên chưa thể tải."
-        }
+        UserErrorKind::PrivateOrLoginRequired => match surface {
+            ClientSurface::Web => {
+                "Nội dung này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập. Hãy sao chép cookie từ extension và dán vào hộp thoại để thử lại."
+            }
+            ClientSurface::Desktop => {
+                "Nội dung này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập. Hãy sao chép cookie từ extension và dán vào Cài đặt rồi thử lại."
+            }
+        },
         UserErrorKind::ContentNotFound => {
             "Không tìm thấy nội dung. Có thể bài viết đã bị xóa hoặc đường dẫn không còn tồn tại."
         }
@@ -1347,6 +1392,108 @@ mod tests {
         let fb_429 = classify_raw_error(Platform::Facebook, fb_logged_in_429, ClientSurface::Web);
         assert_eq!(fb_429.kind, UserErrorKind::RateLimited);
         assert!(!fb_429.requires_cookie);
+
+        // Facebook share URL redirect hint triggers login prompt even when both tools fail generically.
+        let fb_share_redir = classify_raw_error(
+            Platform::Facebook,
+            "yt-dlp failed: Cannot parse data; gallery-dl fallback failed: gallery-dl returned no downloadable media items; facebook share url redirected to login",
+            ClientSurface::Web,
+        );
+        assert_eq!(fb_share_redir.kind, UserErrorKind::FacebookPrivateOrLogin);
+        assert!(fb_share_redir.requires_cookie);
+
+        // Instagram ambiguous empty media response (logged out).
+        let ig_empty_logged_out = classify_raw_error(
+            Platform::Instagram,
+            "yt-dlp failed: yt-dlp exited with status 1: ERROR: [Instagram] abc: Instagram sent an empty media response. Check if this post is accessible in your browser without being logged-in. If it is not, then use --cookies-from-browser or --cookies for the authentication.; gallery-dl fallback failed: gallery-dl returned no downloadable media items",
+            ClientSurface::Web,
+        );
+        assert_eq!(
+            ig_empty_logged_out.kind,
+            UserErrorKind::InstagramUnavailableOrLogin
+        );
+        assert_eq!(ig_empty_logged_out.code, "instagram_unavailable_or_login");
+        assert!(ig_empty_logged_out.requires_cookie);
+        assert!(ig_empty_logged_out.message.contains("vẫn xem được trên Instagram"));
+
+        let ig_empty_desktop = classify_raw_error(
+            Platform::Instagram,
+            "ERROR: [Instagram] abc: Instagram sent an empty media response. Check if this post is accessible in your browser without being logged-in.",
+            ClientSurface::Desktop,
+        );
+        assert_eq!(ig_empty_desktop.kind, UserErrorKind::InstagramUnavailableOrLogin);
+        assert!(ig_empty_desktop.message.contains("Cài đặt"));
+
+        // Instagram story/highlight unreachable after stripping yt-dlp cookie boilerplate.
+        let ig_unreachable = classify_raw_error(
+            Platform::Instagram,
+            "ERROR: [instagram:story] user: This content is unreachable. Use --cookies-from-browser or --cookies for the authentication. See https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp for how to manually pass cookies",
+            ClientSurface::Web,
+        );
+        assert_eq!(ig_unreachable.kind, UserErrorKind::InstagramLoginOrRateLimit);
+        assert!(ig_unreachable.requires_cookie);
+
+        // gallery-dl DataJob -1 redirect error for Instagram.
+        let ig_gdl_redir = classify_raw_error(
+            Platform::Instagram,
+            "gallery-dl extraction failed: AbortExtraction: HTTP redirect to login page (https://www.instagram.com/accounts/login/)",
+            ClientSurface::Web,
+        );
+        assert_eq!(ig_gdl_redir.kind, UserErrorKind::InstagramLoginOrRateLimit);
+        assert!(ig_gdl_redir.requires_cookie);
+
+        // TikTok yt-dlp "requiring login" & gallery-dl 10221 / cookies messages.
+        let tt_req_login = classify_raw_error(
+            Platform::Tiktok,
+            "ERROR: [TikTok] 123: TikTok is requiring login for access to this content. Use --cookies-from-browser or --cookies for the authentication.",
+            ClientSurface::Web,
+        );
+        assert_eq!(tt_req_login.kind, UserErrorKind::TiktokPrivateOrLogin);
+        assert!(tt_req_login.requires_cookie);
+
+        let tt_gdl_cookies = classify_raw_error(
+            Platform::Tiktok,
+            "gallery-dl returned no downloadable media items: [tiktok][error] 123: Failed to extract video URLs. You may need cookies to continue.",
+            ClientSurface::Web,
+        );
+        assert_eq!(tt_gdl_cookies.kind, UserErrorKind::TiktokPrivateOrLogin);
+        assert!(tt_gdl_cookies.requires_cookie);
+
+        let tt_10221 = classify_raw_error(
+            Platform::Tiktok,
+            "gallery-dl returned no downloadable media items: [tiktok][error] https://www.tiktok.com/@u: User account could not be found",
+            ClientSurface::Web,
+        );
+        assert_eq!(tt_10221.kind, UserErrorKind::TiktokUnavailable);
+        assert!(!tt_10221.requires_cookie);
+
+        // 429 rate-limit must win over unavailable messages from the other tool.
+        for platform in [Platform::Tiktok, Platform::Facebook, Platform::Instagram] {
+            let res = classify_raw_error(
+                platform,
+                "yt-dlp failed: Video not available; gallery-dl fallback failed: HttpError: 429 Too Many Requests",
+                ClientSurface::Web,
+            );
+            assert_eq!(res.kind, UserErrorKind::RateLimited, "platform={platform:?}");
+        }
+
+        // YouTube captcha challenge maps to YoutubeBotCheck.
+        let yt_captcha = classify_raw_error(
+            Platform::Youtube,
+            "ERROR: [youtube] abc: Video unavailable. YouTube is requiring a captcha challenge before playback",
+            ClientSurface::Web,
+        );
+        assert_eq!(yt_captcha.kind, UserErrorKind::YoutubeBotCheck);
+        assert!(yt_captcha.requires_cookie);
+
+        // Generic PrivateOrLoginRequired guides users to paste cookies.
+        let generic_priv_web = classify_raw_error(
+            Platform::Unknown,
+            "HTTP Error 401: Unauthorized",
+            ClientSurface::Web,
+        );
+        assert_eq!(generic_priv_web.kind, UserErrorKind::PrivateOrLoginRequired);
+        assert!(generic_priv_web.message.contains("cookie"));
 
         let ig_rate = classify_raw_error(
             Platform::Instagram,
@@ -1772,6 +1919,7 @@ mod tests {
             UserErrorKind::FacebookUnavailableOrLogin,
             UserErrorKind::TiktokPrivateOrLogin,
             UserErrorKind::InstagramLoginOrRateLimit,
+            UserErrorKind::InstagramUnavailableOrLogin,
             UserErrorKind::YoutubePrivate,
             UserErrorKind::YoutubeAgeRestricted,
             UserErrorKind::YoutubeBotCheck,
