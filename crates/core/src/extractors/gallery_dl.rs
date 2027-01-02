@@ -68,6 +68,7 @@ pub fn parse_gallery_dl_json(
     let mut default_headers: HashMap<String, String> = HashMap::new();
     let mut items: Vec<ExtractedMedia> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut fallback_meta_thumbnail: Option<(String, HashMap<String, String>)> = None;
 
     for entry in entries {
         let Some(tuple) = entry.as_array() else {
@@ -96,6 +97,15 @@ pub fn parse_gallery_dl_json(
                         default_title = extract_title(meta);
                     }
                     merge_http_headers(&mut default_headers, meta.get("_http_headers"));
+                    if fallback_meta_thumbnail.is_none()
+                        && let Some(thumb) = extract_gallery_thumbnail(meta)
+                    {
+                        let mut thumb_headers = default_headers.clone();
+                        if !thumb_headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
+                            thumb_headers.insert("Referer".to_owned(), source_url.to_owned());
+                        }
+                        fallback_meta_thumbnail = Some((thumb, thumb_headers));
+                    }
                 }
             }
             3 => {
@@ -149,6 +159,13 @@ pub fn parse_gallery_dl_json(
                 let has_referer = headers.keys().any(|k| k.eq_ignore_ascii_case("referer"));
                 if !has_referer {
                     headers.insert("Referer".to_owned(), source_url.to_owned());
+                }
+
+                if let Some(m) = meta
+                    && fallback_meta_thumbnail.is_none()
+                    && let Some(thumb) = extract_gallery_thumbnail(m)
+                {
+                    fallback_meta_thumbnail = Some((thumb, headers.clone()));
                 }
 
                 items.push(ExtractedMedia {
@@ -206,11 +223,25 @@ pub fn parse_gallery_dl_json(
         items[0].kind
     };
 
+    let (thumbnail_url, thumbnail_headers) =
+        if let Some(first_image) = items.iter().find(|i| i.kind == MediaKind::Image) {
+            (
+                Some(first_image.primary.url.clone()),
+                first_image.primary.headers.clone(),
+            )
+        } else if let Some((url, headers)) = fallback_meta_thumbnail {
+            (Some(url), headers)
+        } else {
+            (None, HashMap::new())
+        };
+
     Ok(ExtractionResult {
         platform: detect_platform(source_url),
         lane: JobLane::Server,
         media_kind,
         title: default_title,
+        thumbnail_url,
+        thumbnail_headers,
         items,
     })
 }
@@ -337,8 +368,50 @@ pub async fn extract_with_gallery_dl(
                     .insert("Cookie".to_owned(), cookie_header);
             }
         }
+        if let Some(ref thumb_url) = result.thumbnail_url {
+            let has_cookie = result
+                .thumbnail_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("cookie"));
+            if !has_cookie
+                && let Some(cookie_header) = build_cookie_header_for_url(list, thumb_url)
+            {
+                result
+                    .thumbnail_headers
+                    .insert("Cookie".to_owned(), cookie_header);
+            }
+        }
     }
     Ok(result)
+}
+
+fn extract_gallery_thumbnail(meta: &Map<String, Value>) -> Option<String> {
+    const TOP_LEVEL_KEYS: &[&str] = &[
+        "thumbnail",
+        "thumbnail_url",
+        "thumbnail_src",
+        "display_url",
+        "preview",
+        "cover",
+        "originCover",
+        "poster",
+    ];
+    for key in TOP_LEVEL_KEYS {
+        if let Some(url) = non_empty_value_str(meta.get(*key)).filter(|u| is_http_url(u)) {
+            return Some(url);
+        }
+    }
+
+    if let Some(video_obj) = meta.get("video").and_then(Value::as_object) {
+        const NESTED_VIDEO_KEYS: &[&str] = &["cover", "originCover", "thumbnail", "display_url"];
+        for key in NESTED_VIDEO_KEYS {
+            if let Some(url) = non_empty_value_str(video_obj.get(*key)).filter(|u| is_http_url(u)) {
+                return Some(url);
+            }
+        }
+    }
+
+    None
 }
 
 fn extract_title(meta: &Map<String, Value>) -> Option<String> {

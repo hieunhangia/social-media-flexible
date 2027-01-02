@@ -10,7 +10,8 @@ path = "src/main.rs"
 [dependencies]
 smf-core = { path = "../core" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "crisp"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "crisp", "image-without-codecs"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 lzma-rust2 = { version = "0.15", default-features = false, features = ["std", "xz", "optimization"] }
 reqwest = { workspace = true }
 rfd = { version = "0.15", default-features = false, features = ["tokio"] }

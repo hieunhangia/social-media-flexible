@@ -106,6 +106,14 @@ pub struct FormatOption {
     pub is_direct_fallback: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewSourceKind {
+    #[default]
+    Image,
+    VideoStream,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InspectResult {
     pub source_url: String,
@@ -116,6 +124,12 @@ pub struct InspectResult {
     pub duration_seconds: Option<f64>,
     #[serde(default)]
     pub thumbnail_url: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub thumbnail_kind: PreviewSourceKind,
+    #[serde(default, skip_serializing)]
+    pub thumbnail_fallback_urls: Vec<String>,
+    #[serde(default, skip_serializing)]
+    pub thumbnail_headers: HashMap<String, String>,
     #[serde(default)]
     pub video_options: Vec<FormatOption>,
     #[serde(default)]
@@ -178,6 +192,10 @@ pub struct ExtractionResult {
     pub lane: JobLane,
     pub media_kind: MediaKind,
     pub title: Option<String>,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub thumbnail_headers: HashMap<String, String>,
     pub items: Vec<ExtractedMedia>,
 }
 

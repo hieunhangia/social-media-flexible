@@ -222,7 +222,11 @@ export function HomePage() {
       setInspectResult(null);
 
       try {
-        const result = await inspectMedia({ source_url: sourceUrl });
+        const result = await inspectMedia({
+          source_url: sourceUrl,
+          referer: headers?.referer,
+          origin: headers?.origin,
+        });
         setInspectResult(result);
       } catch (err) {
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
@@ -241,6 +245,8 @@ export function HomePage() {
               const result = await inspectMedia({
                 source_url: sourceUrl,
                 cookie_code: submittedCookie,
+                referer: headers?.referer,
+                origin: headers?.origin,
               });
               setInspectResult(result);
               setFormError("");

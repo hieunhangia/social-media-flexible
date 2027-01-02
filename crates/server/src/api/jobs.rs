@@ -43,6 +43,10 @@ pub struct InspectRequest {
     pub source_url: String,
     #[serde(default)]
     pub cookie_code: Option<String>,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,13 +197,91 @@ pub async fn inspect_media(
     let input = InspectInput {
         source_url: req.source_url,
         cookies,
+        referer: req.referer,
+        origin: req.origin,
     };
-    let result = state
+    let mut result = state
         .manager
         .inspect_url(input)
         .await
         .map_err(|err| ApiError::with_platform(err, platform))?;
+    if let Some(raw_thumb) = result.thumbnail_url.take() {
+        let fallback_urls = std::mem::take(&mut result.thumbnail_fallback_urls);
+        let headers = std::mem::take(&mut result.thumbnail_headers);
+        let token = state.preview_store.register(
+            user.id,
+            result.thumbnail_kind,
+            raw_thumb,
+            fallback_urls,
+            headers,
+        );
+        result.thumbnail_url = Some(format!("/api/inspect/thumbnail/{token}"));
+    }
     Ok(Json(result))
+}
+
+pub async fn get_inspect_thumbnail(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthUser>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let target = state
+        .preview_store
+        .get_for_owner(&token, user.id)
+        .ok_or_else(|| AppError::NotFound("thumbnail preview not found or expired".to_owned()))?;
+
+    let image = if let Some(cached) = target.cached_image {
+        cached
+    } else {
+        let _video_permit = if target.kind == smf_core::PreviewSourceKind::VideoStream {
+            state.preview_store.acquire_video_permit().await
+        } else {
+            None
+        };
+        let opts = smf_core::preview::PreviewFetchOptions {
+            allow_private_ips: state.allow_private_preview_hosts,
+            ffmpeg_path: Some(state.config.ffmpeg_path.clone()),
+            temp_dir: Some(state.config.temp_dir.clone()),
+            transcode_avif_to_jpeg: false,
+            ..Default::default()
+        };
+        let fetched = smf_core::preview::fetch_preview(
+            target.kind,
+            &target.primary_url,
+            &target.fallback_urls,
+            &target.headers,
+            &opts,
+        )
+        .await?;
+        state
+            .preview_store
+            .put_cached_image(&token, user.id, fetched.clone());
+        fetched
+    };
+
+    let mut response = Response::new(Body::from(image.bytes));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(image.content_type),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        header::HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    response.headers_mut().insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
+    Ok(response)
 }
 
 pub async fn create_job(

@@ -2713,3 +2713,152 @@ fn parse_gallery_dl_json_instagram_avatar_uses_username_avatar_stem() {
     assert_eq!(res.items[0].kind, MediaKind::Image);
     assert_eq!(res.items[0].filename_stem, "nasa_avatar");
 }
+
+#[test]
+fn parse_ytdlp_inspect_json_selects_non_heic_thumbnail_fallbacks_headers_and_cookies() {
+    let raw = r#"{
+        "title": "TikTok Clip",
+        "duration": 25.0,
+        "http_headers": {
+            "User-Agent": "CustomUA/1.0",
+            "Accept-Encoding": "gzip, deflate"
+        },
+        "cookies": "ttwid=abc123; Domain=.tiktokcdn.com; Path=/",
+        "thumbnail": "https://p16.tiktokcdn.com/cover.heic?x=1",
+        "thumbnails": [
+            {"id": "sb0", "url": "https://p16.tiktokcdn.com/storyboard.jpg"},
+            {"id": "low", "url": "https://p16.tiktokcdn.com/low.webp"},
+            {"id": "origin", "url": "https://p16.tiktokcdn.com/origin.jpg", "http_headers": {"X-Thumb": "yes"}},
+            {"id": "heic", "url": "https://p16.tiktokcdn.com/cover.heic?x=1"}
+        ],
+        "formats": [
+            {
+                "format_id": "v1",
+                "ext": "mp4",
+                "protocol": "https",
+                "height": 1080,
+                "vcodec": "h264",
+                "acodec": "aac",
+                "url": "https://v16.tiktokcdn.com/video.mp4"
+            }
+        ]
+    }"#;
+
+    let inspected = smf_core::extractors::parse_ytdlp_inspect_json(
+        "https://www.tiktok.com/@creator/video/12345",
+        raw,
+    )
+    .expect("inspect tiktok");
+
+    assert_eq!(
+        inspected.thumbnail_url.as_deref(),
+        Some("https://p16.tiktokcdn.com/origin.jpg")
+    );
+    assert_eq!(
+        inspected.thumbnail_fallback_urls,
+        vec![
+            "https://p16.tiktokcdn.com/low.webp".to_owned(),
+            "https://p16.tiktokcdn.com/cover.heic?x=1".to_owned(),
+        ]
+    );
+    assert_eq!(
+        inspected
+            .thumbnail_headers
+            .get("User-Agent")
+            .map(String::as_str),
+        Some("CustomUA/1.0")
+    );
+    assert_eq!(
+        inspected
+            .thumbnail_headers
+            .get("Referer")
+            .map(String::as_str),
+        Some("https://www.tiktok.com/@creator/video/12345")
+    );
+    assert_eq!(
+        inspected.thumbnail_headers.get("Cookie").map(String::as_str),
+        Some("ttwid=abc123")
+    );
+    assert_eq!(
+        inspected
+            .thumbnail_headers
+            .get("X-Thumb")
+            .map(String::as_str),
+        Some("yes")
+    );
+
+    // Fallback to thumbnails[] (reversed) when top-level thumbnail is absent
+    let no_top_raw = r#"{
+        "title": "YT No Top Thumb",
+        "thumbnails": [
+            {"id": "0", "url": "https://i.ytimg.com/vi/z/default.jpg"},
+            {"id": "1", "url": "https://i.ytimg.com/vi/z/sddefault.jpg"},
+            {"id": "2", "url": "https://i.ytimg.com/vi/z/maxresdefault.jpg"}
+        ],
+        "formats": [
+            {"format_id": "18", "ext": "mp4", "protocol": "https", "height": 360, "vcodec": "h264", "acodec": "aac", "url": "https://rr1.googlevideo.com/v.mp4"}
+        ]
+    }"#;
+    let yt = smf_core::extractors::parse_ytdlp_inspect_json(
+        "https://www.youtube.com/watch?v=z",
+        no_top_raw,
+    )
+    .expect("inspect yt");
+    assert_eq!(
+        yt.thumbnail_url.as_deref(),
+        Some("https://i.ytimg.com/vi/z/maxresdefault.jpg")
+    );
+    assert_eq!(
+        yt.thumbnail_fallback_urls,
+        vec![
+            "https://i.ytimg.com/vi/z/sddefault.jpg".to_owned(),
+            "https://i.ytimg.com/vi/z/default.jpg".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn parse_gallery_dl_json_extracts_thumbnails_for_image_album_and_video_only() {
+    let single_raw = r#"[
+        [2, {"title": "Solo"}],
+        [3, "https://cdn.example.com/solo.jpg", {"extension": "jpg", "_http_headers": {"User-Agent": "GdlUA"}}]
+    ]"#;
+    let single =
+        parse_gallery_dl_json("https://www.instagram.com/p/solo/", single_raw).expect("single");
+    assert_eq!(
+        single.thumbnail_url.as_deref(),
+        Some("https://cdn.example.com/solo.jpg")
+    );
+    assert_eq!(
+        single.thumbnail_headers.get("User-Agent").map(String::as_str),
+        Some("GdlUA")
+    );
+    assert_eq!(
+        single.thumbnail_headers.get("Referer").map(String::as_str),
+        Some("https://www.instagram.com/p/solo/")
+    );
+
+    let mixed_raw = r#"[
+        [2, {"title": "Mixed"}],
+        [3, "https://cdn.example.com/vid.mp4", {"extension": "mp4", "display_url": "https://cdn.example.com/vid_poster.jpg"}],
+        [3, "https://cdn.example.com/slide1.jpg", {"extension": "jpg"}]
+    ]"#;
+    let mixed =
+        parse_gallery_dl_json("https://www.instagram.com/p/mix/", mixed_raw).expect("mixed");
+    assert_eq!(
+        mixed.thumbnail_url.as_deref(),
+        Some("https://cdn.example.com/slide1.jpg")
+    );
+
+    let video_only_raw = r#"[
+        [2, {"title": "VidOnly"}],
+        [3, "https://cdn.example.com/vid.mp4", {"extension": "mp4", "video": {"originCover": "https://cdn.example.com/origin_cover.webp"}}]
+    ]"#;
+    let vid_only =
+        parse_gallery_dl_json("https://www.tiktok.com/@u/video/1", video_only_raw)
+            .expect("video only");
+    assert_eq!(
+        vid_only.thumbnail_url.as_deref(),
+        Some("https://cdn.example.com/origin_cover.webp")
+    );
+}

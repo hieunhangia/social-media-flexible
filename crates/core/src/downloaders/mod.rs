@@ -29,11 +29,13 @@ pub(crate) fn safe_url_host(url: &str) -> &str {
         .unwrap_or(authority)
 }
 
+pub use dash::{ResolvedDashPreview, parse_dash_mpd_for_preview};
 pub use dns::{CachedMultiIpResolver, DEFAULT_DNS_CACHE_TTL};
 pub use hls::{
     ManifestDownloadRequest, ManifestFormat, SplitManifestDownloadRequest,
     build_manifest_ffmpeg_args, build_pipe_ffmpeg_args, download_manifest,
-    download_split_manifests, parse_media_playlist, strip_disguised_ts_prefix,
+    download_split_manifests, parse_master_playlist_for_preview, parse_media_playlist,
+    parse_media_playlist_for_preview, strip_disguised_ts_prefix,
 };
 pub use http::{
     DownloadConfig, DownloadMirror, DownloadProgress, DownloadRequest, DownloadResult,

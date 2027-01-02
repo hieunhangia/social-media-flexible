@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::core::error::AppError;
 use crate::core::models::DirectMediaItem;
 use crate::core::models::JobLane;
@@ -59,6 +61,12 @@ pub fn extract_direct(
     };
     let filename_stem = sanitize_filename(base_stem, MAX_STEM_LEN);
 
+    let (thumbnail_url, thumbnail_headers) = if kind == MediaKind::Image {
+        (Some(item.url.clone()), item.headers.clone())
+    } else {
+        (None, HashMap::new())
+    };
+
     let primary = ExtractedTrack {
         url: item.url,
         ext: primary_ext,
@@ -74,6 +82,8 @@ pub fn extract_direct(
         lane: JobLane::Direct,
         media_kind: kind,
         title: title.clone(),
+        thumbnail_url,
+        thumbnail_headers,
         items: vec![ExtractedMedia {
             kind,
             title,

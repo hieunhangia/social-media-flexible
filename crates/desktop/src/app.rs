@@ -8,20 +8,31 @@ use iced::Alignment;
 use iced::Background;
 use iced::Border;
 use iced::Color;
+use iced::ContentFit;
 use iced::Element;
+use iced::Event;
 use iced::Length;
 use iced::Size;
 use iced::Subscription;
 use iced::Task;
 use iced::Theme;
+use iced::event;
 use iced::futures::SinkExt as _;
+use iced::keyboard;
+use iced::keyboard::Key;
+use iced::keyboard::key::Named;
+use iced::mouse;
 use iced::widget::button;
 use iced::widget::column;
 use iced::widget::container;
+use iced::widget::image;
+use iced::widget::mouse_area;
+use iced::widget::opaque;
 use iced::widget::pick_list;
 use iced::widget::progress_bar;
 use iced::widget::row;
 use iced::widget::scrollable;
+use iced::widget::stack;
 use iced::widget::text;
 use iced::widget::text_input;
 use iced::window;
@@ -61,6 +72,8 @@ use crate::deps::probe_desktop_binaries;
 use crate::deps::spec_for_current_platform;
 use crate::deps::target_tools_dir;
 use crate::pot_server::PotServerHandle;
+use crate::preview::LoadedPreview;
+use crate::preview::fetch_and_decode_preview;
 use crate::format::detect_input_badge;
 use crate::format::format_app_error;
 use crate::format::format_bytes;
@@ -134,10 +147,24 @@ impl std::fmt::Display for QualityChoice {
 }
 
 #[derive(Debug, Clone)]
+enum PreviewLoadState {
+    None,
+    Loading,
+    Ready(LoadedPreview),
+    Failed,
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
     UrlChanged(String),
     InspectUrl,
     InspectFinished(Result<(String, InspectResult), String>),
+    PreviewLoaded {
+        generation: u64,
+        result: Result<LoadedPreview, String>,
+    },
+    OpenPreviewModal,
+    ClosePreviewModal,
     VideoQualitySelected(QualityChoice),
     AudioQualitySelected(QualityChoice),
     SubmitSelectedDownload(DownloadMode),
@@ -191,6 +218,9 @@ pub struct DesktopApp {
     inspecting: bool,
     inspected_raw_input: Option<String>,
     inspect_result: Option<InspectResult>,
+    inspect_preview_generation: u64,
+    inspect_preview_state: PreviewLoadState,
+    preview_modal_open: bool,
     selected_video: Option<QualityChoice>,
     selected_audio: Option<QualityChoice>,
     jobs: HashMap<Uuid, Job>,
@@ -295,6 +325,9 @@ fn boot() -> (DesktopApp, Task<Message>) {
         inspecting: false,
         inspected_raw_input: None,
         inspect_result: None,
+        inspect_preview_generation: 0,
+        inspect_preview_state: PreviewLoadState::None,
+        preview_modal_open: false,
         selected_video: None,
         selected_audio: None,
         jobs: HashMap::new(),
@@ -316,10 +349,20 @@ fn subscription(state: &DesktopApp) -> Subscription<Message> {
         generation: state.manager_generation,
         manager: state.manager.clone(),
     };
-    Subscription::batch([
+    let mut subs = vec![
         Subscription::run_with(key, stream_job_events),
         window::close_requests().map(Message::CloseRequested),
-    ])
+    ];
+    if state.preview_modal_open {
+        subs.push(event::listen_with(|evt, _status, _window| match evt {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Escape),
+                ..
+            }) => Some(Message::ClosePreviewModal),
+            _ => None,
+        }));
+    }
+    Subscription::batch(subs)
 }
 
 fn stream_job_events(key: &SubscriptionKey) -> iced::futures::stream::BoxStream<'static, Message> {
@@ -372,6 +415,9 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
             state.inspecting = true;
             state.inspect_result = None;
             state.inspected_raw_input = None;
+            state.inspect_preview_generation = state.inspect_preview_generation.wrapping_add(1);
+            state.inspect_preview_state = PreviewLoadState::None;
+            state.preview_modal_open = false;
             state.selected_video = None;
             state.selected_audio = None;
             state.notice = Some(Notice {
@@ -387,6 +433,8 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                         .inspect_url(InspectInput {
                             source_url: raw_for_task.clone(),
                             cookies: None,
+                            referer: None,
+                            origin: None,
                         })
                         .await
                         .map(|res| (raw_for_task, res))
@@ -426,18 +474,75 @@ fn update(state: &mut DesktopApp, message: Message) -> Task<Message> {
                             "Đã tìm thấy {v_count} tùy chọn hình ảnh và {a_count} tùy chọn âm thanh."
                         ),
                     });
+
+                    let preview_task = if let Some(primary_url) = result.thumbnail_url.clone() {
+                        state.inspect_preview_generation =
+                            state.inspect_preview_generation.wrapping_add(1);
+                        let generation = state.inspect_preview_generation;
+                        state.inspect_preview_state = PreviewLoadState::Loading;
+                        state.preview_modal_open = false;
+                        let preview_kind = result.thumbnail_kind;
+                        let fallback_urls = result.thumbnail_fallback_urls.clone();
+                        let headers = result.thumbnail_headers.clone();
+                        let ffmpeg_path = DesktopSettings::resolved_ffmpeg();
+                        let temp_dir = state.settings.temp_dir();
+                        Task::perform(
+                            fetch_and_decode_preview(
+                                preview_kind,
+                                primary_url,
+                                fallback_urls,
+                                headers,
+                                ffmpeg_path,
+                                temp_dir,
+                            ),
+                            move |result| Message::PreviewLoaded { generation, result },
+                        )
+                    } else {
+                        state.inspect_preview_state = PreviewLoadState::None;
+                        state.preview_modal_open = false;
+                        Task::none()
+                    };
+
                     state.inspected_raw_input = Some(raw_input);
                     state.inspect_result = Some(result);
                     state.selected_video = selected_video;
                     state.selected_audio = selected_audio;
+                    return preview_task;
                 }
                 Err(err) => {
+                    state.inspect_preview_state = PreviewLoadState::None;
+                    state.preview_modal_open = false;
                     state.notice = Some(Notice {
                         kind: NoticeKind::Error,
                         text: err,
                     });
                 }
             }
+            Task::none()
+        }
+        Message::PreviewLoaded { generation, result } => {
+            if generation != state.inspect_preview_generation {
+                return Task::none();
+            }
+            match result {
+                Ok(preview) => {
+                    state.inspect_preview_state = PreviewLoadState::Ready(preview);
+                }
+                Err(_) => {
+                    state.inspect_preview_state = PreviewLoadState::Failed;
+                    state.preview_modal_open = false;
+                }
+            }
+            Task::none()
+        }
+        Message::OpenPreviewModal => {
+            if matches!(state.inspect_preview_state, PreviewLoadState::Ready(_)) {
+                state.preview_modal_open = true;
+            }
+            Task::none()
+        }
+        Message::ClosePreviewModal => {
+            state.preview_modal_open = false;
             Task::none()
         }
         Message::VideoQualitySelected(choice) => {
@@ -1142,11 +1247,20 @@ fn view(state: &DesktopApp) -> Element<'_, Message> {
     content = content.push(view_download_card(state));
     content = content.push(view_jobs_section(state));
 
-    container(content)
+    let base_view: Element<'_, Message> = container(content)
         .padding(16)
         .width(Length::Fill)
         .height(Length::Fill)
-        .into()
+        .into();
+
+    if state.preview_modal_open
+        && let PreviewLoadState::Ready(ref preview) = state.inspect_preview_state
+        && let Some(ref result) = state.inspect_result
+    {
+        return stack![base_view, view_preview_modal(result, preview)].into();
+    }
+
+    base_view
 }
 
 fn view_header(state: &DesktopApp) -> Element<'_, Message> {
@@ -1550,17 +1664,20 @@ fn view_inspect_panel<'a>(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&result.source_url);
 
+    let mut duration_clock: Option<String> = None;
     let mut summary_parts = vec![result.platform.as_str().to_owned()];
     if let Some(secs) = result.duration_seconds {
         let total = secs.floor() as u64;
         let h = total / 3600;
         let m = (total % 3600) / 60;
         let s = total % 60;
-        if h > 0 {
-            summary_parts.push(format!("{h}:{m:02}:{s:02}"));
+        let clock = if h > 0 {
+            format!("{h}:{m:02}:{s:02}")
         } else {
-            summary_parts.push(format!("{m}:{s:02}"));
-        }
+            format!("{m}:{s:02}")
+        };
+        summary_parts.push(clock.clone());
+        duration_clock = Some(clock);
     }
     if !result.video_options.is_empty() {
         summary_parts.push(format!("{} hình ảnh", result.video_options.len()));
@@ -1572,12 +1689,106 @@ fn view_inspect_panel<'a>(
         summary_parts.push(format!("{} tệp", result.item_count));
     }
 
-    let header = column![
+    let is_multi_album = result.media_kind == MediaKind::Album && result.item_count > 1;
+    let thumb_badge_text: Option<String> = if is_multi_album {
+        Some(format!("{} tệp", result.item_count))
+    } else if let Some(clock) = duration_clock {
+        Some(clock)
+    } else if result.media_kind == MediaKind::Image {
+        Some("Ảnh".to_owned())
+    } else {
+        None
+    };
+
+    let mut meta_col = column![
         text(title).size(14),
         text(summary_parts.join(" · ")).size(11).color(TEXT_MUTED),
     ]
-    .spacing(2)
+    .spacing(3)
     .width(Length::Fill);
+
+    if matches!(state.inspect_preview_state, PreviewLoadState::Ready(_)) {
+        meta_col = meta_col.push(
+            button(text("Xem ảnh lớn").size(11))
+                .padding([3, 8])
+                .style(button::secondary)
+                .on_press(Message::OpenPreviewModal),
+        );
+    }
+
+    let header: Element<'a, Message> = match &state.inspect_preview_state {
+        PreviewLoadState::Loading => {
+            let placeholder = container(text("Đang tải ảnh...").size(11).color(TEXT_MUTED))
+                .width(Length::Fixed(168.0))
+                .height(Length::Fixed(96.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.04, 0.05, 0.08))),
+                    border: Border {
+                        color: BORDER_SUBTLE,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                });
+            row![placeholder, meta_col]
+                .spacing(12)
+                .align_y(Alignment::Start)
+                .into()
+        }
+        PreviewLoadState::Ready(preview) => {
+            let img_widget = image(preview.thumb.clone())
+                .content_fit(ContentFit::Contain)
+                .width(Length::Fill)
+                .height(Length::Fill);
+            let frame_content: Element<'a, Message> = if let Some(badge_text) = thumb_badge_text {
+                let overlay_badge = container(
+                    container(text(badge_text).size(10).color(Color::WHITE))
+                        .padding([2, 6])
+                        .style(|_theme: &Theme| container::Style {
+                            background: Some(Background::Color(Color::from_rgba(
+                                0.03, 0.04, 0.06, 0.82,
+                            ))),
+                            border: Border {
+                                radius: 999.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(5)
+                .align_x(Alignment::End)
+                .align_y(Alignment::End);
+                stack![img_widget, overlay_badge].into()
+            } else {
+                img_widget.into()
+            };
+            let thumb_frame = container(frame_content)
+                .width(Length::Fixed(168.0))
+                .height(Length::Fixed(96.0))
+                .padding(2)
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.04, 0.05, 0.08))),
+                    border: Border {
+                        color: BORDER_SUBTLE,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                });
+            let clickable_thumb = mouse_area(thumb_frame)
+                .on_press(Message::OpenPreviewModal)
+                .interaction(mouse::Interaction::Pointer);
+            row![clickable_thumb, meta_col]
+                .spacing(12)
+                .align_y(Alignment::Start)
+                .into()
+        }
+        PreviewLoadState::None | PreviewLoadState::Failed => meta_col.into(),
+    };
 
     let mut panel_col = column![header].spacing(10);
 
@@ -1758,6 +1969,102 @@ fn view_inspect_panel<'a>(
             ..Default::default()
         })
         .into()
+}
+
+fn view_preview_modal<'a>(
+    result: &'a InspectResult,
+    preview: &'a LoadedPreview,
+) -> Element<'a, Message> {
+    let title = result
+        .title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&result.source_url);
+    let is_multi_album = result.media_kind == MediaKind::Album && result.item_count > 1;
+    let subtitle = if is_multi_album {
+        format!(
+            "Ảnh đại diện · {} tệp · {}×{}",
+            result.item_count, preview.width, preview.height
+        )
+    } else {
+        format!("{}×{}", preview.width, preview.height)
+    };
+
+    let top_bar = row![
+        column![
+            text(title).size(14),
+            text(subtitle).size(11).color(TEXT_MUTED),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        button(text("Đóng").size(13))
+            .padding([6, 12])
+            .style(button::secondary)
+            .on_press(Message::ClosePreviewModal),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    let img_stage = container(
+        image(preview.large.clone())
+            .content_fit(ContentFit::Contain)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(480.0))
+    .padding(4)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .style(|_theme: &Theme| container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.03, 0.04, 0.06))),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..Default::default()
+    });
+
+    let modal_card = opaque(
+        container(column![top_bar, img_stage].spacing(10))
+            .padding(14)
+            .max_width(860.0)
+            .width(Length::Fill)
+            .style(|_theme: &Theme| container::Style {
+                background: Some(Background::Color(BG_CARD)),
+                border: Border {
+                    color: BORDER_SUBTLE,
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                ..Default::default()
+            }),
+    );
+
+    let centered_modal = container(modal_card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(24)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+
+    let backdrop = opaque(
+        mouse_area(
+            container(iced::widget::space())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(
+                        0.02, 0.03, 0.05, 0.80,
+                    ))),
+                    ..Default::default()
+                }),
+        )
+        .on_press(Message::ClosePreviewModal),
+    );
+
+    stack![backdrop, centered_modal].into()
 }
 
 fn view_jobs_section(state: &DesktopApp) -> Element<'_, Message> {

@@ -40,6 +40,7 @@ use crate::extractors::types::ExtractionResult;
 use crate::extractors::types::FormatOption;
 use crate::extractors::types::FormatSelection;
 use crate::extractors::types::InspectResult;
+use crate::extractors::types::PreviewSourceKind;
 use crate::extractors::types::TrackDelivery;
 use crate::extractors::types::TrackMirror;
 use crate::extractors::types::choose_remux_container;
@@ -413,7 +414,7 @@ pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionRe
     }
 
     let mut items = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for entry in &entries {
         if let Some(msg) = is_active_or_upcoming_live(entry) {
             return Err(AppError::ExternalTool(msg.to_owned()));
         }
@@ -455,11 +456,16 @@ pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionRe
         items[0].kind
     };
 
+    let (thumbnail_url, thumbnail_headers) =
+        select_ytdlp_extraction_thumbnail(root_obj, &entries, &root_headers, &root_cookies);
+
     Ok(ExtractionResult {
         platform: detect_platform(source_url),
         lane: JobLane::Server,
         media_kind,
         title: root_title,
+        thumbnail_url,
+        thumbnail_headers,
         items,
     })
 }
@@ -2561,6 +2567,8 @@ pub fn parse_ytdlp_inspect_json(
     }
 
     let root_title = non_empty_str(root_obj.get("title"));
+    let root_headers = extract_headers(root_obj.get("http_headers"));
+    let root_cookies = parse_cookies_field(root_obj.get("cookies"));
     let entries: Vec<&Map<String, Value>> = match root_obj.get("entries").and_then(Value::as_array)
     {
         Some(arr) if !arr.is_empty() => arr.iter().filter_map(Value::as_object).collect(),
@@ -2589,9 +2597,33 @@ pub fn parse_ytdlp_inspect_json(
         .or_else(|| root_obj.get("duration"))
         .and_then(Value::as_f64)
         .filter(|d| d.is_finite() && *d > 0.0);
-    let thumbnail_url = non_empty_str(entry.get("thumbnail"))
-        .or_else(|| non_empty_str(root_obj.get("thumbnail")))
-        .filter(|u| is_http_url(u));
+    let platform = detect_platform(source_url);
+    let entry_headers = merge_headers(&root_headers, entry.get("http_headers"));
+    let (thumbnail_url, thumbnail_fallback_urls, mut thumbnail_headers) =
+        select_ytdlp_thumbnails(entry, root_obj);
+    let mut merged_thumb_headers = entry_headers;
+    for (k, v) in thumbnail_headers {
+        merged_thumb_headers.insert(k, v);
+    }
+    thumbnail_headers = merged_thumb_headers;
+    if matches!(
+        platform,
+        Platform::Facebook | Platform::Instagram | Platform::Tiktok
+    ) && !thumbnail_headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("referer"))
+    {
+        thumbnail_headers.insert("Referer".to_owned(), source_url.to_owned());
+    }
+    if let Some(ref thumb_url) = thumbnail_url
+        && !root_cookies.is_empty()
+        && !thumbnail_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("cookie"))
+        && let Some(cookie_header) = build_cookie_header_for_url(&root_cookies, thumb_url)
+    {
+        thumbnail_headers.insert("Cookie".to_owned(), cookie_header);
+    }
 
     let raw_formats: Vec<&Map<String, Value>> = match entry.get("formats").and_then(Value::as_array)
     {
@@ -2868,17 +2900,145 @@ pub fn parse_ytdlp_inspect_json(
 
     Ok(InspectResult {
         source_url: source_url.to_owned(),
-        platform: detect_platform(source_url),
+        platform,
         media_kind,
         title,
         duration_seconds,
         thumbnail_url,
+        thumbnail_kind: PreviewSourceKind::Image,
+        thumbnail_fallback_urls,
+        thumbnail_headers,
         video_options,
         audio_options,
         default_video_id,
         default_audio_id,
         item_count,
     })
+}
+
+fn is_heif_thumbnail_url(url: &str) -> bool {
+    let clean = strip_query_and_fragment(url).to_ascii_lowercase();
+    clean.ends_with(".heic") || clean.ends_with(".heif")
+}
+
+fn select_ytdlp_thumbnails(
+    entry: &Map<String, Value>,
+    root_obj: &Map<String, Value>,
+) -> (Option<String>, Vec<String>, HashMap<String, String>) {
+    let mut candidates: Vec<(String, HashMap<String, String>)> = Vec::new();
+    let mut push_unique = |url: String, headers: HashMap<String, String>| {
+        if !is_http_url(&url) {
+            return;
+        }
+        if let Some((_, existing_headers)) = candidates.iter_mut().find(|(u, _)| u == &url) {
+            if existing_headers.is_empty() && !headers.is_empty() {
+                *existing_headers = headers;
+            }
+            return;
+        }
+        candidates.push((url, headers));
+    };
+
+    let raw_list = entry
+        .get("thumbnails")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .or_else(|| root_obj.get("thumbnails").and_then(Value::as_array));
+
+    // Build lookup of thumbnail-specific headers from thumbnails[].
+    let mut list_candidates: Vec<(String, HashMap<String, String>)> = Vec::new();
+    if let Some(arr) = raw_list {
+        for item in arr.iter().rev() {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            if let Some(id) = non_empty_str(obj.get("id")) {
+                let lower = id.to_ascii_lowercase();
+                let is_sb_index = lower
+                    .strip_prefix("sb")
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+                if lower.contains("storyboard") || is_sb_index {
+                    continue;
+                }
+            }
+            let Some(url) = non_empty_str(obj.get("url")).filter(|u| is_http_url(u)) else {
+                continue;
+            };
+            let hdrs = extract_headers(obj.get("http_headers"));
+            list_candidates.push((url, hdrs));
+        }
+    }
+
+    for direct in [
+        non_empty_str(entry.get("thumbnail")),
+        non_empty_str(root_obj.get("thumbnail")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let matched_hdrs = list_candidates
+            .iter()
+            .find(|(u, _)| u == &direct)
+            .map(|(_, h)| h.clone())
+            .unwrap_or_default();
+        push_unique(direct, matched_hdrs);
+    }
+
+    for (url, hdrs) in list_candidates {
+        push_unique(url, hdrs);
+    }
+
+    if candidates.is_empty() {
+        return (None, Vec::new(), HashMap::new());
+    }
+
+    // Prefer non-HEIC/HEIF formats (JPEG/PNG/WebP) over HEIC when available.
+    let mut non_heif = Vec::new();
+    let mut heif = Vec::new();
+    for cand in candidates {
+        if is_heif_thumbnail_url(&cand.0) {
+            heif.push(cand);
+        } else {
+            non_heif.push(cand);
+        }
+    }
+    let ordered = if !non_heif.is_empty() {
+        non_heif.extend(heif);
+        non_heif
+    } else {
+        heif
+    };
+
+    let mut iter = ordered.into_iter();
+    let Some((primary_url, primary_headers)) = iter.next() else {
+        return (None, Vec::new(), HashMap::new());
+    };
+    let fallback_urls: Vec<String> = iter.take(2).map(|(u, _)| u).collect();
+    (Some(primary_url), fallback_urls, primary_headers)
+}
+
+fn select_ytdlp_extraction_thumbnail(
+    root_obj: &Map<String, Value>,
+    entries: &[&Map<String, Value>],
+    root_headers: &HashMap<String, String>,
+    root_cookies: &[CookieItem],
+) -> (Option<String>, HashMap<String, String>) {
+    let Some(first_entry) = entries.first() else {
+        return (None, HashMap::new());
+    };
+    let (thumb_url, _, specific_headers) = select_ytdlp_thumbnails(first_entry, root_obj);
+    let mut headers = merge_headers(root_headers, first_entry.get("http_headers"));
+    for (k, v) in specific_headers {
+        headers.insert(k, v);
+    }
+    if let Some(ref url) = thumb_url
+        && !root_cookies.is_empty()
+        && !headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"))
+        && let Some(cookie_header) = build_cookie_header_for_url(root_cookies, url)
+    {
+        headers.insert("Cookie".to_owned(), cookie_header);
+    }
+    (thumb_url, headers)
 }
 
 pub fn parse_ytdlp_json_with_selection(
@@ -2924,7 +3084,7 @@ pub fn parse_ytdlp_json_with_selection(
 
     if entries.len() > 1 {
         let mut items = Vec::with_capacity(entries.len());
-        for entry in entries {
+        for entry in &entries {
             let entry_title = non_empty_str(entry.get("title"))
                 .or_else(|| root_title.clone())
                 .or_else(|| non_empty_str(entry.get("id")));
@@ -2958,11 +3118,16 @@ pub fn parse_ytdlp_json_with_selection(
             };
         }
 
+        let (thumbnail_url, thumbnail_headers) =
+            select_ytdlp_extraction_thumbnail(root_obj, &entries, &root_headers, &root_cookies);
+
         return Ok(ExtractionResult {
             platform: detect_platform(source_url),
             lane: JobLane::Server,
             media_kind: MediaKind::Album,
             title: root_title,
+            thumbnail_url,
+            thumbnail_headers,
             items,
         });
     }
@@ -3157,11 +3322,16 @@ pub fn parse_ytdlp_json_with_selection(
     final_item.filename_stem = sanitize_filename(base_title, MAX_STEM_LEN);
     let media_kind = final_item.kind;
 
+    let (thumbnail_url, thumbnail_headers) =
+        select_ytdlp_extraction_thumbnail(root_obj, &entries, &root_headers, &root_cookies);
+
     Ok(ExtractionResult {
         platform: detect_platform(source_url),
         lane: JobLane::Server,
         media_kind,
         title: entry_title.or(root_title),
+        thumbnail_url,
+        thumbnail_headers,
         items: vec![final_item],
     })
 }

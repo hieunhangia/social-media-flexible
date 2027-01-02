@@ -394,6 +394,7 @@ describe("App auth, admin, and account persistence", () => {
       `/?url=${encodeURIComponent(hlsUrl)}&referer=${encodeURIComponent(referer)}&origin=${encodeURIComponent(origin)}`,
     );
 
+    const inspectBodies: Array<Record<string, unknown>> = [];
     const jobBodies: Array<Record<string, unknown>> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
@@ -407,7 +408,8 @@ describe("App auth, admin, and account persistence", () => {
         return jsonResponse([]);
       }
       if (url === "/api/inspect" && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as { source_url: string };
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        inspectBodies.push(body);
         return jsonResponse({
           source_url: body.source_url,
           platform: "unknown",
@@ -453,6 +455,13 @@ describe("App auth, admin, and account persistence", () => {
     render(<App />);
 
     expect(await screen.findByText("HLS Stream")).toBeInTheDocument();
+    expect(inspectBodies).toEqual([
+      {
+        source_url: hlsUrl,
+        referer,
+        origin,
+      },
+    ]);
     await user.click(screen.getByRole("button", { name: /Tải xuống/ }));
     await waitFor(() => {
       expect(jobBodies).toEqual([

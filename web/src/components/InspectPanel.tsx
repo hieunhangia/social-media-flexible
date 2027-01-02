@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { displayUrl, formatDurationClock, platformLabel } from "../lib/format.ts";
+import { displayUrl, formatDurationClock, isSafeHttpUrl, platformLabel } from "../lib/format.ts";
 import type { DownloadMode, InspectResult } from "../types/api.ts";
 
 export interface InspectSelection {
@@ -14,6 +14,16 @@ export interface InspectPanelProps {
   onDownload: (selection: InspectSelection) => void;
 }
 
+function isSafePreviewUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/api/inspect/thumbnail/")) {
+    return trimmed;
+  }
+  return isSafeHttpUrl(trimmed) ? trimmed : null;
+}
+
 export function InspectPanel({ result, busy, onDownload }: InspectPanelProps) {
   const videoOptions = result.video_options ?? [];
   const audioOptions = result.audio_options ?? [];
@@ -24,11 +34,28 @@ export function InspectPanel({ result, busy, onDownload }: InspectPanelProps) {
   const [selectedAudioId, setSelectedAudioId] = useState(
     result.default_audio_id || audioOptions[0]?.id || "",
   );
+  const [imgStatus, setImgStatus] = useState<"loading" | "loaded" | "error">("loading");
+  const [previewOpen, setPreviewOpen] = useState(false);
+
+  const safeThumbUrl = isSafePreviewUrl(result.thumbnail_url);
 
   useEffect(() => {
     setSelectedVideoId(result.default_video_id || result.video_options?.[0]?.id || "");
     setSelectedAudioId(result.default_audio_id || result.audio_options?.[0]?.id || "");
+    setImgStatus("loading");
+    setPreviewOpen(false);
   }, [result]);
+
+  useEffect(() => {
+    if (!previewOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPreviewOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [previewOpen]);
 
   const pLabel = platformLabel(result.platform);
   const title = result.title?.trim() || displayUrl(result.source_url);
@@ -52,12 +79,67 @@ export function InspectPanel({ result, busy, onDownload }: InspectPanelProps) {
         ? "Bản đã chọn"
         : "Cần chọn hình";
 
+  const itemCount = Number(result.item_count) || 1;
+  const isMultiAlbum = result.media_kind === "album" && itemCount > 1;
+  const thumbBadge = isMultiAlbum
+    ? `${itemCount} tệp`
+    : clock
+      ? clock
+      : result.media_kind === "image"
+        ? "Ảnh"
+        : null;
+
+  const showThumb = Boolean(safeThumbUrl) && imgStatus !== "error";
+
   return (
     <section className="inspect-panel" aria-label="Chọn chất lượng tải">
       <div className="inspect-header">
+        {showThumb && safeThumbUrl && (
+          <button
+            type="button"
+            className={
+              imgStatus === "loading" ? "inspect-thumb-btn is-loading" : "inspect-thumb-btn"
+            }
+            aria-label="Xem trước ảnh lớn"
+            disabled={imgStatus !== "loaded"}
+            onClick={() => {
+              if (imgStatus === "loaded") {
+                setPreviewOpen(true);
+              }
+            }}
+          >
+            <img
+              key={safeThumbUrl}
+              src={safeThumbUrl}
+              alt={title}
+              className="inspect-thumb-img"
+              loading="eager"
+              decoding="async"
+              referrerPolicy="no-referrer"
+              onLoad={() => setImgStatus("loaded")}
+              onError={() => {
+                setImgStatus("error");
+                setPreviewOpen(false);
+              }}
+            />
+            {imgStatus === "loaded" && thumbBadge && (
+              <span className="inspect-thumb-badge">{thumbBadge}</span>
+            )}
+          </button>
+        )}
+
         <div className="inspect-meta">
           <div className="inspect-title">{title}</div>
           <div className="inspect-subtitle">{subtitleParts.join(" · ")}</div>
+          {showThumb && imgStatus === "loaded" && (
+            <button
+              type="button"
+              className="inspect-thumb-hint"
+              onClick={() => setPreviewOpen(true)}
+            >
+              Nhấn ảnh để xem lớn
+            </button>
+          )}
         </div>
       </div>
 
@@ -158,8 +240,8 @@ export function InspectPanel({ result, busy, onDownload }: InspectPanelProps) {
       {showAlbum && (
         <div className="inspect-album-row">
           <p className="inspect-album-text">
-            {(Number(result.item_count) || 1) > 1
-              ? `Phát hiện album gồm ${Number(result.item_count)} tệp hình ảnh/media.`
+            {itemCount > 1
+              ? `Phát hiện album gồm ${itemCount} tệp hình ảnh/media.`
               : "Phát hiện nội dung hình ảnh."}
           </p>
           <button
@@ -170,6 +252,48 @@ export function InspectPanel({ result, busy, onDownload }: InspectPanelProps) {
           >
             Tải tất cả
           </button>
+        </div>
+      )}
+
+      {previewOpen && safeThumbUrl && imgStatus === "loaded" && (
+        <div
+          className="preview-modal-backdrop"
+          role="presentation"
+          onClick={() => setPreviewOpen(false)}
+        >
+          <div
+            className="preview-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Xem trước ảnh"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="preview-modal-bar">
+              <div className="preview-modal-meta">
+                <div className="preview-modal-title">{title}</div>
+                {isMultiAlbum && (
+                  <div className="preview-modal-subtitle">
+                    {`Ảnh đại diện · ${itemCount} tệp`}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setPreviewOpen(false)}
+              >
+                Đóng
+              </button>
+            </div>
+            <div className="preview-modal-stage">
+              <img
+                src={safeThumbUrl}
+                alt={title}
+                className="preview-modal-img"
+                referrerPolicy="no-referrer"
+              />
+            </div>
+          </div>
         </div>
       )}
     </section>

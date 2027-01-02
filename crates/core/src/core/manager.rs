@@ -64,6 +64,7 @@ use crate::extractors::ExtractionResult;
 use crate::extractors::FormatOption;
 use crate::extractors::FormatSelection;
 use crate::extractors::InspectResult;
+use crate::extractors::PreviewSourceKind;
 use crate::extractors::YtdlpConfig;
 use crate::extractors::build_cookie_header_for_url;
 use crate::extractors::download_with_ytdlp_native;
@@ -104,6 +105,10 @@ pub struct InspectInput {
     pub source_url: String,
     #[serde(default)]
     pub cookies: Option<Vec<CookieItem>>,
+    #[serde(default)]
+    pub referer: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -348,19 +353,6 @@ impl JobManager {
             return Err(AppError::BadRequest("source_url cannot be empty".to_owned()));
         }
 
-        // Fast-path: direct media or manifest URLs
-        let built = crate::url_input::build_job_input_from_url(&raw_input, None, None, None)?;
-        if let Some(item) =
-            crate::url_input::build_direct_item_from_url(&built.source_url, None, None)
-        {
-            return Ok(build_direct_inspect_result(
-                &built.source_url,
-                built.title,
-                &item,
-            ));
-        }
-
-        let (_, cancel) = cancel_pair();
         let effective_cookies = input
             .cookies
             .as_deref()
@@ -373,6 +365,25 @@ impl JobManager {
                     .as_deref()
                     .filter(|c| !c.is_empty())
             });
+
+        // Fast-path: direct media or manifest URLs
+        let built = crate::url_input::build_job_input_from_url(
+            &raw_input,
+            None,
+            input.referer.clone(),
+            input.origin.clone(),
+        )?;
+        if let Some(item) = crate::url_input::build_direct_item_from_url(
+            &built.source_url,
+            built.referer.as_deref(),
+            built.origin.as_deref(),
+        ) {
+            let mut res = build_direct_inspect_result(&built.source_url, built.title, &item);
+            ensure_inspect_thumbnail_cookie(&mut res, effective_cookies);
+            return Ok(res);
+        }
+
+        let (_, cancel) = cancel_pair();
         let (effective_url, fb_share_login_redirect) = resolve_facebook_share_url(
             self.inner.downloader.transport(),
             &built.source_url,
@@ -488,6 +499,7 @@ impl JobManager {
                     res.audio_options.clear();
                     res.default_audio_id = None;
                     res.item_count = gdl_res.items.len();
+                    apply_gallery_dl_thumbnail_override(&mut res, &gdl_res);
                     upgraded_to_gallery_dl = true;
                 }
 
@@ -514,8 +526,11 @@ impl JobManager {
                     } else {
                         gdl_res.items.len() + res.item_count
                     };
+                    apply_gallery_dl_thumbnail_override(&mut res, &gdl_res);
                     upgraded_to_gallery_dl = true;
                 }
+
+                ensure_inspect_thumbnail_cookie(&mut res, effective_cookies);
 
                 if effective_cookies.is_none() && !upgraded_to_gallery_dl {
                     let cache_key = inspect_cache_key(&effective_url);
@@ -2771,13 +2786,30 @@ fn build_direct_inspect_result(
     let default_video_id = video_options.first().map(|o| o.id.clone());
     let default_audio_id = audio_options.first().map(|o| o.id.clone());
 
+    let (thumbnail_url, thumbnail_kind, thumbnail_headers) = match media_kind {
+        MediaKind::Image => (
+            Some(item.url.clone()),
+            PreviewSourceKind::Image,
+            item.headers.clone(),
+        ),
+        MediaKind::Video => (
+            Some(item.url.clone()),
+            PreviewSourceKind::VideoStream,
+            item.headers.clone(),
+        ),
+        _ => (None, PreviewSourceKind::Image, HashMap::new()),
+    };
+
     InspectResult {
         source_url: source_url.to_owned(),
         platform,
         media_kind,
         title,
         duration_seconds: None,
-        thumbnail_url: None,
+        thumbnail_url,
+        thumbnail_kind,
+        thumbnail_fallback_urls: Vec::new(),
+        thumbnail_headers,
         video_options,
         audio_options,
         default_video_id,
@@ -2828,18 +2860,103 @@ fn apply_download_mode_to_extraction(res: &mut ExtractionResult, mode: DownloadM
     }
 }
 
+fn ensure_inspect_thumbnail_cookie(res: &mut InspectResult, cookies: Option<&[CookieItem]>) {
+    let (Some(thumb_url), Some(cookie_list)) = (res.thumbnail_url.as_deref(), cookies) else {
+        return;
+    };
+    if cookie_list.is_empty()
+        || res
+            .thumbnail_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("cookie"))
+    {
+        return;
+    }
+    if let Some(cookie_header) = build_cookie_header_for_url(cookie_list, thumb_url) {
+        res.thumbnail_headers
+            .insert("Cookie".to_owned(), cookie_header);
+    }
+}
+
+fn apply_gallery_dl_thumbnail_override(res: &mut InspectResult, gdl_res: &ExtractionResult) {
+    let old_primary = res.thumbnail_url.clone();
+    let (new_primary, new_headers) = if let Some(ref url) = gdl_res.thumbnail_url {
+        (Some(url.clone()), gdl_res.thumbnail_headers.clone())
+    } else if let Some(first_image) = gdl_res.items.iter().find(|i| i.kind == MediaKind::Image) {
+        (
+            Some(first_image.primary.url.clone()),
+            first_image.primary.headers.clone(),
+        )
+    } else {
+        return;
+    };
+
+    let mut fallbacks = Vec::new();
+    for item in &gdl_res.items {
+        if item.kind != MediaKind::Image {
+            continue;
+        }
+        let u = &item.primary.url;
+        if new_primary.as_deref() != Some(u.as_str()) && !fallbacks.contains(u) {
+            fallbacks.push(u.clone());
+            if fallbacks.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if fallbacks.len() < 2
+        && let Some(prev) = old_primary
+        && new_primary.as_deref() != Some(prev.as_str())
+        && !fallbacks.contains(&prev)
+    {
+        fallbacks.push(prev);
+    }
+
+    res.thumbnail_url = new_primary;
+    res.thumbnail_headers = new_headers;
+    res.thumbnail_fallback_urls = fallbacks;
+}
+
 fn build_gallery_dl_inspect_result(
     source_url: String,
     platform: Platform,
     gdl_res: ExtractionResult,
 ) -> InspectResult {
+    let (thumbnail_url, thumbnail_headers) = if let Some(url) = gdl_res.thumbnail_url {
+        (Some(url), gdl_res.thumbnail_headers)
+    } else if let Some(first_image) = gdl_res.items.iter().find(|i| i.kind == MediaKind::Image) {
+        (
+            Some(first_image.primary.url.clone()),
+            first_image.primary.headers.clone(),
+        )
+    } else {
+        (None, HashMap::new())
+    };
+
+    let mut thumbnail_fallback_urls = Vec::new();
+    for item in &gdl_res.items {
+        if item.kind != MediaKind::Image {
+            continue;
+        }
+        let u = &item.primary.url;
+        if thumbnail_url.as_deref() != Some(u.as_str()) && !thumbnail_fallback_urls.contains(u) {
+            thumbnail_fallback_urls.push(u.clone());
+            if thumbnail_fallback_urls.len() >= 2 {
+                break;
+            }
+        }
+    }
+
     InspectResult {
         source_url,
         platform,
         media_kind: gdl_res.media_kind,
         title: gdl_res.title,
         duration_seconds: None,
-        thumbnail_url: None,
+        thumbnail_url,
+        thumbnail_kind: PreviewSourceKind::Image,
+        thumbnail_fallback_urls,
+        thumbnail_headers,
         video_options: Vec::new(),
         audio_options: Vec::new(),
         default_video_id: None,
@@ -2878,11 +2995,19 @@ fn merge_facebook_post_items(
         };
     }
 
+    let (thumbnail_url, thumbnail_headers) = if gdl.thumbnail_url.is_some() {
+        (gdl.thumbnail_url, gdl.thumbnail_headers)
+    } else {
+        (ytdlp.thumbnail_url, ytdlp.thumbnail_headers)
+    };
+
     ExtractionResult {
         platform: gdl.platform,
         lane: gdl.lane,
         media_kind: MediaKind::Album,
         title,
+        thumbnail_url,
+        thumbnail_headers,
         items,
     }
 }
@@ -3229,6 +3354,8 @@ mod tests {
             lane: JobLane::Server,
             media_kind: MediaKind::Album,
             title: Some("Mixed Post".to_owned()),
+            thumbnail_url: None,
+            thumbnail_headers: HashMap::new(),
             items: vec![
                 make_item(MediaKind::Image, "Img One", "https://fb/1.jpg", "jpg"),
                 make_item(MediaKind::Image, "Img Two", "https://fb/2.jpg", "jpg"),
@@ -3239,6 +3366,8 @@ mod tests {
             lane: JobLane::Server,
             media_kind: MediaKind::Video,
             title: Some("YT Video Title".to_owned()),
+            thumbnail_url: None,
+            thumbnail_headers: HashMap::new(),
             items: vec![make_item(
                 MediaKind::Video,
                 "Vid Three",
@@ -3263,6 +3392,8 @@ mod tests {
             lane: JobLane::Server,
             media_kind: MediaKind::Album,
             title: Some("GDL Complete".to_owned()),
+            thumbnail_url: None,
+            thumbnail_headers: HashMap::new(),
             items: vec![
                 make_item(MediaKind::Image, "Img", "https://fb/1.jpg", "jpg"),
                 make_item(MediaKind::Video, "Vid", "https://fb/2.mp4", "mp4"),
@@ -3300,6 +3431,8 @@ mod tests {
             lane: JobLane::Server,
             media_kind: MediaKind::Video,
             title: Some("Solo".to_owned()),
+            thumbnail_url: None,
+            thumbnail_headers: HashMap::new(),
             items: vec![make_item(MediaKind::Video, "https://cdn/v.webm", "webm")],
         };
         apply_download_mode_to_extraction(&mut single_video, DownloadMode::VideoOnly);
@@ -3312,6 +3445,8 @@ mod tests {
             lane: JobLane::Server,
             media_kind: MediaKind::Album,
             title: Some("Mix".to_owned()),
+            thumbnail_url: None,
+            thumbnail_headers: HashMap::new(),
             items: vec![
                 make_item(MediaKind::Image, "https://cdn/p.jpg", "jpg"),
                 make_item(MediaKind::Video, "https://cdn/v.mp4", "mp4"),

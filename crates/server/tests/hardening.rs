@@ -1431,6 +1431,8 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
         .inspect_url(InspectInput {
             source_url: tt_url.to_owned(),
             cookies: None,
+            referer: None,
+            origin: None,
         })
         .await
         .expect("inspect tt");
@@ -1513,6 +1515,8 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
         .inspect_url(InspectInput {
             source_url: ig_url.to_owned(),
             cookies: None,
+            referer: None,
+            origin: None,
         })
         .await
         .expect("inspect ig");
@@ -1596,6 +1600,8 @@ async fn inspect_cache_and_routing_for_tiktok_slideshow_ig_post_and_fb_mixed_pos
         .inspect_url(InspectInput {
             source_url: fb_url.to_owned(),
             cookies: None,
+            referer: None,
+            origin: None,
         })
         .await
         .expect("inspect fb");
@@ -1699,6 +1705,8 @@ async fn inspect_cache_hit_with_audio_only_mode_without_format_id_succeeds() {
         .inspect_url(InspectInput {
             source_url: url.to_owned(),
             cookies: None,
+            referer: None,
+            origin: None,
         })
         .await
         .expect("inspect reel");
@@ -1840,6 +1848,8 @@ async fn instagram_avatar_uses_gallery_dl_only_on_success_and_429_failure() {
         .inspect_url(InspectInput {
             source_url: profile_url.to_owned(),
             cookies: None,
+            referer: None,
+            origin: None,
         })
         .await
         .expect("inspect avatar");
@@ -1936,6 +1946,8 @@ async fn instagram_avatar_uses_gallery_dl_only_on_success_and_429_failure() {
         .inspect_url(InspectInput {
             source_url: profile_url.to_owned(),
             cookies: None,
+            referer: None,
+            origin: None,
         })
         .await
         .expect_err("inspect should return gallery-dl error");

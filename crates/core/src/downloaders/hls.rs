@@ -25,6 +25,7 @@ pub use crate::downloaders::manifest_runner::{build_pipe_ffmpeg_args, strip_disg
 const FETCH_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MASTER_DEPTH: usize = 3;
+const PREVIEW_MAX_SEGMENTS: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestFormat {
@@ -705,7 +706,107 @@ fn parse_master_playlist(base_url: &str, text: &str) -> Option<MasterDecision> {
     Some(MasterDecision::Follow(best.url.clone()))
 }
 
+pub fn parse_master_playlist_for_preview(base_url: &str, text: &str) -> Vec<String> {
+    let Ok(base) = Url::parse(base_url) else {
+        return Vec::new();
+    };
+    let mut variants: Vec<(String, u64, u64, bool)> = Vec::new();
+    let mut pending: Option<(u64, u64, bool)> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            let bandwidth = parse_numeric_attr(attrs, "BANDWIDTH").unwrap_or(0);
+            let height = parse_resolution_height(attrs).unwrap_or(0);
+            let codecs = parse_quoted_attr(attrs, "CODECS");
+            let is_audio_only = height == 0
+                && codecs
+                    .as_deref()
+                    .is_some_and(codecs_list_is_audio_only);
+            pending = Some((height, bandwidth, is_audio_only));
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some((height, bandwidth, is_audio_only)) = pending.take()
+            && let Some(resolved) = resolve_http_url(&base, line)
+        {
+            variants.push((resolved, height, bandwidth, is_audio_only));
+        }
+    }
+
+    if variants.is_empty() {
+        return Vec::new();
+    }
+
+    // Drop explicit audio-only variants if any video variant exists.
+    if variants.iter().any(|v| !v.3) {
+        variants.retain(|v| !v.3);
+    }
+    // Prefer variants with explicit height > 0 when available.
+    if variants.iter().any(|v| v.1 > 0) {
+        variants.retain(|v| v.1 > 0);
+    }
+
+    variants.sort_by_key(|v| preview_variant_sort_key(v.1, v.2));
+
+    let mut out = Vec::with_capacity(2);
+    for (url, _, _, _) in variants {
+        if !out.contains(&url) {
+            out.push(url);
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn preview_variant_sort_key(height: u64, bandwidth: u64) -> (u8, u64, u64) {
+    let nz_bw = if bandwidth == 0 { u64::MAX } else { bandwidth };
+    if height >= 360 {
+        (0, height, nz_bw)
+    } else {
+        (1, u64::MAX - height, nz_bw)
+    }
+}
+
+fn codecs_list_is_audio_only(codecs: &str) -> bool {
+    let mut saw_any = false;
+    for raw in codecs.split(',') {
+        let token = raw.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        let is_audio = ["mp4a", "ac-3", "ec-3", "opus", "vorbis", "flac", "mp3", "alac", "aac"]
+            .iter()
+            .any(|prefix| token == *prefix || token.starts_with(&format!("{prefix}.")));
+        if !is_audio {
+            return false;
+        }
+    }
+    saw_any
+}
+
 pub fn parse_media_playlist(base_url: &str, text: &str) -> Option<TrackPlan> {
+    parse_media_playlist_inner(base_url, text, true, None)
+}
+
+pub fn parse_media_playlist_for_preview(base_url: &str, text: &str) -> Option<TrackPlan> {
+    parse_media_playlist_inner(base_url, text, false, Some(PREVIEW_MAX_SEGMENTS))
+}
+
+fn parse_media_playlist_inner(
+    base_url: &str,
+    text: &str,
+    require_endlist: bool,
+    max_segments: Option<usize>,
+) -> Option<TrackPlan> {
     let base = Url::parse(base_url).ok()?;
     let mut has_endlist = false;
     let mut media_sequence: u64 = 0;
@@ -806,9 +907,12 @@ pub fn parse_media_playlist(base_url: &str, text: &str) -> Option<TrackPlan> {
             encryption: current_key.clone(),
             sequence: seq,
         });
+        if max_segments.is_some_and(|limit| segments.len() >= limit) {
+            break;
+        }
     }
 
-    if !has_endlist || segments.is_empty() {
+    if (require_endlist && !has_endlist) || segments.is_empty() {
         return None;
     }
 
@@ -1001,4 +1105,76 @@ fn strip_crlf(input: &str) -> String {
         .chars()
         .filter(|c| !matches!(c, '\r' | '\n'))
         .collect()
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn parse_master_playlist_for_preview_skips_audio_only_and_picks_lowest_360p() {
+        let master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"mp4a.40.2\"
+audio_only.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS=\"avc1.640028,mp4a.40.2\"
+v1080.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=854x480
+v480.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360
+v360_hi.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=600000,RESOLUTION=640x360
+v360_lo.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=256x144
+v144.m3u8
+";
+        let picked = parse_master_playlist_for_preview("https://cdn.example/master.m3u8", master);
+        assert_eq!(
+            picked,
+            vec![
+                "https://cdn.example/v360_lo.m3u8".to_owned(),
+                "https://cdn.example/v360_hi.m3u8".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_media_playlist_for_preview_allows_live_and_caps_at_12_segments() {
+        let mut playlist = String::from(
+            "#EXTM3U\n\
+             #EXT-X-MEDIA-SEQUENCE:5\n\
+             #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x00000000000000000000000000000001\n\
+             #EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"600@0\"\n",
+        );
+        for i in 0..20 {
+            playlist.push_str(&format!("#EXTINF:2.0,\n#EXT-X-BYTERANGE:1000\nseg_{i}.m4s\n"));
+        }
+
+        // Strict downloader parser rejects playlists without EXT-X-ENDLIST.
+        assert!(parse_media_playlist("https://cdn.example/live.m3u8", &playlist).is_none());
+
+        let preview =
+            parse_media_playlist_for_preview("https://cdn.example/live.m3u8", &playlist)
+                .expect("preview plan");
+        assert_eq!(preview.segments.len(), PREVIEW_MAX_SEGMENTS);
+        assert_eq!(
+            preview.init_segment.as_ref().map(|s| s.url.as_str()),
+            Some("https://cdn.example/init.mp4")
+        );
+        assert_eq!(preview.segments[0].sequence, 5);
+        assert_eq!(
+            preview.segments[0].byte_range,
+            Some(ByteRangeSpec {
+                offset: 0,
+                length: 1000
+            })
+        );
+        assert_eq!(
+            preview.segments[0]
+                .encryption
+                .as_ref()
+                .map(|k| k.uri.as_str()),
+            Some("https://cdn.example/key.bin")
+        );
+    }
 }

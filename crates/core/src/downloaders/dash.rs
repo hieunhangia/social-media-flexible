@@ -4,6 +4,13 @@ use roxmltree::{Document, Node};
 use crate::downloaders::manifest_runner::{ByteRangeSpec, SegmentSpec, TrackPlan};
 
 const MAX_GENERATED_SEGMENTS: usize = 50_000;
+const PREVIEW_MAX_SEGMENTS: usize = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedDashPreview {
+    Segments(TrackPlan),
+    DirectVideoUrl(String),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedDash {
@@ -157,16 +164,120 @@ pub fn parse_dash_mpd(base_url: &str, xml_text: &str) -> Option<ResolvedDash> {
     }
 }
 
+pub fn parse_dash_mpd_for_preview(base_url: &str, xml_text: &str) -> Option<ResolvedDashPreview> {
+    let mpd_url = Url::parse(base_url).ok()?;
+    let doc = Document::parse(xml_text).ok()?;
+    let mpd = doc.root_element();
+    if !mpd.has_tag_name("MPD") {
+        return None;
+    }
+
+    let mpd_duration = mpd
+        .attribute("mediaPresentationDuration")
+        .and_then(parse_iso8601_duration);
+    let mpd_base = resolve_child_base_url(&mpd_url, mpd)?;
+
+    let mut video_candidates: Vec<RepCandidate<'_>> = Vec::new();
+    for period in mpd.children().filter(|n| n.has_tag_name("Period")) {
+        let period_base = resolve_child_base_url(&mpd_base, period)?;
+        let period_dur = period
+            .attribute("duration")
+            .and_then(parse_iso8601_duration)
+            .or(mpd_duration);
+
+        for aset in period
+            .children()
+            .filter(|n| n.has_tag_name("AdaptationSet"))
+        {
+            if has_content_protection(aset) {
+                continue;
+            }
+            let aset_base = resolve_child_base_url(&period_base, aset)?;
+            let aset_kind = classify_adaptation_set(aset);
+
+            for rep in aset
+                .children()
+                .filter(|n| n.has_tag_name("Representation"))
+            {
+                if has_content_protection(rep) {
+                    continue;
+                }
+                let kind = aset_kind.or_else(|| classify_representation(rep));
+                if !matches!(kind, Some(TrackKind::Video)) {
+                    continue;
+                }
+                let rep_base = resolve_child_base_url(&aset_base, rep)?;
+                let height = rep
+                    .attribute("height")
+                    .or_else(|| aset.attribute("height"))
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let bandwidth = rep
+                    .attribute("bandwidth")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let id = rep.attribute("id").unwrap_or("").to_owned();
+
+                video_candidates.push(RepCandidate {
+                    node: rep,
+                    aset_node: aset,
+                    base_url: rep_base,
+                    height,
+                    bandwidth,
+                    id,
+                    period_duration_secs: period_dur,
+                });
+            }
+        }
+        if !video_candidates.is_empty() {
+            break;
+        }
+    }
+
+    if video_candidates.is_empty() {
+        return None;
+    }
+
+    video_candidates.sort_by_key(|c| {
+        let nz_bw = if c.bandwidth == 0 {
+            u64::MAX
+        } else {
+            c.bandwidth
+        };
+        if c.height >= 360 {
+            (0u8, c.height, nz_bw)
+        } else {
+            (1u8, u64::MAX - c.height, nz_bw)
+        }
+    });
+
+    for cand in &video_candidates {
+        match resolve_representation_with_limit(cand, Some(PREVIEW_MAX_SEGMENTS)) {
+            Some(RepPlan::Segments(plan)) => return Some(ResolvedDashPreview::Segments(plan)),
+            Some(RepPlan::DirectUrl(url)) => return Some(ResolvedDashPreview::DirectVideoUrl(url)),
+            None => {}
+        }
+    }
+    None
+}
+
 enum RepPlan {
     Segments(TrackPlan),
     DirectUrl(String),
 }
 
 fn resolve_representation(cand: &RepCandidate<'_>) -> Option<RepPlan> {
-    if let Some(plan) = resolve_segment_template(cand) {
+    resolve_representation_with_limit(cand, None)
+}
+
+fn resolve_representation_with_limit(
+    cand: &RepCandidate<'_>,
+    max_segments: Option<usize>,
+) -> Option<RepPlan> {
+    if let Some(plan) = resolve_segment_template(cand, max_segments) {
         return Some(RepPlan::Segments(plan));
     }
-    if let Some(plan) = resolve_segment_list(cand) {
+    if let Some(plan) = resolve_segment_list(cand, max_segments) {
         return Some(RepPlan::Segments(plan));
     }
     // SegmentBase or bare BaseURL Representation (common on Facebook / Instagram DASH).
@@ -190,7 +301,10 @@ fn resolve_representation(cand: &RepCandidate<'_>) -> Option<RepPlan> {
     None
 }
 
-fn resolve_segment_template(cand: &RepCandidate<'_>) -> Option<TrackPlan> {
+fn resolve_segment_template(
+    cand: &RepCandidate<'_>,
+    max_segments: Option<usize>,
+) -> Option<TrackPlan> {
     let aset_tpl = cand
         .aset_node
         .children()
@@ -259,13 +373,30 @@ fn resolve_segment_template(cand: &RepCandidate<'_>) -> Option<TrackPlan> {
                 .unwrap_or(0);
 
             let repeat_count: u64 = if r_raw < 0 {
-                let total_ticks = period_ticks?;
-                let remaining = total_ticks.saturating_sub(current_time);
-                if remaining == 0 {
-                    continue;
+                if let Some(limit) = max_segments {
+                    let remaining_slots = limit.saturating_sub(segments.len());
+                    if remaining_slots == 0 {
+                        break;
+                    }
+                    let max_r = remaining_slots.saturating_sub(1) as u64;
+                    if let Some(total_ticks) = period_ticks {
+                        let remaining = total_ticks.saturating_sub(current_time);
+                        if remaining == 0 {
+                            continue;
+                        }
+                        remaining.div_ceil(d).saturating_sub(1).min(max_r)
+                    } else {
+                        max_r
+                    }
+                } else {
+                    let total_ticks = period_ticks?;
+                    let remaining = total_ticks.saturating_sub(current_time);
+                    if remaining == 0 {
+                        continue;
+                    }
+                    let total_segs = remaining.div_ceil(d);
+                    total_segs.saturating_sub(1)
                 }
-                let total_segs = remaining.div_ceil(d);
-                total_segs.saturating_sub(1)
             } else {
                 r_raw as u64
             };
@@ -290,15 +421,30 @@ fn resolve_segment_template(cand: &RepCandidate<'_>) -> Option<TrackPlan> {
                 });
                 current_time = current_time.saturating_add(d);
                 number = number.saturating_add(1);
+                if max_segments.is_some_and(|limit| segments.len() >= limit) {
+                    break;
+                }
+            }
+            if max_segments.is_some_and(|limit| segments.len() >= limit) {
+                break;
             }
         }
     } else {
         let duration = attr("duration")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)?;
-        let period_secs = cand.period_duration_secs?;
-        let seg_secs = duration as f64 / timescale as f64;
-        let count = ((period_secs / seg_secs).ceil() as usize).clamp(1, MAX_GENERATED_SEGMENTS);
+        let count = if let Some(limit) = max_segments {
+            if let Some(period_secs) = cand.period_duration_secs {
+                let seg_secs = duration as f64 / timescale as f64;
+                ((period_secs / seg_secs).ceil() as usize).clamp(1, limit)
+            } else {
+                limit
+            }
+        } else {
+            let period_secs = cand.period_duration_secs?;
+            let seg_secs = duration as f64 / timescale as f64;
+            ((period_secs / seg_secs).ceil() as usize).clamp(1, MAX_GENERATED_SEGMENTS)
+        };
 
         for i in 0..count {
             let number = start_number.saturating_add(i as u64);
@@ -330,7 +476,10 @@ fn resolve_segment_template(cand: &RepCandidate<'_>) -> Option<TrackPlan> {
     })
 }
 
-fn resolve_segment_list(cand: &RepCandidate<'_>) -> Option<TrackPlan> {
+fn resolve_segment_list(
+    cand: &RepCandidate<'_>,
+    max_segments: Option<usize>,
+) -> Option<TrackPlan> {
     let aset_list = cand
         .aset_node
         .children()
@@ -378,6 +527,9 @@ fn resolve_segment_list(cand: &RepCandidate<'_>) -> Option<TrackPlan> {
             encryption: None,
             sequence: idx as u64,
         });
+        if max_segments.is_some_and(|limit| segments.len() >= limit) {
+            break;
+        }
     }
 
     if segments.is_empty() {
@@ -682,5 +834,62 @@ mod tests {
           </Period>
         </MPD>"#;
         assert!(parse_dash_mpd("https://cdn.example/m.mpd", mpd).is_none());
+    }
+
+    #[test]
+    fn parse_dash_mpd_for_preview_supports_dynamic_picks_lowest_360p_and_caps_segments() {
+        let mpd = r#"<MPD type="dynamic">
+          <Period>
+            <AdaptationSet contentType="audio" mimeType="audio/mp4">
+              <Representation id="a1" bandwidth="128000">
+                <SegmentTemplate timescale="1" duration="2" media="a_$Number$.m4s" initialization="a_init.mp4"/>
+              </Representation>
+            </AdaptationSet>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="v1080" bandwidth="5000000" height="1080">
+                <SegmentTemplate timescale="1" duration="2" media="v1080_$Number$.m4s" initialization="v1080_init.mp4"/>
+              </Representation>
+              <Representation id="v360_hi" bandwidth="1200000" height="360">
+                <SegmentTemplate timescale="1" duration="2" media="v360_hi_$Number$.m4s" initialization="v360_hi_init.mp4"/>
+              </Representation>
+              <Representation id="v360_lo" bandwidth="700000" height="360">
+                <SegmentTemplate timescale="1" duration="2" media="v360_lo_$Number$.m4s" initialization="v360_lo_init.mp4"/>
+              </Representation>
+              <Representation id="v144" bandwidth="200000" height="144">
+                <SegmentTemplate timescale="1" duration="2" media="v144_$Number$.m4s" initialization="v144_init.mp4"/>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        let ResolvedDashPreview::Segments(plan) =
+            parse_dash_mpd_for_preview("https://cdn.example/live.mpd", mpd).expect("preview plan")
+        else {
+            panic!("expected Segments");
+        };
+        assert_eq!(
+            plan.init_segment.as_ref().map(|s| s.url.as_str()),
+            Some("https://cdn.example/v360_lo_init.mp4")
+        );
+        assert_eq!(plan.segments.len(), PREVIEW_MAX_SEGMENTS);
+        assert_eq!(plan.segments[0].url, "https://cdn.example/v360_lo_1.m4s");
+
+        let direct_mpd = r#"<MPD type="static">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="hd" bandwidth="2000000" height="720">
+                <BaseURL>https://cdn.example/hd.mp4</BaseURL>
+              </Representation>
+              <Representation id="sd" bandwidth="600000" height="360">
+                <BaseURL>https://cdn.example/sd.mp4</BaseURL>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#;
+        assert_eq!(
+            parse_dash_mpd_for_preview("https://cdn.example/direct.mpd", direct_mpd),
+            Some(ResolvedDashPreview::DirectVideoUrl(
+                "https://cdn.example/sd.mp4".to_owned()
+            ))
+        );
     }
 }

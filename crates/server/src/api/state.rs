@@ -11,6 +11,7 @@ use crate::config::AppConfig;
 use crate::db::ServerStore;
 use crate::oauth::GoogleOAuthClient;
 use crate::oauth::HttpGoogleOAuthClient;
+use crate::preview_store::ThumbnailPreviewStore;
 
 const DEFAULT_MAX_CONCURRENT: usize = 3;
 
@@ -21,6 +22,8 @@ pub struct AppState {
     pub file_storage: Arc<dyn FileStorage>,
     pub manager: JobManager,
     pub oauth: Arc<dyn GoogleOAuthClient>,
+    pub preview_store: ThumbnailPreviewStore,
+    pub allow_private_preview_hosts: bool,
 }
 
 impl AppState {
@@ -54,6 +57,13 @@ impl AppState {
             file_storage,
             manager,
             oauth,
+            preview_store: ThumbnailPreviewStore::new(),
+            allow_private_preview_hosts: false,
         })
+    }
+
+    pub fn with_allow_private_preview_hosts(mut self, allow: bool) -> Self {
+        self.allow_private_preview_hosts = allow;
+        self
     }
 }

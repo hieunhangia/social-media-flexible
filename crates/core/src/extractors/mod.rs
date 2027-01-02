@@ -21,6 +21,7 @@ pub use types::ExtractionResult;
 pub use types::FormatOption;
 pub use types::FormatSelection;
 pub use types::InspectResult;
+pub use types::PreviewSourceKind;
 pub use types::TrackDelivery;
 pub use types::TrackMirror;
 pub use types::sanitize_filename;

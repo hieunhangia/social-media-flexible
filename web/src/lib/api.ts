@@ -142,12 +142,25 @@ export function clearJobHistory(): Promise<ClearHistoryResponse> {
 export interface InspectMediaParams {
   source_url: string;
   cookie_code?: string;
+  referer?: string;
+  origin?: string;
 }
 
-export function inspectMedia({ source_url, cookie_code }: InspectMediaParams): Promise<InspectResult> {
+export function inspectMedia({
+  source_url,
+  cookie_code,
+  referer,
+  origin,
+}: InspectMediaParams): Promise<InspectResult> {
   const payload: InspectMediaParams = { source_url };
   if (typeof cookie_code === "string" && cookie_code.trim() !== "") {
     payload.cookie_code = cookie_code.trim();
+  }
+  if (typeof referer === "string" && referer.trim() !== "") {
+    payload.referer = referer.trim();
+  }
+  if (typeof origin === "string" && origin.trim() !== "") {
+    payload.origin = origin.trim();
   }
   return apiRequest<InspectResult>("/api/inspect", {
     method: "POST",

@@ -2506,3 +2506,446 @@ async fn account_cookie_encrypted_persistence_and_history_clear_isolation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inspect_thumbnail_proxy_enforces_auth_isolation_security_headers_and_ssrf() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xde,
+    ];
+
+    let saw_referer = Arc::new(std::sync::Mutex::new(None::<String>));
+    let saw_referer_c = Arc::clone(&saw_referer);
+    let upstream = Router::new()
+        .route(
+            "/thumb.png",
+            get(move |headers: axum::http::HeaderMap| {
+                let saw_referer_c = Arc::clone(&saw_referer_c);
+                async move {
+                    *saw_referer_c.lock().unwrap_or_else(|e| e.into_inner()) = headers
+                        .get(header::REFERER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/octet-stream")],
+                        TINY_PNG.to_vec(),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/evil.html",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "image/png")],
+                    b"<html><script>alert(1)</script></html>".to_vec(),
+                )
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind upstream");
+    let addr = listener.local_addr().expect("upstream addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!("smf-thumb-proxy-test-{}", Uuid::new_v4()));
+    let temp_dir = dir.join("work");
+    let storage_dir = dir.join("files");
+    std::fs::create_dir_all(&temp_dir).expect("work");
+    std::fs::create_dir_all(&storage_dir).expect("files");
+
+    let yt_script = dir.join("yt.sh");
+    std::fs::write(
+        &yt_script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s' '{{\"title\":\"Thumb Video\",\"duration\":42,\"thumbnail\":\"http://{addr}/thumb.png\",\"formats\":[{{\"format_id\":\"v1\",\"ext\":\"mp4\",\"protocol\":\"https\",\"height\":720,\"vcodec\":\"h264\",\"acodec\":\"aac\",\"url\":\"http://{addr}/v.mp4\"}}]}}'\n"
+        ),
+    )
+    .expect("write yt");
+    let gdl_script = dir.join("gdl.sh");
+    std::fs::write(
+        &gdl_script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s' '[[2,{{\"title\":\"IG Album\"}}],[3,\"http://{addr}/thumb.png\",{{\"extension\":\"jpg\"}}],[3,\"http://{addr}/thumb.png\",{{\"extension\":\"jpg\"}}]]'\n"
+        ),
+    )
+    .expect("write gdl");
+    for s in [&yt_script, &gdl_script] {
+        let mut p = std::fs::metadata(s).expect("stat").permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(s, p).expect("chmod");
+    }
+
+    let make_config = || AppConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: TEST_SESSION_SECRET.to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
+        temp_dir: temp_dir.clone(),
+        storage_dir: storage_dir.clone(),
+        ytdlp_path: yt_script.to_string_lossy().into_owned(),
+        gallery_dl_path: gdl_script.to_string_lossy().into_owned(),
+        ffmpeg_path: "missing-ffmpeg".to_owned(),
+        deno_path: "missing-deno".to_owned(),
+        ytdlp: Default::default(),
+        allowed_origins: Vec::new(),
+        public_base_url: None,
+        file_ttl_seconds: 3600,
+        cleanup_interval_seconds: 60,
+        tool_update_interval_seconds: 0,
+        max_storage_mb: 20480,
+    };
+
+    let storage = Arc::new(TestStorage::new(storage_dir.clone()));
+
+    // 1. Default state blocks private IPs (SSRF protection)
+    let (default_state, _, _) = make_state_with_auth(make_config(), storage.clone());
+    assert!(!default_state.allow_private_preview_hosts);
+    let default_app = smf_server::build_router(default_state);
+    let (status, direct_ssrf) = send_json(
+        &default_app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({ "source_url": format!("http://{addr}/thumb.png") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ssrf_proxy_path = direct_ssrf["thumbnail_url"]
+        .as_str()
+        .expect("proxy path")
+        .to_owned();
+    assert!(ssrf_proxy_path.starts_with("/api/inspect/thumbnail/"));
+    let ssrf_resp = default_app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&ssrf_proxy_path)
+                .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={TEST_SESSION_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("ssrf request");
+    assert_ne!(ssrf_resp.status(), StatusCode::OK);
+
+    // 2. Test-enabled private hosts: video, album, and direct image with referer all proxy cleanly
+    let (raw_state, user_id, _) = make_state_with_auth(make_config(), storage);
+    let state = raw_state.with_allow_private_preview_hosts(true);
+    let preview_store = state.preview_store.clone();
+    let app = smf_server::build_router(state);
+
+    let (status, video_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({ "source_url": "https://www.youtube.com/watch?v=thumb" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let video_proxy = video_res["thumbnail_url"].as_str().expect("video proxy").to_owned();
+    assert!(video_proxy.starts_with("/api/inspect/thumbnail/"));
+
+    let (status, album_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({ "source_url": "https://www.instagram.com/p/album1/" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(album_res["item_count"], 2);
+    assert!(album_res["thumbnail_url"].as_str().unwrap().starts_with("/api/inspect/thumbnail/"));
+
+    let (status, direct_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({
+            "source_url": format!("http://{addr}/thumb.png"),
+            "referer": "https://origin.example/gallery"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let direct_proxy = direct_res["thumbnail_url"].as_str().expect("direct proxy").to_owned();
+    assert!(direct_proxy.starts_with("/api/inspect/thumbnail/"));
+
+    // Owner fetches direct proxy -> 200 OK with magic-sniffed image/png, security headers, and forwarded Referer
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&direct_proxy)
+                .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={TEST_SESSION_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("owner thumb fetch");
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(ok_resp.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+    assert_eq!(ok_resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    assert_eq!(
+        ok_resp.headers().get("content-security-policy").unwrap(),
+        "default-src 'none'; sandbox"
+    );
+    assert_eq!(
+        ok_resp.headers().get("cross-origin-resource-policy").unwrap(),
+        "same-origin"
+    );
+    assert_eq!(
+        ok_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, max-age=300"
+    );
+    let ok_bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&ok_bytes[..], TINY_PNG);
+    assert_eq!(
+        saw_referer.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
+        Some("https://origin.example/gallery")
+    );
+
+    // Other user cannot read owner's token -> 404
+    let other_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&direct_proxy)
+                .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={OTHER_SESSION_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("other user thumb fetch");
+    assert_eq!(other_resp.status(), StatusCode::NOT_FOUND);
+
+    // Unauthenticated request -> 401
+    let unauth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&direct_proxy)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("unauth thumb fetch");
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Spoofed Content-Type: image/png with HTML body is rejected by magic-byte sniffing
+    let evil_token = preview_store.register(
+        user_id,
+        smf_core::PreviewSourceKind::Image,
+        format!("http://{addr}/evil.html"),
+        Vec::new(),
+        std::collections::HashMap::new(),
+    );
+    let evil_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/inspect/thumbnail/{evil_token}"))
+                .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={TEST_SESSION_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("evil html fetch");
+    assert_ne!(evil_resp.status(), StatusCode::OK);
+
+    // Invalid token format returns 404
+    let bad_tok_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/inspect/thumbnail/not-hex-token")
+                .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={TEST_SESSION_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("bad token fetch");
+    assert_eq!(bad_tok_resp.status(), StatusCode::NOT_FOUND);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inspect_hls_m3u8_thumbnail_proxy_extracts_jpeg_forwards_referer_and_caches() {
+    use std::sync::atomic::AtomicUsize;
+
+    let ts_output = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=0.4:size=320x180:rate=15",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-f",
+            "mpegts",
+            "pipe:1",
+        ])
+        .output()
+        .expect("generate test ts");
+    assert!(ts_output.status.success());
+    let ts_bytes = ts_output.stdout;
+
+    let playlist_hits = Arc::new(AtomicUsize::new(0));
+    let playlist_hits_c = Arc::clone(&playlist_hits);
+    let saw_referer = Arc::new(std::sync::Mutex::new(None::<String>));
+    let saw_referer_c = Arc::clone(&saw_referer);
+
+    let upstream = Router::new()
+        .route(
+            "/stream.m3u8",
+            get(move |headers: axum::http::HeaderMap| {
+                let playlist_hits_c = Arc::clone(&playlist_hits_c);
+                let saw_referer_c = Arc::clone(&saw_referer_c);
+                async move {
+                    playlist_hits_c.fetch_add(1, Ordering::Relaxed);
+                    *saw_referer_c.lock().unwrap_or_else(|e| e.into_inner()) = headers
+                        .get(header::REFERER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    "#EXTM3U\n#EXTINF:0.4,\nseg0.ts\n"
+                }
+            }),
+        )
+        .route(
+            "/seg0.ts",
+            get(move || {
+                let ts_bytes = ts_bytes.clone();
+                async move { (StatusCode::OK, ts_bytes) }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!("smf-hls-thumb-api-{}", Uuid::new_v4()));
+    let temp_dir = dir.join("work");
+    let storage_dir = dir.join("files");
+    std::fs::create_dir_all(&temp_dir).expect("work");
+    std::fs::create_dir_all(&storage_dir).expect("files");
+
+    let config = AppConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        database_url: "postgres://smf:pass@localhost:5432/smf".to_string(),
+        session_secret: TEST_SESSION_SECRET.to_string(),
+        google_client_id: "test-google-client-id".to_string(),
+        google_client_secret: "test-google-client-secret".to_string(),
+        google_redirect_uri: None,
+        admin_emails: ["admin@example.com".to_string()].into_iter().collect(),
+        session_ttl_seconds: 3600,
+        temp_dir,
+        storage_dir: storage_dir.clone(),
+        ytdlp_path: "missing-ytdlp".to_owned(),
+        gallery_dl_path: "missing-gdl".to_owned(),
+        ffmpeg_path: "ffmpeg".to_owned(),
+        deno_path: "missing-deno".to_owned(),
+        ytdlp: Default::default(),
+        allowed_origins: Vec::new(),
+        public_base_url: None,
+        file_ttl_seconds: 3600,
+        cleanup_interval_seconds: 60,
+        tool_update_interval_seconds: 0,
+        max_storage_mb: 20480,
+    };
+    let (raw_state, _, _) = make_state_with_auth(config, Arc::new(TestStorage::new(storage_dir)));
+    let app = smf_server::build_router(raw_state.with_allow_private_preview_hosts(true));
+
+    // Step 1: inspect returns immediately with proxy path without touching upstream.
+    let (status, inspected) = send_json(
+        &app,
+        Method::POST,
+        "/api/inspect",
+        Some(json!({
+            "source_url": format!("http://{addr}/stream.m3u8"),
+            "referer": "https://site.example/watch"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(playlist_hits.load(Ordering::Relaxed), 0);
+    let proxy_path = inspected["thumbnail_url"]
+        .as_str()
+        .expect("thumbnail proxy path")
+        .to_owned();
+    assert!(proxy_path.starts_with("/api/inspect/thumbnail/"));
+
+    // Step 2: first GET extracts JPEG via ffmpeg with Referer and security headers.
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&proxy_path)
+                .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={TEST_SESSION_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("first hls thumb fetch");
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(resp1.headers().get(header::CONTENT_TYPE).unwrap(), "image/jpeg");
+    assert_eq!(resp1.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    assert_eq!(
+        resp1.headers().get("content-security-policy").unwrap(),
+        "default-src 'none'; sandbox"
+    );
+    assert_eq!(
+        resp1.headers().get("cross-origin-resource-policy").unwrap(),
+        "same-origin"
+    );
+    let bytes1 = resp1.into_body().collect().await.unwrap().to_bytes();
+    assert!(bytes1.len() > 3 && bytes1[..3] == [0xff, 0xd8, 0xff]);
+    assert_eq!(
+        saw_referer.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
+        Some("https://site.example/watch")
+    );
+    assert_eq!(playlist_hits.load(Ordering::Relaxed), 1);
+
+    // Step 3: second GET is served straight from preview_store cache.
+    let resp2 = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(&proxy_path)
+                .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={TEST_SESSION_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("second hls thumb fetch");
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(playlist_hits.load(Ordering::Relaxed), 1);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

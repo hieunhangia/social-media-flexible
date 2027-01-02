@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod db;
 pub mod error;
 pub mod oauth;
+pub mod preview_store;
 pub mod signed_link;
 pub mod tool_updater;
 pub mod zip_stream;
@@ -143,6 +144,10 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(api::account::delete_account_cookie),
         )
         .route("/api/inspect", post(api::jobs::inspect_media))
+        .route(
+            "/api/inspect/thumbnail/{token}",
+            get(api::jobs::get_inspect_thumbnail),
+        )
         .route(
             "/api/jobs",
             get(api::jobs::list_jobs).post(api::jobs::create_job),
