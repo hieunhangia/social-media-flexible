@@ -675,7 +675,7 @@ fn parse_gallery_dl_json_single_and_album_and_args() {
     assert_eq!(
         args,
         vec![
-            "--dump-json",
+            "--resolve-json",
             "--range",
             "1-50",
             "--cookies",
@@ -1688,6 +1688,61 @@ fn build_ytdlp_download_args_impersonates_tiktok_but_not_youtube() {
 }
 
 #[test]
+fn parse_gallery_dl_json_extracts_datajob_errors_and_preserves_partial_items() {
+    let err_only = r#"[
+        [-1, {"error": "AuthRequired", "message": "authenticated cookies needed to access this profile ('This content isn't available right now')"}]
+    ]"#;
+    let err = parse_gallery_dl_json("https://www.facebook.com/photo/?fbid=123", err_only)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("AuthRequired"), "got: {err}");
+    assert!(err.contains("authenticated cookies needed"), "got: {err}");
+
+    let partial = r#"[
+        [2, {"title": "Album"}],
+        [3, "https://cdn.example.com/1.jpg", {"extension": "jpg"}],
+        [-1, {"error": "HttpError", "message": "429 Too Many Requests"}]
+    ]"#;
+    let res = parse_gallery_dl_json("https://www.instagram.com/p/abc/", partial)
+        .expect("partial items should still succeed");
+    assert_eq!(res.items.len(), 1);
+    assert_eq!(res.items[0].primary.url, "https://cdn.example.com/1.jpg");
+}
+
+#[tokio::test]
+async fn extract_with_gallery_dl_preserves_stderr_on_exit_zero_empty_stdout() {
+    use smf_core::extractors::extract_with_gallery_dl;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("smf-gdl-stderr-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let script_path = dir.join("mock-gallery-dl.sh");
+    let script = "#!/usr/bin/env bash\n\
+        echo '[tiktok][error] https://www.tiktok.com/@u/photo/123: Region locked - Try downloading with a VPN/proxy connection' >&2\n\
+        printf '[]'\n\
+        exit 0\n";
+    std::fs::write(&script_path, script).expect("write mock");
+    let mut perms = std::fs::metadata(&script_path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).expect("chmod");
+
+    let (_handle, token) = cancel_pair();
+    let err = extract_with_gallery_dl(
+        script_path.to_str().expect("utf8 path"),
+        "https://www.tiktok.com/@u/photo/123",
+        None,
+        &YtdlpConfig::default(),
+        token,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("Region locked"), "got: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn build_gallery_dl_args_supports_ephemeral_cookie_file() {
     let args: Vec<String> = build_gallery_dl_args(
         "https://www.tiktok.com/@u/photo/123",
@@ -1699,7 +1754,7 @@ fn build_gallery_dl_args_supports_ephemeral_cookie_file() {
     assert_eq!(
         args,
         vec![
-            "--dump-json",
+            "--resolve-json",
             "--range",
             "1-50",
             "--cookies",

@@ -38,7 +38,7 @@ const DEFAULT_GALLERY_RANGE: &str = "1-50";
 
 pub fn build_gallery_dl_args(source_url: &str, cookie_file: Option<&Path>) -> Vec<OsString> {
     let mut args = vec![
-        OsString::from("--dump-json"),
+        OsString::from("--resolve-json"),
         OsString::from("--range"),
         OsString::from(DEFAULT_GALLERY_RANGE),
     ];
@@ -67,6 +67,7 @@ pub fn parse_gallery_dl_json(
     let mut default_title: Option<String> = None;
     let mut default_headers: HashMap<String, String> = HashMap::new();
     let mut items: Vec<ExtractedMedia> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
 
     for entry in entries {
         let Some(tuple) = entry.as_array() else {
@@ -77,6 +78,18 @@ pub fn parse_gallery_dl_json(
         };
 
         match code {
+            -1 => {
+                if let Some(err_obj) = tuple.get(1).and_then(Value::as_object) {
+                    let err_name = non_empty_value_str(err_obj.get("error"));
+                    let err_msg = non_empty_value_str(err_obj.get("message"));
+                    match (err_name, err_msg) {
+                        (Some(name), Some(msg)) => errors.push(format!("{name}: {msg}")),
+                        (Some(name), None) => errors.push(name),
+                        (None, Some(msg)) => errors.push(msg),
+                        (None, None) => {}
+                    }
+                }
+            }
             2 => {
                 if let Some(meta) = tuple.get(1).and_then(Value::as_object) {
                     if default_title.is_none() {
@@ -164,6 +177,13 @@ pub fn parse_gallery_dl_json(
     }
 
     if items.is_empty() {
+        if !errors.is_empty() {
+            let joined = errors.join("; ");
+            let excerpt = stderr_excerpt(&joined);
+            return Err(AppError::ExternalTool(format!(
+                "gallery-dl extraction failed: {excerpt}"
+            )));
+        }
         return Err(AppError::ExternalTool(
             "gallery-dl returned no downloadable media items".to_owned(),
         ));
@@ -286,7 +306,22 @@ pub async fn extract_with_gallery_dl(
         AppError::ExternalTool(format!("gallery-dl stdout was not valid UTF-8: {err}"))
     })?;
 
-    let mut result = parse_gallery_dl_json(source_url, &stdout)?;
+    let mut result = match parse_gallery_dl_json(source_url, &stdout) {
+        Ok(res) => res,
+        Err(AppError::ExternalTool(msg))
+            if msg == "gallery-dl returned no downloadable media items" =>
+        {
+            // Some extractors (e.g., TikTok) catch exceptions / non-zero statusCodes,
+            // log them to stderr, and exit 0 with empty JSON stdout.
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+            let excerpt = meaningful_stderr_excerpt(&stderr_text);
+            if excerpt.is_empty() {
+                return Err(AppError::ExternalTool(msg));
+            }
+            return Err(AppError::ExternalTool(format!("{msg}: {excerpt}")));
+        }
+        Err(err) => return Err(err),
+    };
     if let Some(list) = effective_cookies {
         for item in &mut result.items {
             let has_cookie = item
@@ -365,4 +400,20 @@ where
 
 fn stderr_excerpt(stderr: &str) -> String {
     extract_stderr_excerpt(stderr, STDERR_EXCERPT_CHARS)
+}
+
+fn meaningful_stderr_excerpt(stderr: &str) -> String {
+    let filtered: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            !(lower.contains("[info]") && lower.contains("no results for "))
+        })
+        .collect();
+    if filtered.is_empty() {
+        return String::new();
+    }
+    extract_stderr_excerpt(&filtered.join("\n"), STDERR_EXCERPT_CHARS)
 }
