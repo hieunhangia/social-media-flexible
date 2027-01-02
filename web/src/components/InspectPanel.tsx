@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { displayUrl, formatDurationClock, isSafeHttpUrl, platformLabel } from "../lib/format.ts";
+import { displayUrl, formatDurationClock, platformLabel } from "../lib/format.ts";
 import type { DownloadMode, InspectResult } from "../types/api.ts";
 
 export interface InspectSelection {
@@ -14,14 +14,12 @@ export interface InspectPanelProps {
   onDownload: (selection: InspectSelection) => void;
 }
 
+const PREVIEW_PROXY_PATH_RE = /^\/api\/inspect\/thumbnail\/[a-fA-F0-9]{1,64}$/;
+
 function isSafePreviewUrl(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith("/api/inspect/thumbnail/")) {
-    return trimmed;
-  }
-  return isSafeHttpUrl(trimmed) ? trimmed : null;
+  return PREVIEW_PROXY_PATH_RE.test(trimmed) ? trimmed : null;
 }
 
 export function InspectPanel({ result, busy, onDownload }: InspectPanelProps) {

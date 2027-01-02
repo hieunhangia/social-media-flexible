@@ -435,7 +435,6 @@ describe("App auth, admin, and account persistence", () => {
               protocol: "m3u8",
               note: null,
               language: null,
-              is_direct_fallback: false,
             },
           ],
           audio_options: [],

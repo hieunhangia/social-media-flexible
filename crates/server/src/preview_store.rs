@@ -160,6 +160,6 @@ impl ThumbnailPreviewStore {
     }
 }
 
-pub fn is_valid_preview_token(token: &str) -> bool {
+fn is_valid_preview_token(token: &str) -> bool {
     !token.is_empty() && token.len() <= 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }

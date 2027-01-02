@@ -456,16 +456,13 @@ pub fn parse_ytdlp_json(source_url: &str, raw_json: &str) -> Result<ExtractionRe
         items[0].kind
     };
 
-    let (thumbnail_url, thumbnail_headers) =
-        select_ytdlp_extraction_thumbnail(root_obj, &entries, &root_headers, &root_cookies);
-
     Ok(ExtractionResult {
         platform: detect_platform(source_url),
         lane: JobLane::Server,
         media_kind,
         title: root_title,
-        thumbnail_url,
-        thumbnail_headers,
+        thumbnail_url: None,
+        thumbnail_headers: HashMap::new(),
         items,
     })
 }
@@ -2734,7 +2731,6 @@ pub fn parse_ytdlp_inspect_json(
                 protocol: proto.clone(),
                 note: note.clone(),
                 language: language.clone(),
-                is_direct_fallback: false,
             };
 
             let dedup_key = match height {
@@ -2795,7 +2791,6 @@ pub fn parse_ytdlp_inspect_json(
                 protocol: proto.clone(),
                 note: note.clone(),
                 language: language.clone(),
-                is_direct_fallback: false,
             };
 
             let kbps_part = match kbps_rounded {
@@ -3017,30 +3012,6 @@ fn select_ytdlp_thumbnails(
     (Some(primary_url), fallback_urls, primary_headers)
 }
 
-fn select_ytdlp_extraction_thumbnail(
-    root_obj: &Map<String, Value>,
-    entries: &[&Map<String, Value>],
-    root_headers: &HashMap<String, String>,
-    root_cookies: &[CookieItem],
-) -> (Option<String>, HashMap<String, String>) {
-    let Some(first_entry) = entries.first() else {
-        return (None, HashMap::new());
-    };
-    let (thumb_url, _, specific_headers) = select_ytdlp_thumbnails(first_entry, root_obj);
-    let mut headers = merge_headers(root_headers, first_entry.get("http_headers"));
-    for (k, v) in specific_headers {
-        headers.insert(k, v);
-    }
-    if let Some(ref url) = thumb_url
-        && !root_cookies.is_empty()
-        && !headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"))
-        && let Some(cookie_header) = build_cookie_header_for_url(root_cookies, url)
-    {
-        headers.insert("Cookie".to_owned(), cookie_header);
-    }
-    (thumb_url, headers)
-}
-
 pub fn parse_ytdlp_json_with_selection(
     source_url: &str,
     raw_json: &str,
@@ -3118,16 +3089,13 @@ pub fn parse_ytdlp_json_with_selection(
             };
         }
 
-        let (thumbnail_url, thumbnail_headers) =
-            select_ytdlp_extraction_thumbnail(root_obj, &entries, &root_headers, &root_cookies);
-
         return Ok(ExtractionResult {
             platform: detect_platform(source_url),
             lane: JobLane::Server,
             media_kind: MediaKind::Album,
             title: root_title,
-            thumbnail_url,
-            thumbnail_headers,
+            thumbnail_url: None,
+            thumbnail_headers: HashMap::new(),
             items,
         });
     }
@@ -3322,16 +3290,13 @@ pub fn parse_ytdlp_json_with_selection(
     final_item.filename_stem = sanitize_filename(base_title, MAX_STEM_LEN);
     let media_kind = final_item.kind;
 
-    let (thumbnail_url, thumbnail_headers) =
-        select_ytdlp_extraction_thumbnail(root_obj, &entries, &root_headers, &root_cookies);
-
     Ok(ExtractionResult {
         platform: detect_platform(source_url),
         lane: JobLane::Server,
         media_kind,
         title: entry_title.or(root_title),
-        thumbnail_url,
-        thumbnail_headers,
+        thumbnail_url: None,
+        thumbnail_headers: HashMap::new(),
         items: vec![final_item],
     })
 }

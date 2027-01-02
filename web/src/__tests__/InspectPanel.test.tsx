@@ -30,7 +30,6 @@ function makeInspectResult(overrides: Partial<InspectResult> = {}): InspectResul
         protocol: "https",
         note: null,
         language: null,
-        is_direct_fallback: false,
       },
     ],
     audio_options: [],
@@ -91,7 +90,7 @@ describe("InspectPanel", () => {
     expect(screen.getByText("Ảnh đại diện · 3 tệp")).toBeInTheDocument();
   });
 
-  it("hides broken thumbnails on error and ignores unsafe preview URLs", () => {
+  it("hides broken thumbnails on error and ignores unsafe or external preview URLs", () => {
     const { rerender } = render(
       <InspectPanel result={makeInspectResult()} busy={false} onDownload={vi.fn()} />,
     );
@@ -102,6 +101,15 @@ describe("InspectPanel", () => {
     rerender(
       <InspectPanel
         result={makeInspectResult({ thumbnail_url: "javascript:alert(1)" })}
+        busy={false}
+        onDownload={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("img")).not.toBeInTheDocument();
+
+    rerender(
+      <InspectPanel
+        result={makeInspectResult({ thumbnail_url: "https://evil.example/thumb.jpg" })}
         busy={false}
         onDownload={vi.fn()}
       />,

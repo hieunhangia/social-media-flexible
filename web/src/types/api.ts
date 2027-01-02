@@ -62,7 +62,6 @@ export interface FormatOption {
   protocol: string | null;
   note: string | null;
   language: string | null;
-  is_direct_fallback: boolean;
 }
 
 export interface InspectResult {

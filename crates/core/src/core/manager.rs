@@ -2744,7 +2744,6 @@ fn build_direct_inspect_result(
                 protocol: Some(if is_manifest { "manifest" } else { "https" }.to_owned()),
                 note: None,
                 language: None,
-                is_direct_fallback: true,
             });
         }
         MediaKind::Image => {}
@@ -2770,7 +2769,6 @@ fn build_direct_inspect_result(
                 protocol: Some(if is_manifest { "manifest" } else { "https" }.to_owned()),
                 note: None,
                 language: None,
-                is_direct_fallback: true,
             });
         }
     }
@@ -2878,41 +2876,55 @@ fn ensure_inspect_thumbnail_cookie(res: &mut InspectResult, cookies: Option<&[Co
     }
 }
 
-fn apply_gallery_dl_thumbnail_override(res: &mut InspectResult, gdl_res: &ExtractionResult) {
-    let old_primary = res.thumbnail_url.clone();
-    let (new_primary, new_headers) = if let Some(ref url) = gdl_res.thumbnail_url {
-        (Some(url.clone()), gdl_res.thumbnail_headers.clone())
-    } else if let Some(first_image) = gdl_res.items.iter().find(|i| i.kind == MediaKind::Image) {
-        (
-            Some(first_image.primary.url.clone()),
-            first_image.primary.headers.clone(),
-        )
-    } else {
-        return;
-    };
+fn resolve_gallery_dl_thumbnail(
+    gdl_res: &ExtractionResult,
+) -> Option<(String, HashMap<String, String>)> {
+    if let Some(ref url) = gdl_res.thumbnail_url {
+        return Some((url.clone(), gdl_res.thumbnail_headers.clone()));
+    }
+    gdl_res
+        .items
+        .iter()
+        .find(|i| i.kind == MediaKind::Image)
+        .map(|img| (img.primary.url.clone(), img.primary.headers.clone()))
+}
 
+fn collect_gallery_dl_fallback_urls(
+    items: &[ExtractedMedia],
+    primary: Option<&str>,
+) -> Vec<String> {
     let mut fallbacks = Vec::new();
-    for item in &gdl_res.items {
+    for item in items {
         if item.kind != MediaKind::Image {
             continue;
         }
         let u = &item.primary.url;
-        if new_primary.as_deref() != Some(u.as_str()) && !fallbacks.contains(u) {
+        if primary != Some(u.as_str()) && !fallbacks.contains(u) {
             fallbacks.push(u.clone());
             if fallbacks.len() >= 2 {
                 break;
             }
         }
     }
+    fallbacks
+}
+
+fn apply_gallery_dl_thumbnail_override(res: &mut InspectResult, gdl_res: &ExtractionResult) {
+    let old_primary = res.thumbnail_url.clone();
+    let Some((new_primary, new_headers)) = resolve_gallery_dl_thumbnail(gdl_res) else {
+        return;
+    };
+
+    let mut fallbacks = collect_gallery_dl_fallback_urls(&gdl_res.items, Some(&new_primary));
     if fallbacks.len() < 2
         && let Some(prev) = old_primary
-        && new_primary.as_deref() != Some(prev.as_str())
+        && new_primary != prev
         && !fallbacks.contains(&prev)
     {
         fallbacks.push(prev);
     }
 
-    res.thumbnail_url = new_primary;
+    res.thumbnail_url = Some(new_primary);
     res.thumbnail_headers = new_headers;
     res.thumbnail_fallback_urls = fallbacks;
 }
@@ -2922,30 +2934,12 @@ fn build_gallery_dl_inspect_result(
     platform: Platform,
     gdl_res: ExtractionResult,
 ) -> InspectResult {
-    let (thumbnail_url, thumbnail_headers) = if let Some(url) = gdl_res.thumbnail_url {
-        (Some(url), gdl_res.thumbnail_headers)
-    } else if let Some(first_image) = gdl_res.items.iter().find(|i| i.kind == MediaKind::Image) {
-        (
-            Some(first_image.primary.url.clone()),
-            first_image.primary.headers.clone(),
-        )
-    } else {
-        (None, HashMap::new())
+    let (thumbnail_url, thumbnail_headers) = match resolve_gallery_dl_thumbnail(&gdl_res) {
+        Some((url, headers)) => (Some(url), headers),
+        None => (None, HashMap::new()),
     };
-
-    let mut thumbnail_fallback_urls = Vec::new();
-    for item in &gdl_res.items {
-        if item.kind != MediaKind::Image {
-            continue;
-        }
-        let u = &item.primary.url;
-        if thumbnail_url.as_deref() != Some(u.as_str()) && !thumbnail_fallback_urls.contains(u) {
-            thumbnail_fallback_urls.push(u.clone());
-            if thumbnail_fallback_urls.len() >= 2 {
-                break;
-            }
-        }
-    }
+    let thumbnail_fallback_urls =
+        collect_gallery_dl_fallback_urls(&gdl_res.items, thumbnail_url.as_deref());
 
     InspectResult {
         source_url,
@@ -2995,19 +2989,13 @@ fn merge_facebook_post_items(
         };
     }
 
-    let (thumbnail_url, thumbnail_headers) = if gdl.thumbnail_url.is_some() {
-        (gdl.thumbnail_url, gdl.thumbnail_headers)
-    } else {
-        (ytdlp.thumbnail_url, ytdlp.thumbnail_headers)
-    };
-
     ExtractionResult {
         platform: gdl.platform,
         lane: gdl.lane,
         media_kind: MediaKind::Album,
         title,
-        thumbnail_url,
-        thumbnail_headers,
+        thumbnail_url: None,
+        thumbnail_headers: HashMap::new(),
         items,
     }
 }

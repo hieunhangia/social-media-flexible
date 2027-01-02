@@ -40,9 +40,9 @@ use crate::downloaders::manifest_runner::strip_disguised_ts_prefix;
 use crate::extractors::PreviewSourceKind;
 use crate::extractors::types::strip_query_and_fragment;
 
-pub const DEFAULT_PREVIEW_MAX_BYTES: usize = 10 * 1024 * 1024;
-pub const DEFAULT_PREVIEW_TIMEOUT: Duration = Duration::from_secs(12);
-pub const DEFAULT_VIDEO_PREVIEW_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_PREVIEW_MAX_BYTES: usize = 10 * 1024 * 1024;
+const DEFAULT_PREVIEW_TIMEOUT: Duration = Duration::from_secs(12);
+const DEFAULT_VIDEO_PREVIEW_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PREVIEW_REDIRECTS: usize = 5;
 const MAX_MASTER_DEPTH: usize = 3;
 const FFMPEG_TRANSCODE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -64,7 +64,7 @@ const VIDEO_THUMBNAIL_FILTER: &str =
     "thumbnail=n=24,scale=w='min(960,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,format=yuvj420p";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreviewImageFormat {
+enum PreviewImageFormat {
     Jpeg,
     Png,
     Gif,
@@ -74,7 +74,7 @@ pub enum PreviewImageFormat {
 }
 
 impl PreviewImageFormat {
-    pub fn content_type(self) -> &'static str {
+    fn content_type(self) -> &'static str {
         match self {
             Self::Jpeg => "image/jpeg",
             Self::Png => "image/png",
@@ -115,7 +115,7 @@ impl Default for PreviewFetchOptions {
     }
 }
 
-pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
+fn is_globally_routable_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
@@ -158,7 +158,7 @@ pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
     }
 }
 
-pub fn detect_image_format(bytes: &[u8]) -> Option<PreviewImageFormat> {
+fn detect_image_format(bytes: &[u8]) -> Option<PreviewImageFormat> {
     if bytes.len() >= 3 && bytes[..3] == [0xff, 0xd8, 0xff] {
         return Some(PreviewImageFormat::Jpeg);
     }
@@ -204,11 +204,7 @@ pub fn detect_image_format(bytes: &[u8]) -> Option<PreviewImageFormat> {
     None
 }
 
-pub fn build_preview_request_headers(raw: &HashMap<String, String>) -> HeaderMap {
-    build_preview_request_headers_with_accept(raw, DEFAULT_PREVIEW_ACCEPT)
-}
-
-fn build_preview_request_headers_with_accept(
+fn build_preview_request_headers(
     raw: &HashMap<String, String>,
     accept_value: &'static str,
 ) -> HeaderMap {
@@ -251,7 +247,7 @@ pub async fn fetch_preview(
     }
 }
 
-pub async fn fetch_preview_image(
+async fn fetch_preview_image(
     url: &str,
     headers: &HashMap<String, String>,
     opts: &PreviewFetchOptions,
@@ -266,7 +262,7 @@ pub async fn fetch_preview_image(
         .map_err(|_| AppError::ExternalTool("preview image request timed out".to_owned()))?
 }
 
-pub async fn fetch_video_stream_preview(
+async fn fetch_video_stream_preview(
     url: &str,
     headers: &HashMap<String, String>,
     opts: &PreviewFetchOptions,
@@ -286,7 +282,7 @@ pub async fn fetch_video_stream_preview(
     .map_err(|_| AppError::ExternalTool("video preview extraction timed out".to_owned()))?
 }
 
-pub async fn fetch_preview_image_with_fallbacks(
+async fn fetch_preview_image_with_fallbacks(
     primary_url: &str,
     fallback_urls: &[String],
     headers: &HashMap<String, String>,
@@ -337,7 +333,7 @@ async fn fetch_bytes_safe(
 ) -> Result<FetchedBytes, AppError> {
     let max_bytes = max_bytes.max(1);
     let mut current_url = parse_preview_url(raw_url)?;
-    let mut request_headers = build_preview_request_headers_with_accept(headers, accept_value);
+    let mut request_headers = build_preview_request_headers(headers, accept_value);
     if let Some((start, end)) = byte_range {
         let range_val = format!("bytes={start}-{end}");
         if let Ok(hv) = HeaderValue::from_str(&range_val) {
@@ -785,7 +781,7 @@ async fn extract_frame_from_direct_video(
 
     if let Ok(text) = std::str::from_utf8(&prefix.bytes) {
         let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-        if trimmed.starts_with("#EXTM3U") || trimmed.starts_with('<') && trimmed.contains("<MPD") {
+        if trimmed.starts_with("#EXTM3U") || (trimmed.starts_with('<') && trimmed.contains("<MPD")) {
             return Box::pin(extract_frame_from_manifest_or_direct(prefix, headers, opts)).await;
         }
     }
@@ -1346,16 +1342,7 @@ async fn transcode_still_to_jpeg(
     ffmpeg_path: &str,
     temp_dir: Option<&Path>,
 ) -> Result<Vec<u8>, AppError> {
-    let dir = temp_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(std::env::temp_dir);
-    tokio::fs::create_dir_all(&dir).await.map_err(|err| {
-        AppError::ExternalTool(format!(
-            "failed to create preview temp dir '{}': {err}",
-            dir.display()
-        ))
-    })?;
-    let input_path = dir.join(format!("smf_preview_{}.img", Uuid::new_v4().simple()));
+    let input_path = make_preview_temp_path(temp_dir, "img").await?;
     let _guard = TempFileGuard {
         path: input_path.clone(),
     };
@@ -1365,8 +1352,7 @@ async fn transcode_still_to_jpeg(
 
     let mut command = crate::tools::new_background_command(ffmpeg_path);
     command
-        .arg("-v")
-        .arg("error")
+        .args(["-v", "error", "-hide_banner", "-nostdin", "-threads", "2"])
         .arg("-i")
         .arg(&input_path)
         .args([
@@ -1457,9 +1443,7 @@ mod tests {
     use axum::routing::get;
     use std::net::Ipv4Addr;
     use std::net::Ipv6Addr;
-    use std::sync::Arc;
     use std::sync::Mutex;
-    use tokio::net::TcpListener;
 
     const MIN_JPEG: &[u8] = &[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
     const MIN_PNG: &[u8] = &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0];
@@ -1553,7 +1537,7 @@ mod tests {
         raw.insert("X-Evil-Header".to_owned(), "bad".to_owned());
         raw.insert("Host".to_owned(), "evil.example".to_owned());
 
-        let built = build_preview_request_headers(&raw);
+        let built = build_preview_request_headers(&raw, DEFAULT_PREVIEW_ACCEPT);
         assert!(built.get("accept-encoding").is_none());
         assert!(built.get("x-evil-header").is_none());
         assert!(built.get("host").is_none());
