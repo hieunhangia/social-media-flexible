@@ -666,7 +666,7 @@ export function filterCookiesForPlatform(
     if (!name || !domain) {
       continue;
     }
-    const rawExp = Number(raw.expirationDate ?? raw.expires);
+    const rawExp = Number(raw.expirationDate);
     const expires = Number.isFinite(rawExp) && rawExp > 0 ? Math.floor(rawExp) : null;
     if (expires !== null && expires < nowSec) {
       continue;
@@ -689,7 +689,7 @@ export function filterCookiesForPlatform(
       path,
       secure: Boolean(raw.secure),
       expires,
-      http_only: Boolean(raw.httpOnly ?? raw.http_only),
+      http_only: Boolean(raw.httpOnly),
     };
 
     const key = `${domain.toLowerCase()}\0${path}\0${name}`;

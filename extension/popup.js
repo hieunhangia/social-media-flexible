@@ -135,21 +135,13 @@ async function copyVideoCookies(triggerBtn = null) {
     return;
   }
 
-  const storeId =
-    typeof activeTab?.cookieStoreId === "string" && activeTab.cookieStoreId
-      ? activeTab.cookieStoreId
-      : "";
-  const withStore = (query) => (storeId ? { ...query, storeId } : query);
-
   let result;
   try {
     const platformCookies = {};
     await Promise.all(
       SUPPORTED_VIDEO_COOKIE_DOMAINS.map(async (entry) => {
         try {
-          platformCookies[entry.platform] = await ext.cookies.getAll(
-            withStore({ domain: entry.domain }),
-          );
+          platformCookies[entry.platform] = await ext.cookies.getAll({ domain: entry.domain });
         } catch {
           platformCookies[entry.platform] = [];
         }
@@ -162,7 +154,7 @@ async function copyVideoCookies(triggerBtn = null) {
       const target = getCookieQueryTarget(activeUrl);
       if (target.platform === "unknown") {
         try {
-          activeTabCookies = await ext.cookies.getAll(withStore({ url: target.url }));
+          activeTabCookies = await ext.cookies.getAll({ url: target.url });
         } catch {
           activeTabCookies = [];
         }

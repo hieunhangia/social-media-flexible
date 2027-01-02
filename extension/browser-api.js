@@ -1,4 +1,4 @@
-export const ext = globalThis.browser ?? globalThis.chrome;
+export const ext = globalThis.chrome;
 
 export async function getActiveTab() {
   const tabs = await ext.tabs.query({ active: true, currentWindow: true });

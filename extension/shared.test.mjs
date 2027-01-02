@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { buildExtension, buildManifestForTarget } from "../scripts/build-extension.mjs";
+import { buildExtension } from "../scripts/build-extension.mjs";
 import {
   COOKIE_CODE_PREFIX,
   WEB_APP_ORIGIN,
@@ -460,10 +460,10 @@ test("manifest.json satisfies MV3 toolbar-only sniffer schema with zero page ove
   const manifest = JSON.parse(readFileSync(manifestUrl, "utf8"));
 
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.background?.service_worker, "background.js");
-  assert.equal(manifest.background?.type, "module");
-  assert.equal(manifest.background?.scripts, undefined);
-  assert.equal(manifest.browser_specific_settings, undefined);
+  assert.deepEqual(manifest.background, {
+    service_worker: "background.js",
+    type: "module",
+  });
   assert.equal(manifest.action?.default_popup, "popup.html");
 
   assert.deepEqual(manifest.permissions, [
@@ -544,14 +544,13 @@ test("manifest.json satisfies MV3 toolbar-only sniffer schema with zero page ove
   }
 });
 
-test("build-extension.mjs outputs clean Chromium and Firefox MV3 packages without test files or content.css", () => {
+test("build-extension.mjs outputs a clean Chrome MV3 package without test files or content.css", () => {
   const outDir = mkdtempSync(path.join(tmpdir(), "smf-ext-build-"));
   try {
     const result = buildExtension({ outDir });
+    assert.deepEqual(readdirSync(outDir), ["chromium"]);
     const chromiumFiles = readdirSync(result.chromiumDir);
-    const firefoxFiles = readdirSync(result.firefoxDir);
 
-    assert.deepEqual(chromiumFiles.sort(), firefoxFiles.sort());
     assert.equal(chromiumFiles.some((name) => name.endsWith(".test.mjs")), false);
     assert.equal(chromiumFiles.includes("content.css"), false);
     assert.equal(chromiumFiles.includes("page-hook.js"), false);
@@ -568,23 +567,10 @@ test("build-extension.mjs outputs clean Chromium and Firefox MV3 packages withou
     const chromiumManifest = JSON.parse(
       readFileSync(path.join(result.chromiumDir, "manifest.json"), "utf8"),
     );
-    assert.equal(chromiumManifest.background?.service_worker, "background.js");
-    assert.equal(chromiumManifest.background?.type, "module");
-    assert.equal(chromiumManifest.background?.scripts, undefined);
-    assert.equal(chromiumManifest.browser_specific_settings, undefined);
-
-    const firefoxManifest = JSON.parse(
-      readFileSync(path.join(result.firefoxDir, "manifest.json"), "utf8"),
-    );
-    assert.deepEqual(firefoxManifest.background?.scripts, ["background.js"]);
-    assert.equal(firefoxManifest.background?.type, "module");
-    assert.equal(firefoxManifest.background?.service_worker, undefined);
-    assert.deepEqual(firefoxManifest.browser_specific_settings?.gecko, {
-      id: "social-media-flexible@local.dev",
-      strict_min_version: "128.0",
+    assert.deepEqual(chromiumManifest.background, {
+      service_worker: "background.js",
+      type: "module",
     });
-
-    assert.throws(() => buildManifestForTarget(chromiumManifest, "safari"));
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }

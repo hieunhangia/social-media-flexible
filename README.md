@@ -84,8 +84,7 @@ Biến môi trường chính (xem [`.env.example`](.env.example)):
 node scripts/build-extension.mjs
 ```
 
-- **Chrome / Edge / Brave / Chromium (MV3):** `chrome://extensions` → **Developer mode** → **Load unpacked** → `dist/chromium/`.
-- **Firefox (128+):** `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on...** → `dist/firefox/manifest.json`.
+- **Chrome (MV3):** `chrome://extensions` → **Developer mode** → **Load unpacked** → `dist/chromium/`.
 
 ## Phát triển Web UI (React + TypeScript + Vite)
 

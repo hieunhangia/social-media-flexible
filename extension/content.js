@@ -4,7 +4,7 @@
   }
   window.__SMF_CONTENT_INSTALLED__ = true;
 
-  const bootstrapExt = globalThis.browser ?? globalThis.chrome;
+  const bootstrapExt = globalThis.chrome;
   if (!bootstrapExt?.runtime?.getURL) {
     return;
   }

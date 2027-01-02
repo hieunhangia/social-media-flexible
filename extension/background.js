@@ -567,12 +567,7 @@ function installWebRequestListeners() {
         const pending = pendingReqHeaders.get(details.requestId);
         pendingReqHeaders.delete(details.requestId);
 
-        const pageUrl =
-          isHttpUrl(details.documentUrl)
-            ? details.documentUrl
-            : isHttpUrl(details.initiator)
-              ? details.initiator
-              : "";
+        const pageUrl = isHttpUrl(details.initiator) ? details.initiator : "";
         if (
           tabPlatformDomains.has(details.tabId) ||
           (pageUrl && (isOwnAppUrl(pageUrl) || isSupportedPlatformDomain(pageUrl))) ||
