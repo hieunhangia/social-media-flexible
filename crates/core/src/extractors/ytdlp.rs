@@ -605,9 +605,10 @@ pub async fn extract_with_ytdlp(
                     ..base_opts
                 };
                 return run_ytdlp_once(ytdlp_path, source_url, &plain_cookieless_opts, &cancel)
-                    .await;
+                    .await
+                    .map_err(|retry_err| choose_cookieless_retry_error(last_err, retry_err));
             }
-            Err(err) => return Err(err),
+            Err(retry_err) => return Err(choose_cookieless_retry_error(last_err, retry_err)),
         }
     }
 
@@ -775,7 +776,8 @@ async fn run_ytdlp_download_once(
     let stderr_pipe = child.stderr.take();
 
     let printed_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
-    let stderr_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let stderr_buf: Arc<Mutex<HeadTailStderr>> =
+        Arc::new(Mutex::new(HeadTailStderr::new(2048, STDERR_CAPTURE_CHARS.saturating_sub(2048))));
     let remux_fired = Arc::new(AtomicBool::new(false));
 
     let stdout_task = {
@@ -822,14 +824,7 @@ async fn run_ytdlp_download_once(
                     continue;
                 }
                 let mut guard = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.chars().count() < STDERR_CAPTURE_CHARS {
-                    if !guard.is_empty() {
-                        guard.push('\n');
-                    }
-                    let remaining = STDERR_CAPTURE_CHARS.saturating_sub(guard.chars().count());
-                    let chunk: String = trimmed.chars().take(remaining).collect();
-                    guard.push_str(&chunk);
-                }
+                guard.push_line(trimmed);
             }
         })
     };
@@ -864,7 +859,10 @@ async fn run_ytdlp_download_once(
     let _ = stderr_task.await;
 
     if !status.success() {
-        let raw_stderr = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let raw_stderr = stderr_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .render();
         let excerpt = stderr_excerpt(&raw_stderr);
         let message = if excerpt.is_empty() {
             format!("yt-dlp download exited with status {status}")
@@ -1156,6 +1154,96 @@ fn should_retry_without_cookies(msg: &str) -> bool {
     ["403", "forbidden", "login", "cookie", "unable to extract"]
         .iter()
         .any(|needle| lower.contains(needle))
+}
+
+fn choose_cookieless_retry_error(original: AppError, retry: AppError) -> AppError {
+    if matches!(retry, AppError::Canceled(_)) {
+        return retry;
+    }
+    let AppError::ExternalTool(ref retry_msg) = retry else {
+        return retry;
+    };
+    let retry_lower = retry_msg.to_ascii_lowercase();
+    let retry_is_generic =
+        retry_lower.contains("unable to extract") || !retry_lower.contains("error:");
+    let retry_is_login_wall = [
+        "login required",
+        "requiring login",
+        "log in for access",
+        "log into an account",
+        "not be comfortable for some audiences",
+    ]
+    .iter()
+    .any(|needle| retry_lower.contains(needle));
+
+    if retry_is_generic || retry_is_login_wall {
+        original
+    } else {
+        retry
+    }
+}
+
+struct HeadTailStderr {
+    head_limit: usize,
+    tail_limit: usize,
+    head: String,
+    head_chars: usize,
+    tail: std::collections::VecDeque<char>,
+    truncated: bool,
+}
+
+impl HeadTailStderr {
+    fn new(head_limit: usize, tail_limit: usize) -> Self {
+        Self {
+            head_limit,
+            tail_limit,
+            head: String::new(),
+            head_chars: 0,
+            tail: std::collections::VecDeque::new(),
+            truncated: false,
+        }
+    }
+
+    fn push_line(&mut self, line: &str) {
+        if self.head_chars > 0 {
+            self.push_char('\n');
+        }
+        for ch in line.chars() {
+            self.push_char(ch);
+        }
+    }
+
+    fn push_char(&mut self, ch: char) {
+        if self.head_chars < self.head_limit {
+            self.head.push(ch);
+            self.head_chars += 1;
+            return;
+        }
+        if self.tail_limit == 0 {
+            self.truncated = true;
+            return;
+        }
+        if self.tail.len() == self.tail_limit {
+            self.tail.pop_front();
+            self.truncated = true;
+        }
+        self.tail.push_back(ch);
+    }
+
+    fn render(&self) -> String {
+        if self.tail.is_empty() {
+            return self.head.clone();
+        }
+        let mut out = String::with_capacity(self.head.len() + self.tail.len() + 16);
+        out.push_str(&self.head);
+        if self.truncated {
+            out.push_str("\n ... \n");
+        }
+        for &ch in &self.tail {
+            out.push(ch);
+        }
+        out
+    }
 }
 
 async fn read_all_bytes<R>(reader: Option<R>) -> Vec<u8>
@@ -2365,17 +2453,21 @@ pub async fn inspect_with_ytdlp(
                     impersonate: false,
                     ..base_opts
                 };
-                let raw = run_ytdlp_inspect_raw(
+                let raw = match run_ytdlp_inspect_raw(
                     ytdlp_path,
                     source_url,
                     &plain_cookieless_opts,
                     &cancel,
                 )
-                .await?;
+                .await
+                {
+                    Ok(raw) => raw,
+                    Err(retry_err) => return Err(choose_cookieless_retry_error(last_err, retry_err)),
+                };
                 let parsed = parse_ytdlp_inspect_json(source_url, &raw)?;
                 return Ok((parsed, raw));
             }
-            Err(err) => return Err(err),
+            Err(retry_err) => return Err(choose_cookieless_retry_error(last_err, retry_err)),
         }
     }
 
@@ -3109,4 +3201,60 @@ fn build_audio_option_label(
         label.push_str(" (Descriptive)");
     }
     label
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_tail_stderr_preserves_trailing_error_after_overflow() {
+        let mut buf = HeadTailStderr::new(20, 40);
+        buf.push_line("HEADER_START_MARKER");
+        for i in 0..20 {
+            buf.push_line(&format!("warning line number {i} with noisy details"));
+        }
+        buf.push_line("ERROR: final real failure");
+        let out = buf.render();
+        assert!(out.starts_with("HEADER_START_MARKER"), "out={out}");
+        assert!(out.contains(" ... "), "out={out}");
+        assert!(out.ends_with("ERROR: final real failure"), "out={out}");
+    }
+
+    #[test]
+    fn choose_cookieless_retry_error_keeps_original_on_login_or_generic_retry() {
+        let orig_msg = "ERROR: HTTP Error 403: Forbidden";
+        let login_retry = AppError::ExternalTool(
+            "ERROR: [TikTok] 123: TikTok is requiring login for access to this content".to_owned(),
+        );
+        assert!(
+            choose_cookieless_retry_error(
+                AppError::ExternalTool(orig_msg.to_owned()),
+                login_retry,
+            )
+            .to_string()
+            .contains(orig_msg)
+        );
+
+        let generic_retry =
+            AppError::ExternalTool("yt-dlp exited with status 1: no details".to_owned());
+        assert!(
+            choose_cookieless_retry_error(
+                AppError::ExternalTool(orig_msg.to_owned()),
+                generic_retry,
+            )
+            .to_string()
+            .contains(orig_msg)
+        );
+
+        let region_msg = "ERROR: [TikTok] 123: Video not available, status code 10231";
+        assert!(
+            choose_cookieless_retry_error(
+                AppError::ExternalTool(orig_msg.to_owned()),
+                AppError::ExternalTool(region_msg.to_owned()),
+            )
+            .to_string()
+            .contains("10231")
+        );
+    }
 }
