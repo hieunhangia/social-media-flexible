@@ -360,7 +360,7 @@ impl JobManager {
                     .as_deref()
                     .filter(|c| !c.is_empty())
             });
-        let effective_url = resolve_facebook_share_url(
+        let (effective_url, fb_share_login_redirect) = resolve_facebook_share_url(
             self.inner.downloader.transport(),
             &built.source_url,
             effective_cookies,
@@ -533,9 +533,11 @@ impl JobManager {
                         if matches!(gdl_err, AppError::Canceled(_)) {
                             Err(gdl_err)
                         } else {
-                            Err(AppError::ExternalTool(format!(
-                                "yt-dlp failed: {err}; gallery-dl fallback failed: {gdl_err}"
-                            )))
+                            Err(format_combined_fallback_error(
+                                &err,
+                                &gdl_err,
+                                fb_share_login_redirect,
+                            ))
                         }
                     }
                 }
@@ -1004,7 +1006,7 @@ async fn run_job(
                 (Ok(res), None, false, job.source_url.clone(), job.platform)
             }
             None => {
-                let effective_url = resolve_facebook_share_url(
+                let (effective_url, fb_share_login_redirect) = resolve_facebook_share_url(
                     inner.downloader.transport(),
                     &job.source_url,
                     cookies.as_deref(),
@@ -1266,9 +1268,11 @@ async fn run_job(
                                     {
                                         Err(gdl_err)
                                     } else {
-                                        Err(AppError::ExternalTool(format!(
-                                            "yt-dlp failed: {err}; gallery-dl fallback failed: {gdl_err}"
-                                        )))
+                                        Err(format_combined_fallback_error(
+                                            &err,
+                                            &gdl_err,
+                                            fb_share_login_redirect,
+                                        ))
                                     }
                                 }
                             }
@@ -2872,14 +2876,44 @@ async fn resolve_facebook_share_url(
     url: &str,
     cookies: Option<&[CookieItem]>,
     cancel: &CancelToken,
-) -> String {
+) -> (String, bool) {
     if !is_facebook_share_url(url) {
-        return url.to_owned();
+        return (url.to_owned(), false);
     }
     let Some(final_url) = fetch_final_redirect_url(transport, url, cookies, cancel).await else {
-        return url.to_owned();
+        return (url.to_owned(), false);
     };
-    accept_facebook_resolved_url(&final_url).unwrap_or_else(|| url.to_owned())
+    match accept_facebook_resolved_url(&final_url) {
+        Some(resolved) => (resolved, false),
+        None => {
+            let blocked_login = is_facebook_login_or_checkpoint_url(&final_url);
+            (url.to_owned(), blocked_login)
+        }
+    }
+}
+
+fn format_combined_fallback_error(
+    ytdlp_err: &AppError,
+    gallery_dl_err: &AppError,
+    fb_share_login_redirect: bool,
+) -> AppError {
+    let hint = if fb_share_login_redirect {
+        "; facebook share url redirected to login"
+    } else {
+        ""
+    };
+    AppError::ExternalTool(format!(
+        "yt-dlp failed: {ytdlp_err}; gallery-dl fallback failed: {gallery_dl_err}{hint}"
+    ))
+}
+
+fn is_facebook_login_or_checkpoint_url(final_url: &str) -> bool {
+    if detect_platform(final_url) != Platform::Facebook {
+        return false;
+    }
+    let (path, _) = url_path_and_query(final_url);
+    let path_lower = path.to_ascii_lowercase();
+    path_lower.starts_with("/login") || path_lower.starts_with("/checkpoint")
 }
 
 async fn fetch_final_redirect_url(
