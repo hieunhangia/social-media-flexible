@@ -54,6 +54,7 @@ pub enum UserErrorKind {
     TiktokPrivateOrLogin,
     TiktokUnavailable,
     FacebookPrivateOrLogin,
+    FacebookUnavailableOrLogin,
     FacebookUnavailable,
     InstagramLoginOrRateLimit,
     InstagramUnavailable,
@@ -106,6 +107,7 @@ impl UserErrorKind {
             Self::TiktokPrivateOrLogin => "tiktok_private_or_login",
             Self::TiktokUnavailable => "tiktok_unavailable",
             Self::FacebookPrivateOrLogin => "facebook_private_or_login",
+            Self::FacebookUnavailableOrLogin => "facebook_unavailable_or_login",
             Self::FacebookUnavailable => "facebook_unavailable",
             Self::InstagramLoginOrRateLimit => "instagram_login_or_rate_limit",
             Self::InstagramUnavailable => "instagram_unavailable",
@@ -147,6 +149,7 @@ impl UserErrorKind {
             self,
             Self::PrivateOrLoginRequired
                 | Self::FacebookPrivateOrLogin
+                | Self::FacebookUnavailableOrLogin
                 | Self::TiktokPrivateOrLogin
                 | Self::InstagramLoginOrRateLimit
                 | Self::YoutubePrivate
@@ -693,8 +696,14 @@ fn classify_platform_specific(
             ) || contains_any(cleaned, &["login", "log in", "sign in", "cookie"])
             {
                 Some(UserErrorKind::FacebookPrivateOrLogin)
+            } else if lower.contains("no video found") && lower.contains("without being logged-in")
+            {
+                Some(UserErrorKind::FacebookUnavailableOrLogin)
             } else if !is_upstream_5xx(lower)
                 && (contains_numeric_token(lower, "404")
+                    || (lower.contains("no video found")
+                        && (!lower.contains("gallery-dl fallback failed:")
+                            || lower.contains("gallery-dl returned no downloadable media items")))
                     || contains_any(
                         lower,
                         &[
@@ -1041,6 +1050,14 @@ fn message_for_kind(kind: UserErrorKind, surface: ClientSurface) -> &'static str
                 "Nội dung Facebook này đang ở chế độ riêng tư hoặc yêu cầu đăng nhập. Hãy sao chép cookie từ extension dán vào Cài đặt."
             }
         },
+        UserErrorKind::FacebookUnavailableOrLogin => match surface {
+            ClientSurface::Web => {
+                "Không tìm thấy video Facebook này. Có thể bài viết đã bị xóa hoặc chỉ hiển thị với một số người. Nếu bạn vẫn xem được trên Facebook, hãy sao chép cookie từ extension và dán vào hộp thoại để thử lại."
+            }
+            ClientSurface::Desktop => {
+                "Không tìm thấy video Facebook này. Có thể bài viết đã bị xóa hoặc chỉ hiển thị với một số người. Nếu bạn vẫn xem được trên Facebook, hãy sao chép cookie từ extension và dán vào Cài đặt rồi thử lại."
+            }
+        },
         UserErrorKind::FacebookUnavailable => {
             "Không tìm thấy nội dung Facebook này. Có thể bài viết đã bị xóa, đổi quyền xem hoặc đường dẫn không hợp lệ."
         }
@@ -1295,6 +1312,41 @@ mod tests {
         );
         assert_eq!(fb_unavail.kind, UserErrorKind::FacebookUnavailable);
         assert_eq!(fb_unavail.code, "facebook_unavailable");
+
+        // Exact truncated yt-dlp 2026.12.12 + silent gallery-dl fallback when logged out.
+        let fb_logged_out_combined = "yt-dlp failed: yt-dlp exited with status 1: ERROR: [facebook] 123456789012345: No video found. Check if this post is accessible in your browser without being logged-in. If it is not, then use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki ... Otherwise, if the post is accessible in browser without being logged-in, please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U; gallery-dl fallback failed: gallery-dl returned no downloadable media items";
+        let fb_maybe_login_web =
+            classify_raw_error(Platform::Facebook, fb_logged_out_combined, ClientSurface::Web);
+        assert_eq!(fb_maybe_login_web.kind, UserErrorKind::FacebookUnavailableOrLogin);
+        assert_eq!(fb_maybe_login_web.code, "facebook_unavailable_or_login");
+        assert!(fb_maybe_login_web.requires_cookie);
+        assert!(fb_maybe_login_web.message.contains("vẫn xem được trên Facebook"));
+        assert!(fb_maybe_login_web.message.contains("cookie"));
+
+        let fb_maybe_login_desktop = classify_raw_error(
+            Platform::Facebook,
+            fb_logged_out_combined,
+            ClientSurface::Desktop,
+        );
+        assert_eq!(
+            fb_maybe_login_desktop.kind,
+            UserErrorKind::FacebookUnavailableOrLogin
+        );
+        assert!(fb_maybe_login_desktop.requires_cookie);
+        assert!(fb_maybe_login_desktop.message.contains("Cài đặt"));
+
+        // When cookies were already sent, yt-dlp only says "No video found" (no login hint).
+        let fb_logged_in_missing = "yt-dlp failed: yt-dlp exited with status 1: ERROR: [facebook] 123456789012345: No video found; gallery-dl fallback failed: gallery-dl returned no downloadable media items";
+        let fb_missing =
+            classify_raw_error(Platform::Facebook, fb_logged_in_missing, ClientSurface::Web);
+        assert_eq!(fb_missing.kind, UserErrorKind::FacebookUnavailable);
+        assert!(!fb_missing.requires_cookie);
+
+        // A real rate-limit error from gallery-dl should not be masked by yt-dlp's "No video found".
+        let fb_logged_in_429 = "yt-dlp failed: yt-dlp exited with status 1: ERROR: [facebook] 123: No video found; gallery-dl fallback failed: gallery-dl exited with status 1: HTTP Error 429: Too Many Requests";
+        let fb_429 = classify_raw_error(Platform::Facebook, fb_logged_in_429, ClientSurface::Web);
+        assert_eq!(fb_429.kind, UserErrorKind::RateLimited);
+        assert!(!fb_429.requires_cookie);
 
         let ig_rate = classify_raw_error(
             Platform::Instagram,
@@ -1717,6 +1769,7 @@ mod tests {
         for kind in [
             UserErrorKind::PrivateOrLoginRequired,
             UserErrorKind::FacebookPrivateOrLogin,
+            UserErrorKind::FacebookUnavailableOrLogin,
             UserErrorKind::TiktokPrivateOrLogin,
             UserErrorKind::InstagramLoginOrRateLimit,
             UserErrorKind::YoutubePrivate,
@@ -1731,6 +1784,7 @@ mod tests {
             UserErrorKind::YoutubeMembersOnly,
             UserErrorKind::YoutubeUnavailable,
             UserErrorKind::YoutubeGeoBlocked,
+            UserErrorKind::FacebookUnavailable,
             UserErrorKind::TiktokRegionLocked,
             UserErrorKind::TiktokIpBlocked,
             UserErrorKind::InvalidCookiesConfig,
